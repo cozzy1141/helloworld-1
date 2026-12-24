@@ -12,6 +12,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -229,6 +230,15 @@ type BackendStatus struct {
 	// 双 false = 无 agent 挂载。
 	AgentRegistered bool `json:"agent_registered"`
 	ZstdNegotiated  bool `json:"zstd_negotiated"`
+	// AgentVersion 是注册帧上报的执行端 binary 版本（旧端未上报 = ""，
+	// 显式落盘）；ZstdVersion 是协商到的 codec 版本（0=未协商）；
+	// ZstdDowngrade 是 relay mode=on 却明文降级的原因机器码
+	// （legacy-no-zstd / unsupported-zstd-version，""=已协商或 mode 非 on
+	// 或无 agent）。三者与 zstd_negotiated 合看即可判「旧 binary 未换」，
+	// 不必再猜 relay_agents.version 为何为空。
+	AgentVersion  string `json:"agent_version"`
+	ZstdVersion   int    `json:"zstd_version"`
+	ZstdDowngrade string `json:"zstd_downgrade"`
 }
 
 // StreamDropStats 是 RELAY-STREAM-DROP 的累计口径（进程内单调递增，重启清零）。
@@ -503,8 +513,14 @@ type agent struct {
 	// 对端发来的 RST 才能判定为真异常；旧执行端正常 Close 也只发 RST。
 	closeFIN bool
 	// zstd 表示本次注册已协商 stream-level zstd（仅 relay=on 且对端声明
-	// 相同 codec version 时为 true）。false 时该隧道永远走明文。
+	// 受支持的 codec version 时为 true）。false 时该隧道永远走明文。
 	zstd bool
+	// zstdVer 是协商到的 codec 版本（1=逐帧独立、2=持久上下文，0=未协商）；
+	// version 是注册帧上报的执行端 binary 版本（旧端为空）；
+	// zstdDowngrade 是 mode=on 未协商的原因机器码（见 BackendStatus）。
+	zstdVer       int
+	version       string
+	zstdDowngrade string
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -1363,9 +1379,9 @@ func (s *Server) BackendStatuses() []BackendStatus {
 	}
 	// 已注册 agent 也必须有一行：只有监听/失败/拒绝集合时，挂载了 agent
 	// 但监听规格未同步的后端在状态里完全缺席，zstd 协商无从探。
-	agentZstd := make(map[string]bool, len(s.agents))
+	agentZstd := make(map[string]*agent, len(s.agents))
 	for name, ag := range s.agents {
-		agentZstd[name] = ag.zstd
+		agentZstd[name] = ag
 	}
 	s.mu.RUnlock()
 
@@ -1412,9 +1428,12 @@ func (s *Server) BackendStatuses() []BackendStatus {
 			st.Reject = r.reason
 			st.RejectAt = r.at.Unix()
 		}
-		if z, ok := agentZstd[name]; ok {
+		if ag, ok := agentZstd[name]; ok {
 			st.AgentRegistered = true
-			st.ZstdNegotiated = z
+			st.ZstdNegotiated = ag.zstd
+			st.AgentVersion = ag.version
+			st.ZstdVersion = ag.zstdVer
+			st.ZstdDowngrade = ag.zstdDowngrade
 		}
 		out = append(out, st)
 	}
@@ -1648,8 +1667,11 @@ type registerMsg struct {
 	Sig   string `json:"sig"`
 	Mux   int    `json:"mux,omitempty"`
 	// Zstd 声明对端支持的流级 zstd codec 版本（0/缺省=旧执行端，永远明文）。
-	Zstd  int    `json:"zstd,omitempty"`
-	Lease string `json:"lease,omitempty"`
+	Zstd int `json:"zstd,omitempty"`
+	// Version 是执行端 binary 版本（旧执行端不发）。仅作回读显形，
+	// 不参与准入判定；relay 入账前清洗（长度/字符集封顶，防日志注入）。
+	Version string `json:"version,omitempty"`
+	Lease   string `json:"lease,omitempty"`
 	// CloseFIN 声明本端正常关流先发 FIN 再补兼容 RST（旧执行端不发）。
 	// relay 据此区分“旧端正常关闭的 RST 噪音”和“新端异常复位”。
 	CloseFIN bool `json:"close_fin,omitempty"`
@@ -1801,16 +1823,30 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	v2 := msg.Mux >= 2
-	// stream-level zstd 能力协商：只有 relay 显式 on 且对端声明相同 codec
-	// 版本才在 ack 里确认。旧执行端不发 zstd 字段 -> zstdOK=false，全程明文；
-	// 协商失败绝不拒绝注册，也不改变 mux 版本。
-	zstdOK := s.wire.mode == ZstdOn && msg.Zstd == relayzstd.Version
+	// stream-level zstd 能力协商：relay 显式 on 且对端声明受支持的 codec
+	// 版本（1=逐帧独立、2=持久上下文）才在 ack 里确认 zstd=<declared>。
+	// 旧执行端不发 zstd 字段 -> 全程明文；协商失败绝不拒绝注册，也不
+	// 改变 mux 版本，但 mode=on 时必须机器行告警（见注册成功后
+	// ZSTD-DOWNGRADE），不得静默 frames=0。
+	zstdOK := s.wire.mode == ZstdOn && relayzstd.SupportedVersion(msg.Zstd)
+	zstdVer := 0
+	zstdDowngrade := ""
+	if zstdOK {
+		zstdVer = msg.Zstd
+	} else if s.wire.mode == ZstdOn {
+		if msg.Zstd == 0 {
+			zstdDowngrade = "legacy-no-zstd"
+		} else {
+			zstdDowngrade = "unsupported-zstd-version"
+		}
+	}
+	agentVersion := sanitizeAgentVersion(msg.Version)
 	ack := "OK " + msg.Name
 	if v2 {
 		ack += " mux=2"
 	}
 	if zstdOK {
-		ack += " zstd=1"
+		ack += fmt.Sprintf(" zstd=%d", zstdVer)
 	}
 
 	// 阶段 3：先分配 fencing 凭证，再在 mu 下原子完成准入判定 + 提交。
@@ -1880,16 +1916,19 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	// relay 侧只 Open，不 Accept；执行端侧的 codec 由它自己的 Listener 包装。
 	opt.AcceptWrapper = nil
 	ag := &agent{
-		name:     msg.Name,
-		mux:      tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
-		remote:   ws.RemoteAddr().String(),
-		since:    now,
-		fence:    f,
-		runID:    msg.RunID,
-		idKey:    msg.IDKey,
-		lease:    msg.Lease,
-		closeFIN: msg.CloseFIN,
-		zstd:     zstdOK,
+		name:          msg.Name,
+		mux:           tunnel.NewWithOptions(ws, false, opt), // relay 侧主动 Open 流
+		remote:        ws.RemoteAddr().String(),
+		since:         now,
+		fence:         f,
+		runID:         msg.RunID,
+		idKey:         msg.IDKey,
+		lease:         msg.Lease,
+		closeFIN:      msg.CloseFIN,
+		zstd:          zstdOK,
+		zstdVer:       zstdVer,
+		version:       agentVersion,
+		zstdDowngrade: zstdDowngrade,
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
@@ -1940,8 +1979,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		s.logLifecycle("register", "warn", msg.Name, "previous tunnel superseded by re-registration; draining old streams")
 		s.retireAgent(old)
 	}
-	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d close_fin=%v zstd=%v", msg.Name, ag.remote, muxVer(v2), msg.CloseFIN, zstdOK)
-	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d zstd=%v", ag.remote, muxVer(v2), zstdOK))
+	s.cfg.Logf("REGISTER OK name=%s remote=%s mux=v%d close_fin=%v zstd=%v zstd_version=%d version=%s", msg.Name, ag.remote, muxVer(v2), msg.CloseFIN, zstdOK, zstdVer, versionOrDash(agentVersion))
+	s.logLifecycle("register", "info", msg.Name, fmt.Sprintf("tunnel registered from %s mux=v%d zstd=%v zstd_version=%d version=%s", ag.remote, muxVer(v2), zstdOK, zstdVer, versionOrDash(agentVersion)))
+	if zstdDowngrade != "" {
+		// 机器行告警：keeper/探针按 ZSTD-DOWNGRADE + reason 计数即可，
+		// 不必从 frames=0 反推。注册本身不拒绝（明文互通优先），
+		// 处置是换执行端 binary 后重注册。
+		s.cfg.Logf("ZSTD-DOWNGRADE name=%s reason=%s declared_zstd=%d relay_zstd=%d version=%s remote=%s action=plaintext", msg.Name, zstdDowngrade, msg.Zstd, relayzstd.Version, versionOrDash(agentVersion), ag.remote)
+		s.logLifecycle("register", "warn", msg.Name, fmt.Sprintf("zstd downgrade to plaintext reason=%s declared_zstd=%d version=%s", zstdDowngrade, msg.Zstd, versionOrDash(agentVersion)))
+	}
 	// agent 组（18880）的执行端 2026-11-28 已下线：此时仍有人用共享 token 注册
 	// 成功，极可能是误配或伪造，打告警以便被抓出来核查。token 校验不变。
 	if s.cfg.GroupKind == "agent" {
@@ -1987,6 +2033,32 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// sanitizeAgentVersion 清洗注册帧上报的 binary 版本：封顶 64 字符，
+// 只留版本常见字符集，其余替换为 '?'，防日志/状态文件注入。
+func sanitizeAgentVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) > 64 {
+		v = v[:64]
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		case r == '.' || r == '-' || r == '_' || r == '+':
+			return r
+		default:
+			return '?'
+		}
+	}, v)
+}
+
+func versionOrDash(v string) string {
+	if v == "" {
+		return "-"
+	}
+	return v
+}
+
 func muxVer(v2 bool) int {
 	if v2 {
 		return 2
@@ -2003,12 +2075,17 @@ type AgentView struct {
 	Mux      int    `json:"mux"`
 	CloseFIN bool   `json:"close_fin"`
 	// ZstdNegotiated：本次注册是否已协商 stream-level zstd（agent.zstd）。
-	ZstdNegotiated bool   `json:"zstd_negotiated"`
-	Streams        int    `json:"streams"`
-	Opened         uint64 `json:"opened"`
-	RTTMs          int64  `json:"rtt_ms"`
-	BytesIn        uint64 `json:"bytes_in"`
-	BytesOut       uint64 `json:"bytes_out"`
+	ZstdNegotiated bool `json:"zstd_negotiated"`
+	// Version/ZstdVersion/ZstdDowngrade 与 BackendStatus 同名同义，
+	// /v1/agents 回读显形（旧端 version=""、zstd_version=0）。
+	Version       string `json:"version"`
+	ZstdVersion   int    `json:"zstd_version"`
+	ZstdDowngrade string `json:"zstd_downgrade"`
+	Streams       int    `json:"streams"`
+	Opened        uint64 `json:"opened"`
+	RTTMs         int64  `json:"rtt_ms"`
+	BytesIn       uint64 `json:"bytes_in"`
+	BytesOut      uint64 `json:"bytes_out"`
 }
 
 // Agents 返回当前挂载的执行端，按名字排序。
@@ -2021,7 +2098,9 @@ func (s *Server) Agents() []AgentView {
 			Name: a.name, Remote: a.remote,
 			Since:   a.since.Format(time.RFC3339),
 			UptimeS: int64(time.Since(a.since).Seconds()),
-			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, ZstdNegotiated: a.zstd, Streams: st.Streams, Opened: st.Opened,
+			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, ZstdNegotiated: a.zstd,
+			Version: a.version, ZstdVersion: a.zstdVer, ZstdDowngrade: a.zstdDowngrade,
+			Streams: st.Streams, Opened: st.Opened,
 			RTTMs:   st.RTT.Milliseconds(),
 			BytesIn: st.BytesIn, BytesOut: st.BytesOut,
 		})
@@ -2040,6 +2119,24 @@ func (s *Server) AgentsZstd() int {
 	n := 0
 	for _, ag := range s.agents {
 		if ag.zstd {
+			n++
+		}
+	}
+	return n
+}
+
+// AgentsPlaintext 返回 mode=on 却明文降级的 agent 数（旧 binary/未知
+// codec 版本）。mode 非 on 时恒 0：那是运维选择，不是降级。与
+// AgentsZstd 合看：agents = agents_zstd + agents_plaintext（mode=on 时）。
+func (s *Server) AgentsPlaintext() int {
+	if s.wire.mode != ZstdOn {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, ag := range s.agents {
+		if !ag.zstd {
 			n++
 		}
 	}
@@ -2097,6 +2194,7 @@ type StatsView struct {
 	Enabled         bool                    `json:"enabled"`
 	Agents          int                     `json:"agents"`
 	AgentsZstd      int                     `json:"agents_zstd"`
+	AgentsPlaintext int                     `json:"agents_plaintext"`
 	Backends        []string                `json:"backends"`
 	BackendStates   []BackendStatus         `json:"backend_states,omitempty"`
 	StreamDrops     StreamDropStats         `json:"stream_drops"`
@@ -2116,6 +2214,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		Enabled:         s.Enabled(),
 		Agents:          len(s.Agents()),
 		AgentsZstd:      s.AgentsZstd(),
+		AgentsPlaintext: s.AgentsPlaintext(),
 		Backends:        s.BackendNames(),
 		BackendStates:   s.BackendStatuses(),
 		StreamDrops:     s.StreamDropStats(),
@@ -2431,14 +2530,20 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	}
 	defer st.Close()
 
+	// stream kind 分账：读首包请求头分类，已读字节原样回放进上行。
+	head, kind := peekStreamHead(conn)
+
 	// 数据面编解码：on+已协商才真正压缩；shadow 只估算不改线；其余
 	// （含 flag=off）只计数。每种包装都保留 net.Conn 语义与 CloseWrite。
 	var stream net.Conn = st
 	s.wire.streams.Add(1)
+	s.wire.noteKindStream(kind)
 	switch {
 	case s.wire.mode == ZstdOn && ag.zstd:
 		s.wire.zstdStreams.Add(1)
-		stream = relayzstd.NewConn(st, s.zstdCfg, s.wire.codec)
+		cfg := s.zstdCfg
+		cfg.Version = ag.zstdVer // 按协商版本写帧（v1 旧端/v2 持久上下文）
+		stream = relayzstd.NewConn(st, cfg, s.wire.codec)
 	case s.wire.mode == ZstdShadow:
 		stream = relayzstd.NewShadow(st, s.zstdCfg, s.wire.codec)
 	default:
@@ -2449,8 +2554,12 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
-		n, _ := s.copyBuf(stream, conn)
-		s.wire.controlIn.Add(uint64(n))
+		// control 面增量计数：整连接结束才 Add 会让 WireStats 在连接
+		// 存活期（及刚结束的竞态窗）少报 control_in，keeper 双快照与
+		// 验收 face 对账都会读到 0/滞后值。kind 分账同走增量（extra），
+		// 保 Σkind.in==control_in 在存活期快照亦成立；head 为分类已读
+		// 首包，原样回放进上行且只计一次。
+		_, _ = s.copyBuf(stream, &countingReader{r: io.MultiReader(bytes.NewReader(head), conn), n: &s.wire.controlIn, extra: &s.wire.kinds[kindIndex(kind)].in})
 		_ = closeWriteConn(stream)
 	}()
 
@@ -2459,8 +2568,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	if ds, ok := stream.(interface{ DecodeErrors() uint64 }); ok {
 		decErrBefore = ds.DecodeErrors()
 	}
-	n, _ := s.copyBuf(conn, stream)
-	s.wire.controlOut.Add(uint64(n))
+	n, _ := s.copyBuf(&countingWriter{w: conn, n: &s.wire.controlOut, extra: &s.wire.kinds[kindIndex(kind)].out}, stream)
 	if ds, ok := stream.(interface{ DecodeErrors() uint64 }); ok {
 		if after := ds.DecodeErrors(); after > decErrBefore {
 			// fail-open 已经保住字节与隧道；这里只告警，绝不主动断开。

@@ -68,11 +68,13 @@ type providerHealth struct {
 }
 
 // resolveProviderStatusDirs: explicit dirs win; nil derives env override +
-// lease-file sibling provider-status/ dirs (where the lease-pool publisher
-// writes, same rule as dash.providerStatusDirsForConfig). An explicit empty
-// slice disables health collection (tests). Home defaults are not scanned
-// here: the lease-sibling rule already covers the default layout, and
-// scanning $HOME would make collector tests depend on the host.
+// lease-file sibling provider-status/ dirs + the dash discovery defaults
+// (colab-lab state/provider-status, ~/.config/bridge/provider-status.d).
+// §2.1 2026-12-25 production readback: publisher writes under colab-lab
+// state, dash discovery scans it, collector derivation did not — every
+// pool's online stayed UNKNOWN. Default dirs are only added when they
+// exist, so tests/hosts without them keep the old isolation. An explicit
+// empty slice disables health collection (tests).
 func resolveProviderStatusDirs(opts Options) []string {
 	if opts.ProviderStatusDirs != nil {
 		return opts.ProviderStatusDirs
@@ -83,8 +85,30 @@ func resolveProviderStatusDirs(opts Options) []string {
 	if v := strings.TrimSpace(os.Getenv("COLAB_LAB_PROVIDER_STATUS_DIR")); v != "" {
 		return []string{v}
 	}
-	return ProviderStatusDirsFor(opts.ColabLeasePath, opts.KaggleLeasePath,
+	dirs := ProviderStatusDirsFor(opts.ColabLeasePath, opts.KaggleLeasePath,
 		opts.ModelScopeLeasePath, opts.ModelScopeAILeasePath, opts.LeasesPath)
+	seen := map[string]bool{}
+	for _, d := range dirs {
+		seen[d] = true
+	}
+	addExisting := func(dir string) {
+		if dir == "" || seen[dir] {
+			return
+		}
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			seen[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	if stateDir := strings.TrimSpace(os.Getenv("COLAB_LAB_STATE")); stateDir != "" {
+		addExisting(filepath.Join(stateDir, "provider-status"))
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		addExisting(filepath.Join(home, ".local", "state", "colab-lab", "provider-status"))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		addExisting(filepath.Join(home, ".config", "bridge", "provider-status.d"))
+	}
+	return dirs
 }
 
 // ProviderStatusDirsFor derives provider-status dirs from lease-file

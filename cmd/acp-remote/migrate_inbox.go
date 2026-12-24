@@ -44,6 +44,14 @@ func clipRunes(s string, limit int) string {
 }
 
 func (r *acpRunner) noteMigrationBlocked(code, detail, msg string) {
+	r.noteMigrationBlockedClassified(code, detail, msg, false, "")
+}
+
+// noteMigrationBlockedClassified 是 noteMigrationBlocked 的分型版：仅
+// 部署窗终局传 requeue=true + classification，payload 才带这两个字段，
+// 供 successor 补派消费；迁移/repo-probe 等既有调用方走无标记版，
+// 标记不会串过去。
+func (r *acpRunner) noteMigrationBlockedClassified(code, detail, msg string, requeue bool, classification string) {
 	lane := laneInboxLaneID()
 	if lane == "" {
 		return
@@ -67,6 +75,12 @@ func (r *acpRunner) noteMigrationBlocked(code, detail, msg string) {
 		"summary":     clipRunes(fmt.Sprintf("%s: %s", code, msg), 4000),
 		"error_code":  code,
 		"trace":       clipRunes(detail, 256),
+	}
+	if requeue {
+		payload["requeue"] = true
+	}
+	if classification != "" {
+		payload["classification"] = classification
 	}
 	if r != nil && r.cfg != nil {
 		payload["branch"] = os.Getenv("BRIDGE_BRANCH")

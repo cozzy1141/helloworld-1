@@ -5,7 +5,7 @@
 //
 // Wire format (per direction, starts at the first byte written in that direction):
 //
-//	8 bytes magic "BRGZSTD1" (includes codec version 1)
+//	8 bytes magic "BRGZSTD2" (includes codec version; BRGZSTD1 = legacy)
 //	repeated frame:
 //	  byte 0       frame type: 0=RAW, 1=ZSTD, 2=END
 //	  byte 1..4    wire payload length (big endian uint32)
@@ -15,10 +15,15 @@
 //
 // A reader that does not see the magic on the first bytes treats the whole
 // stream as plaintext and replays what it peeked: that is the fail-open path for
-// un-negotiated/old peers. Frames are independent, so the writer can switch
-// between RAW and ZSTD at any frame boundary (already-compressed payload or no
-// measured gain goes RAW) without breaking the stream. Each Write is framed and
-// sent immediately; no whole-stream buffering is done.
+// un-negotiated/old peers. Version 2 keeps a persistent streaming zstd
+// context per direction: each Write is flushed as one framed chunk and later
+// chunks reference earlier history instead of re-sending literals. A RAW
+// chunk (already-compressed payload or no measured gain) ends the current
+// zstd segment; the next ZSTD chunk starts a fresh segment, so RAW/ZSTD
+// switching stays safe at any frame boundary. Version 1 (legacy peers)
+// frames each chunk as an independent zstd frame. Readers auto-detect the
+// version from the magic; negotiation picks the writer version. Each Write
+// is framed and sent immediately; no whole-stream buffering is done.
 package relayzstd
 
 import (
@@ -36,14 +41,34 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Magic is the per-direction stream preamble. The last byte is the codec
-// version; bump it when the frame format changes (peers only negotiate a
-// matching version at registration).
-const Magic = "BRGZSTD1"
+// Magic is the per-direction stream preamble for the current codec version.
+// The last byte is the codec version; bump it when the frame format changes.
+const Magic = "BRGZSTD2"
 
-// Version is the codec version carried by the last byte of Magic and
-// negotiated at registration ("zstd=1").
-const Version = 1
+// MagicV1 is the legacy preamble (independent zstd frame per chunk). Readers
+// still accept it so a v1 executor keeps compressing against a new relay.
+const MagicV1 = "BRGZSTD1"
+
+// Version is the current codec version, declared at registration. The relay
+// acks "zstd=<declared>" for any supported version; an old relay that only
+// knows v1 simply does not ack, and the stream stays plaintext (safe).
+const Version = 2
+
+// LegacyVersion is the previous codec version, still negotiated and read.
+const LegacyVersion = 1
+
+// SupportedVersion reports whether a declared codec version can be acked.
+func SupportedVersion(v int) bool { return v == LegacyVersion || v == Version }
+
+// DefaultWindow caps the zstd window (history) per direction. 1MiB keeps
+// per-stream memory bounded on small executors while covering the repeat
+// distance of session JSON; review trigger: canary ratio vs window sweep.
+const DefaultWindow = 1 << 20
+
+// MaxWindow is the hard ceiling for Config.Window: no caller or env value
+// may raise the per-direction window past this, so a misconfiguration
+// cannot turn every stream into an unbounded allocation.
+const MaxWindow = 8 << 20
 
 const (
 	frameHeaderLen = 13
@@ -85,10 +110,18 @@ var crcTable = crc32.MakeTable(crc32.Castagnoli)
 //     defaults it to DefaultPlainBelow based on measured frame sizes.
 //   - MaxFrame 0 -> unlimited; callers that know their transport frame size
 //     (relay passes tunnel.MaxPayload) set it to bound per-frame memory.
+//     It also bounds the declared uncompressed length of inbound frames.
+//   - Version 0 -> current (Version); LegacyVersion writes v1 frames for a
+//     peer that negotiated zstd=1. Readers ignore it (magic auto-detect).
+//   - Window 0 -> DefaultWindow; clamped to [1KiB, MaxWindow]. The encoder
+//     never emits a larger window and the decoder rejects frames that
+//     declare one, so peer-controlled allocation stays capped.
 type Config struct {
 	Level      int
 	PlainBelow int
 	MaxFrame   int
+	Version    int
+	Window     int
 }
 
 func (c Config) withDefaults() Config {
@@ -107,7 +140,27 @@ func (c Config) withDefaults() Config {
 	if c.MaxFrame < 0 {
 		c.MaxFrame = 0
 	}
+	if c.Version != LegacyVersion {
+		c.Version = Version
+	}
+	if c.Window <= 0 {
+		c.Window = DefaultWindow
+	}
+	if c.Window < 1<<10 {
+		c.Window = 1 << 10
+	}
+	if c.Window > MaxWindow {
+		c.Window = MaxWindow
+	}
 	return c
+}
+
+// magic returns the preamble for the configured writer version.
+func (c Config) magic() string {
+	if c.Version == LegacyVersion {
+		return MagicV1
+	}
+	return Magic
 }
 
 // Stats is the process-wide (or per-stream) counter set. All fields are
@@ -187,19 +240,53 @@ func NewConn(conn net.Conn, cfg Config, stats *Stats) net.Conn {
 		cfg:          cfg,
 		stats:        stats,
 	}
-	c.r = &reader{src: bufio.NewReaderSize(cc, 16<<10), cfg: cfg, stats: stats}
+	c.r = &reader{src: bufio.NewReaderSize(cc, 16<<10), cfg: cfg, stats: stats, queue: &decQueue{}}
 	c.w = &writer{dst: cc, cfg: cfg, stats: stats}
 	if enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(cfg.Level)),
-		zstd.WithEncoderConcurrency(1)); err == nil {
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(cfg.Window)); err == nil {
 		c.w.enc = enc
+		if cfg.Version == Version {
+			// Persistent streaming context: the encoder writes into seg,
+			// each chunk is Flush()ed out as one framed payload and the
+			// history carries into the next chunk.
+			enc.Reset(&c.w.seg)
+		}
 	}
+	maxMem := uint64(cfg.Window) + uint64(maxFrameOr(cfg.MaxFrame, 16<<20))
 	if dec, err := zstd.NewReader(nil,
 		zstd.WithDecoderConcurrency(1),
-		zstd.WithDecoderLowmem(true)); err == nil {
+		zstd.WithDecoderLowmem(true),
+		zstd.WithDecoderMaxWindow(uint64(cfg.Window)),
+		zstd.WithDecoderMaxMemory(maxMem)); err == nil {
 		c.r.dec = dec
 	}
 	return c
+}
+
+func maxFrameOr(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+// decQueue is the streaming decoder's input: framed payloads are appended
+// one chunk at a time and the decoder reads exactly the declared rawLen.
+// An empty queue reports errDecWouldBlock instead of EOF, so the decoder
+// stays alive for the next chunk (verified against klauspost/compress).
+type decQueue struct{ buf []byte }
+
+var errDecWouldBlock = errors.New("relayzstd: decoder input would block")
+
+func (q *decQueue) Read(p []byte) (int, error) {
+	if len(q.buf) == 0 {
+		return 0, errDecWouldBlock
+	}
+	n := copy(p, q.buf)
+	q.buf = q.buf[n:]
+	return n, nil
 }
 
 // NewShadow wraps conn with a counter-only codec: reads and writes are passed
@@ -214,7 +301,8 @@ func NewShadow(conn net.Conn, cfg Config, stats *Stats) net.Conn {
 	s := &shadowConn{Conn: conn, cfg: cfg, stats: stats}
 	if enc, err := zstd.NewWriter(nil,
 		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(cfg.Level)),
-		zstd.WithEncoderConcurrency(1)); err == nil {
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(cfg.Window)); err == nil {
 		s.enc = enc
 	}
 	return s
@@ -292,7 +380,11 @@ func (c *Conn) CloseWrite() error {
 
 // Close aborts the stream. A clean direction end must use CloseWrite so the
 // peer can distinguish END from a truncated stream.
-func (c *Conn) Close() error { return c.countingConn.Close() }
+func (c *Conn) Close() error {
+	c.w.closeCodec()
+	c.r.closeCodec()
+	return c.countingConn.Close()
+}
 
 // DecodeErrors reports this stream's fail-open count (not the process total),
 // so relay can alert on the exact stream without blaming a concurrent one.
@@ -310,10 +402,20 @@ type writer struct {
 	stats       *Stats
 	enc         *zstd.Encoder
 	scratch     []byte
+	seg         bytes.Buffer // v2 streaming segment output, flushed per chunk
 	wroteHeader bool
 	plain       bool
 	decided     bool
 	err         error
+}
+
+func (w *writer) closeCodec() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.enc != nil {
+		_ = w.enc.Close()
+		w.enc = nil
+	}
 }
 
 func (w *writer) Write(p []byte) (int, error) {
@@ -360,21 +462,43 @@ func (w *writer) Write(p []byte) (int, error) {
 
 func (w *writer) writeFrameLocked(chunk []byte) error {
 	if !w.wroteHeader {
-		if err := writeFull(w.dst, []byte(Magic)); err != nil {
+		if err := writeFull(w.dst, []byte(w.cfg.magic())); err != nil {
 			return err
 		}
 		w.wroteHeader = true
 	}
 	typ := frameRaw
 	payload := chunk
-	if !alreadyCompressed(chunk) && w.enc != nil {
+	switch {
+	case alreadyCompressed(chunk):
+		w.stats.skippedAlready.Add(1)
+		w.resetSegmentLocked()
+	case w.enc == nil:
+		// Encoder construction failed: RAW keeps the stream correct.
+	case w.cfg.Version == LegacyVersion:
 		w.scratch = w.enc.EncodeAll(chunk, w.scratch[:0])
 		if len(w.scratch) < len(chunk) {
 			typ = frameZstd
 			payload = w.scratch
 		}
-	} else if alreadyCompressed(chunk) {
-		w.stats.skippedAlready.Add(1)
+	default:
+		// v2 persistent context: feed the chunk, flush, and only keep the
+		// compressed payload if it actually shrank. On no gain the chunk
+		// goes RAW and the segment resets, so encoder/decoder history
+		// never diverge over a chunk the decoder did not feed through.
+		w.seg.Reset()
+		if _, err := w.enc.Write(chunk); err != nil {
+			return err
+		}
+		if err := w.enc.Flush(); err != nil {
+			return err
+		}
+		if w.seg.Len() < len(chunk) {
+			typ = frameZstd
+			payload = w.seg.Bytes()
+		} else {
+			w.resetSegmentLocked()
+		}
 	}
 	var hdr [frameHeaderLen]byte
 	hdr[0] = typ
@@ -397,6 +521,16 @@ func (w *writer) writeFrameLocked(chunk []byte) error {
 	return nil
 }
 
+// resetSegmentLocked ends the current v2 zstd segment after a RAW chunk:
+// the next ZSTD chunk starts a fresh frame whose history the decoder can
+// rebuild from that chunk onward.
+func (w *writer) resetSegmentLocked() {
+	if w.cfg.Version == Version && w.enc != nil {
+		w.seg.Reset()
+		w.enc.Reset(&w.seg)
+	}
+}
+
 func (w *writer) end() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -407,7 +541,7 @@ func (w *writer) end() error {
 		return nil
 	}
 	if !w.wroteHeader {
-		if err := writeFull(w.dst, []byte(Magic)); err != nil {
+		if err := writeFull(w.dst, []byte(w.cfg.magic())); err != nil {
 			w.err = err
 			return err
 		}
@@ -429,10 +563,21 @@ type reader struct {
 	cfg          Config
 	stats        *Stats
 	dec          *zstd.Decoder
-	state        int // 0=undetected, 1=framed, 2=plain, 3=terminal
+	queue        *decQueue // v2 streaming decoder input
+	version      int       // detected from magic: LegacyVersion or Version
+	state        int       // 0=undetected, 1=framed, 2=plain, 3=terminal
 	pending      []byte
 	decodeErrors uint64 // this stream only; Stats keeps the process total
 	err          error
+}
+
+func (r *reader) closeCodec() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.dec != nil {
+		r.dec.Close()
+		r.dec = nil
+	}
 }
 
 const (
@@ -495,12 +640,22 @@ func (r *reader) detectLocked() error {
 			return nil
 		}
 		peeked = append(peeked, b)
-		if b != Magic[i] {
+		// Last byte is the codec version: accept v1 (legacy) and v2
+		// (persistent context); anything else is plaintext fail-open.
+		match := b == Magic[i] || (i == len(Magic)-1 && b == MagicV1[i])
+		if !match {
 			r.pending = peeked
 			r.state = statePlain
 			r.stats.fallbacksIn.Add(1)
 			return nil
 		}
+	}
+	r.version = Version
+	if peeked[len(Magic)-1] == MagicV1[len(MagicV1)-1] {
+		r.version = LegacyVersion
+	} else if r.dec != nil {
+		// v2: bind the persistent decoder to the chunk queue once.
+		_ = r.dec.Reset(r.queue)
 	}
 	r.state = stateFramed
 	return nil
@@ -534,6 +689,11 @@ func (r *reader) readFrameLocked() error {
 	if r.cfg.MaxFrame > 0 && wireLen > uint32(r.cfg.MaxFrame) {
 		return fmt.Errorf("%w: frame %d exceeds max %d", ErrCorruptFrame, wireLen, r.cfg.MaxFrame)
 	}
+	// rawLen is peer-declared too: bound it before any allocation/decode so
+	// a tiny wire frame cannot expand into an unbounded buffer (zip bomb).
+	if r.cfg.MaxFrame > 0 && rawLen > uint32(r.cfg.MaxFrame) {
+		return fmt.Errorf("%w: raw length %d exceeds max %d", ErrCorruptFrame, rawLen, r.cfg.MaxFrame)
+	}
 	payload := make([]byte, wireLen)
 	if _, err := io.ReadFull(r.src, payload); err != nil {
 		r.stats.truncated.Add(1)
@@ -547,11 +707,24 @@ func (r *reader) readFrameLocked() error {
 		}
 		out = payload
 		r.stats.rawFramesIn.Add(1)
+		if r.version == Version && r.dec != nil {
+			// RAW ended the writer's segment; drop decoder history to match.
+			r.queue.buf = r.queue.buf[:0]
+			_ = r.dec.Reset(r.queue)
+		}
 	case frameZstd:
 		if r.dec == nil {
 			return r.failOpenLocked(payload)
 		}
-		decoded, err := r.dec.DecodeAll(payload, nil)
+		var decoded []byte
+		var err error
+		if r.version == Version {
+			r.queue.buf = append(r.queue.buf, payload...)
+			decoded = make([]byte, rawLen)
+			_, err = io.ReadFull(r.dec, decoded)
+		} else {
+			decoded, err = r.dec.DecodeAll(payload, nil)
+		}
 		if err != nil {
 			return r.failOpenLocked(payload)
 		}

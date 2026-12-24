@@ -465,6 +465,9 @@ func (r *acpRunner) gateSuspendCap(deadline time.Time) bool {
 }
 
 func (r *acpRunner) awaitAdmission(deadline time.Time, targets []preflight.Target, rejected string) (time.Time, []preflight.Target, string) {
+	// 新一轮准入清掉上一轮的部署窗分型：只有本轮 hold 到期且 cred 面
+	// 仍不可用才重新置位（见 holdForCredPlane），不跨轮次粘性。
+	r.credDeployWindowExhausted = false
 	if r.gateSuspendCap(deadline) && !time.Now().Before(deadline) {
 		return time.Time{}, nil, rejected
 	}
@@ -512,10 +515,18 @@ func (r *acpRunner) queueExhausted(rejected string) (int, string) {
 	msg := fmt.Sprintf("连接期排队预算耗尽（%s）仍未拿到可用租约：%s（trace=%s）",
 		r.waitBudget(r.f), rejected, r.cfg.trace)
 	r.logf("DISPATCH-QUEUE-EXHAUSTED trace=%s %s", r.cfg.trace, msg)
+	// 部署窗分型只认 hold 置位的类型化状态（deadline 到期且 cred 面仍
+	// 不可用），禁止匹配 rejected 字符串；ctx 已取消不算部署窗终局。
+	// 上游帧 data、任务终局、decision、inbox 四处 error_code 一致。
+	deployWindow := r.credDeployWindowExhausted && (r.ctx == nil || r.ctx.Err() == nil)
+	errCode := "dispatch_queue_exhausted"
+	if deployWindow {
+		errCode = credDeployWindowErrorCode
+	}
 	blockedData := map[string]any{
-		"error_code":  "dispatch_queue_exhausted",
+		"error_code":  errCode,
 		"recoverable": false,
-		"stop_reason": "dispatch_queue_exhausted_blocked",
+		"stop_reason": errCode + "_blocked",
 	}
 	for _, id := range r.dh.pendingPrompts() {
 		r.writeUpstream(jsonRPCErrorData(id, -32000, msg, blockedData))
@@ -530,9 +541,13 @@ func (r *acpRunner) queueExhausted(rejected string) (int, string) {
 	}
 	r.emitEnd(1, "queue exhausted: "+msg, true)
 	r.stopSessionSync()
-	r.decisionf("spawn", "fail", "dispatch_queue_exhausted", "reason=%s", msg)
-	r.endAttempt(1, msg, "dispatch_queue_exhausted")
-	r.noteMigrationBlocked("dispatch_queue_exhausted", rejected, msg)
+	r.decisionf("spawn", "fail", errCode, "reason=%s", msg)
+	r.endAttempt(1, msg, errCode)
+	if deployWindow {
+		r.noteMigrationBlockedClassified(errCode, rejected, msg, true, credDeployWindowClassification)
+	} else {
+		r.noteMigrationBlocked(errCode, rejected, msg)
+	}
 	return 1, msg
 }
 

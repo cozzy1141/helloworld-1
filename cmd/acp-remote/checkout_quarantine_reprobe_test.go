@@ -40,7 +40,7 @@ func checkoutGateLogRunner(t *testing.T, local, remote string, st *sched.ColabRu
 	return r, &logs
 }
 
-// TTL 到期 + origin 已恢复：只读复探后清隔离并记事件；cooldown 原样保留。
+// TTL 到期 + origin 已恢复：复探就绪直接清隔离（无需 repair）并记事件；cooldown 原样保留。
 func TestCheckoutGateExpiredReprobeClearsWhenOriginRecovered(t *testing.T) {
 	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
 	remote := "/work/bridge"
@@ -63,7 +63,7 @@ func TestCheckoutGateExpiredReprobeClearsWhenOriginRecovered(t *testing.T) {
 		t.Fatalf("TTL 到期且 origin 可达应解除隔离：%v", err)
 	}
 	if fc.pushed != 0 {
-		t.Fatalf("只读复探不应重推，pushed=%d", fc.pushed)
+		t.Fatalf("复探已就绪不应 repair/重推，pushed=%d", fc.pushed)
 	}
 	st.Reload()
 	h := st.Health["colab-a"]
@@ -78,8 +78,9 @@ func TestCheckoutGateExpiredReprobeClearsWhenOriginRecovered(t *testing.T) {
 	}
 }
 
-// TTL 到期 + origin 仍不可达：严格只读续期，保留原 reason/since，不重推、
-// 不清 cooldown，并继续以 errCheckoutQuarantined 拒绝绑定。
+// TTL 到期 + origin 仍不可达：先 repair（本夹具无 clone 绑定，走重推）再
+// 复探；仍失败带新证据续隔离（reason 更新、attempts=1、退避 15m、since
+// 保留），不清 cooldown，并继续以 errCheckoutQuarantined 拒绝绑定。
 func TestCheckoutGateExpiredReprobeRenewsWhenOriginStillUnreachable(t *testing.T) {
 	local := writeWorkspace(t, map[string]string{"go.mod": "module x\n"})
 	remote := "/work/newapi"
@@ -105,19 +106,24 @@ func TestCheckoutGateExpiredReprobeRenewsWhenOriginStillUnreachable(t *testing.T
 	if !errors.Is(err, errCheckoutQuarantined) {
 		t.Fatalf("origin 仍不可达应继续隔离，got %v", err)
 	}
-	if fc.pushed != 0 {
-		t.Fatalf("到期复探必须只读，不得重推修复，pushed=%d", fc.pushed)
+	if fc.pushed != 1 {
+		t.Fatalf("到期未就绪应先 repair 一次再复探，pushed=%d", fc.pushed)
 	}
 	st.Reload()
 	h := st.Health["colab-a"]
-	if !h.CheckoutQuarantined || h.CheckoutPath != remote || h.CheckoutReason != "origin 不可达" {
-		t.Fatalf("续期应保留隔离信息：%+v", h)
+	if !h.CheckoutQuarantined || h.CheckoutPath != remote ||
+		!strings.Contains(h.CheckoutReason, "origin 不可达") || !strings.Contains(h.CheckoutReason, "404") {
+		t.Fatalf("续期应保留隔离并写入新证据 reason：%+v", h)
+	}
+	if h.CheckoutAttempts != 1 {
+		t.Fatalf("续期 attempts 应递增到 1：%+v", h)
 	}
 	if h.CheckoutSince != since.Unix() {
 		t.Fatalf("续期应保留 since：got %d want %d", h.CheckoutSince, since.Unix())
 	}
-	if h.CheckoutUntil <= oldUntil || h.CheckoutUntil < now.Add(sched.DefaultCheckoutQuarantineTTL).Unix()-2 {
-		t.Fatalf("续期应滚动 TTL：old=%d new=%d", oldUntil, h.CheckoutUntil)
+	if h.CheckoutUntil <= oldUntil || h.CheckoutUntil < now.Add(sched.DefaultCheckoutQuarantineTTL).Unix()-2 ||
+		h.CheckoutUntil > now.Add(sched.DefaultCheckoutQuarantineTTL).Unix()+5 {
+		t.Fatalf("续期应按 attempts=1 退避滚动 TTL（15m）：old=%d new=%d", oldUntil, h.CheckoutUntil)
 	}
 	if h.CheckoutCheckedAt < now.Unix()-2 {
 		t.Fatalf("续期应记录复探时间：%+v", h)
@@ -130,6 +136,6 @@ func TestCheckoutGateExpiredReprobeRenewsWhenOriginStillUnreachable(t *testing.T
 	}
 	joined := strings.Join(*logs, "\n")
 	if !strings.Contains(joined, "HTTP 404") || !strings.Contains(joined, "returned error: 404") {
-		t.Fatalf("到期只读复探日志应保留新探测的分型与失败原文：%s", joined)
+		t.Fatalf("到期 repair 后复探日志应保留新探测的分型与失败原文：%s", joined)
 	}
 }

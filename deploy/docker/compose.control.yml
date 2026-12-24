@@ -179,6 +179,11 @@ services:
       # 避免 dash 读到 codeg.db；与下方 CODEG_ACP_TRANSCRIPTS 对齐。部署前
       # 确认宿主源目录存在，否则 docker 建 root 属主空目录、计数变假 0。
       - /home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro
+      # provider-status 健康事实：发布器写 colab-lab state 下，dash discovery
+      # 与 collector 推导都扫 ~/.local/state/colab-lab/provider-status；
+      # 不挂则容器内恒缺失、三池 online 全 UNKNOWN（§2.1 2026-12-25 回读）。
+      # 只挂 provider-status 子目录 ro；部署前确认宿主源目录存在。
+      - /home/collin/.local/state/colab-lab/provider-status:/home/bridge/.local/state/colab-lab/provider-status:ro
       - /etc/os-release:/host-os-release:ro
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
     environment:
@@ -497,8 +502,11 @@ services:
     <<: *control-image
     container_name: bridge-cred-lease
     profiles: ["cred-lease"]
+    # 等 broker healthcheck（18996/healthz）过才起，避免 admin.sock 未就绪
+    # 时 watch 失败退出 Restarting（旧绕行是脚本 sleep 25，未入仓）。
     depends_on:
-      - cred-broker
+      cred-broker:
+        condition: service_healthy
     environment:
       HOME: /home/bridge
       BRIDGE_CRED_LEASE_BOOTSTRAP: "on"

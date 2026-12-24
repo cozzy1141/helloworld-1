@@ -130,3 +130,18 @@ func DecideCloneTier(g Grant, ref string, promisor PromisorState) (ClonePlan, *D
 		Args:   cloneArgs(ref, true, true),
 		Reason: "ordinary lane checkout; blobs fetched lazily over the broker"}, nil
 }
+
+// GrantsHaveMergeBinding reports whether any grant carries a valid merge
+// binding (explicit MergeRef or legacy AllowIntegration form). Checkout
+// repair uses it to pick the full clone tier: a merge session must never
+// be repaired into a shallow/partial checkout. An invalid merge shape
+// does not count (fail-closed to the ordinary recipe; authorization
+// itself still refuses such grants elsewhere).
+func GrantsHaveMergeBinding(grants []Grant) bool {
+	for _, g := range grants {
+		if _, has, err := mergeGrantTarget(g); err == nil && has {
+			return true
+		}
+	}
+	return false
+}

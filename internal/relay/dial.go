@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -26,12 +27,35 @@ func Dial(ctx context.Context, registerURL, name, token string, opt tunnel.Optio
 	return DialWithLease(ctx, registerURL, name, token, "", opt)
 }
 
+// ErrZstdNotNegotiated：执行端 env BRIDGE_RELAY_ZSTD=on 但 REGISTER ack
+// 未确认支持的 zstd 版本（relay 未开/旧 relay/能力缺失）。fail-close 报错
+// 退出，禁止静默明文透传（frames=0 曾因此长期无声）。
+var ErrZstdNotNegotiated = errors.New("relay zstd not negotiated")
+
+func requireZstdNegotiated(envMode, ack string) error {
+	if ParseZstdMode(envMode) != ZstdOn {
+		return nil
+	}
+	for _, f := range strings.Fields(ack) {
+		if v, ok := strings.CutPrefix(f, "zstd="); ok {
+			if n, err := strconv.Atoi(v); err == nil && relayzstd.SupportedVersion(n) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: BRIDGE_RELAY_ZSTD=on but ack %q lacks supported zstd=<version> (relay mode off/shadow or old relay/binary capability gap); refusing silent plaintext", ErrZstdNotNegotiated, ack)
+}
+
 // Identity 是阶段 3 的注册身份。RunID 对应 frp 的 runID：同一实例重连才
 // 能顶替同名隧道；IDKey 对应 NATS 的幂等键：2 分钟内同键请求被去重为空操作。
 // 两者都为空时走 legacy 注册语义，老执行端零改动。
 type Identity struct {
 	RunID string
 	IDKey string
+	// Version 是执行端 binary 版本（cmd/bridge Version），随注册帧上报，
+	// relay 落 backend_states.agent_version / agents[].version 供回读判
+	// 「执行端是否已换新 binary」。空 = 旧执行端未上报，显形为空串。
+	Version string
 }
 
 // ErrRegisterNoop 表示 relay 判定“健康隧道已由本实例持有，注册是无操作”
@@ -88,6 +112,7 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 		// 声明流级 zstd 能力；旧 relay 忽略该字段，旧执行端不发。
 		// relay 只有显式 on 才会在 ack 里回 zstd=1，届时才装 codec。
 		Zstd:     relayzstd.Version,
+		Version:  id.Version,
 		Lease:    lease,
 		RunID:    id.RunID,
 		IDKey:    id.IDKey,
@@ -126,6 +151,10 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 		}
 		return nil, fmt.Errorf("register rejected: %s", ack)
 	}
+	if err := requireZstdNegotiated(os.Getenv("BRIDGE_RELAY_ZSTD"), ack); err != nil {
+		ws.Close()
+		return nil, err
+	}
 	_ = ws.SetReadDeadline(time.Time{})
 	_ = ws.SetWriteDeadline(time.Time{})
 
@@ -136,10 +165,16 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 		switch {
 		case f == "mux=2":
 			opt.V2 = true
-		case f == "zstd=1":
-			// 只在 relay 明确确认后包装 Accept 流。未确认（旧 relay / flag
-			// off / shadow）时保持零行为变化。
+		case strings.HasPrefix(f, "zstd="):
+			// 只在 relay 明确确认后包装 Accept 流，codec 版本以 ack 为准
+			// （zstd=1 旧 relay/旧协商、zstd=2 持久上下文）。未知版本
+			// 不装 codec，明文降级。未确认（flag off/shadow）零行为变化。
+			v, err := strconv.Atoi(strings.TrimPrefix(f, "zstd="))
+			if err != nil || !relayzstd.SupportedVersion(v) {
+				continue
+			}
 			cfg := codecConfig(Config{})
+			cfg.Version = v
 			opt.AcceptWrapper = func(c net.Conn) net.Conn {
 				return relayzstd.NewConn(c, cfg, codecStats)
 			}

@@ -2227,6 +2227,11 @@ type acpRunner struct {
 	// requeueWanted 由 runTargets 在「所有远端都没绑定成功」时置位：
 	// 延迟绑定模式下这意味着会话还没在任何租约上跑过，可以回到排队态。
 	requeueWanted bool
+	// credDeployWindowExhausted 是类型化的部署窗终局状态（见
+	// cred_deploy_hold.go）：仅 hold 因 deadline 到期且到期时 cred 面仍
+	// 不可用才置位；hold 恢复/ctx 取消/新一轮 awaitAdmission 都清除，
+	// 不跨轮次粘性。queueExhausted 据此分型，禁止字符串匹配 rejected。
+	credDeployWindowExhausted bool
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
@@ -4221,7 +4226,7 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
 			r.cfg.trace, localCwd, remoteCwd, sizeBytes, max)
 	}
-	tarBytes, transferred, szErr := r.pushWorkspaceWithMode(sctx, c, trigger, localCwd, remoteCwd, max)
+	tarBytes, transferred, szErr := r.pushWorkspaceWithModeManifest(sctx, c, trigger, localCwd, remoteCwd, max, local)
 	if szErr != nil {
 		szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", localCwd, remoteCwd, szErr)
 	} else if transferred {
@@ -4328,6 +4333,7 @@ if [ -e "$dir/.git" ]; then echo gitdir=1; fi
 # 忽略 bridge/agent 自己写入的元数据；只有项目内容才算非空，避免把
 # 空工作区上发布过 manifest 误判成“已证实损坏”。
 if ls -A "$dir" 2>/dev/null | grep -v -E '^(\.pi|\.bridge-workspace-manifest\.json)$' | grep -q .; then echo entries=1; fi
+if ls -A "$dir" 2>/dev/null | grep -q .; then echo physical_entries=1; fi
 if git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1; then echo head=1; fi
 origin=$(git -C "$dir" config --local --get remote.origin.url 2>/dev/null)
 if [ -n "$origin" ]; then printf 'origin=%s\n' "$origin"; fi
@@ -4430,6 +4436,8 @@ func parseCheckoutProbe(out string) sched.CheckoutProbe {
 			p.GitDir = v == "1"
 		case "entries":
 			p.HasEntries = v == "1"
+		case "physical_entries":
+			p.HasPhysicalEntries = v == "1"
 		case "head":
 			p.HeadOK = v == "1"
 		case "origin":
@@ -4701,6 +4709,9 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	}
 	gateRemote := src.Remote
 	instanceID = strings.TrimSpace(instanceID)
+	// wsync 四仓 provisioning 接线（默认关，BRIDGE_WSYNC_PROVISION=1 启用）：
+	// 同租约实例只跑一次，失败记行不阻断 checkout 门。
+	r.maybeProvisionWorkspaces(ctx, c, backend, instanceID, gateRemote)
 	now := time.Now()
 	expiredReprobe := false
 	if st := r.colabState(); st != nil {
@@ -4731,40 +4742,37 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		r.decisionf("checkout", "ok", "-", "backend=%s path=%s", backend, gateRemote)
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		if expiredReprobe {
-			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期只读复探：origin 可达，解除隔离）",
+			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期复探就绪，无需 repair，解除隔离）",
 				r.cfg.trace, backend, gateRemote)
 		}
 		return nil
 	}
-	// TTL 到期后的复探严格只读：不再重推修复；仍不可达就续期并继续隔离。
-	// 续期只滚动 TTL/复探时间，保留原 reason/since，且绝不触碰 cooldown。
-	if expiredReprobe {
-		reason := checkoutDamageReason(probe)
-		if reason == "" {
-			reason = probe.NotReadyReason()
-		}
-		if reason == "" {
-			reason = "checkout still not ready"
-		}
-		if st := r.colabState(); st != nil {
-			if err := st.RenewCheckoutQuarantineFor(backend, instanceID, gateRemote, now); err != nil {
-				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
-					r.cfg.trace, backend, err)
-			}
-		}
-		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
-			r.cfg.trace, backend, gateRemote, reason)
-		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
-	}
+	// TTL 到期且未就绪：不再只读复探续期（旧行为可修 checkout 永不自愈），
+	// 落入下方既有流水先 repair 再复探；成功清隔离，失败在尾部带新证据
+	// 续隔离并退避（attempts++/ExpiresAt 后移），不无限循环。
+	// 空工作区：repo 可解析且物理空 = 缺仓，同样先 repair（clone 补 .git），
+	// repair 后仍空才降级放行；repo 不可解析（非仓工作区）或仅含
+	// .pi/manifest 元数据（物理非空，clone 脚本必拒）保留 allow_empty
+	// 现状，不进 repair、不删元数据（到期与否同此安全门）。
 	if probe.EmptyWorkspace() {
-		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s", backend, gateRemote)
-		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
-			r.cfg.trace, backend, gateRemote)
-		return nil
+		if _, repoOK := r.checkoutRepoForPath(gateRemote); !repoOK || probe.HasPhysicalEntries {
+			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+			r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s", backend, gateRemote)
+			r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
+				r.cfg.trace, backend, gateRemote)
+			return nil
+		}
 	}
 	reason := checkoutDamageReason(probe)
+	if reason == "" && probe.EmptyWorkspace() {
+		// 物理空目录 + repo 可解析 = 缺仓（或 TTL 到期应先 repair）：
+		// 合成 reason 落入 repair→复探→隔离链；repair 后仍空走下方
+		// allow_empty，repair 被跳过/失败则带此证据续隔离退避。
+		reason = "空工作区缺 .git（视为缺仓）"
+	}
 	if reason == "" {
+		// 无法确证损坏：隔离依据已不存在，清掉到期记录避免每轮重复进入。
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=not-confirmed-damage", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
 			r.cfg.trace, backend, gateRemote)
@@ -4773,6 +4781,10 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	r.decisionf("checkout", "not_ready", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
 	r.logf("DISPATCH-CHECKOUT-NOT-READY trace=%s backend=%s path=%s reason=%s",
 		r.cfg.trace, backend, gateRemote, reason)
+	if expiredReprobe {
+		r.logf("DISPATCH-CHECKOUT-REPROBE-REPAIR trace=%s backend=%s path=%s reason=%s（TTL 到期先 repair 再复探）",
+			r.cfg.trace, backend, gateRemote, reason)
+	}
 
 	// 一次修复：无条件重推（manifest 一致也可能缺 .git，不能只信清单）。
 	// 本地同步源缺失/非权威时明确跳过重推；远端探测已证实损坏则继续隔离，
@@ -4780,6 +4792,12 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	skipped, err := r.repairCheckout(ctx, c, src)
 	if err != nil {
 		r.decisionf("checkout", "fail", "sync_failed", "backend=%s path=%s stage=repair err=%v", backend, gateRemote, err)
+		if expiredReprobe {
+			// 到期 repair 本身失败也必须续隔离退避，否则记录保持过期、
+			// 每次放置都重复 repair；证据带 repair 错误，仍返原 err。
+			r.renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote,
+				fmt.Sprintf("checkout repair 失败: %v", err))
+		}
 		return err
 	}
 	if skipped {
@@ -4804,17 +4822,19 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		if probe.Ready() {
 			r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
 			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+			if expiredReprobe {
+				r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s stage=after_repair（TTL 到期 repair 后复探就绪，解除隔离）",
+					r.cfg.trace, backend, gateRemote)
+			}
 			return nil
 		}
-		if probe.EmptyWorkspace() {
-			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-			r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
-			r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
-				r.cfg.trace, backend, gateRemote)
-			return nil
-		}
+		// repair 后仍空不再 allow_empty：合成 reason 落隔离换端。
 		reason = checkoutDamageReason(probe)
+		if reason == "" && probe.EmptyWorkspace() {
+			reason = "空工作区缺 .git（修复后仍为空，视为缺仓）"
+		}
 		if reason == "" {
+			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 			r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
 			r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s stage=after_repair reason=not-confirmed-damage（不隔离）",
 				r.cfg.trace, backend, gateRemote)
@@ -4827,6 +4847,13 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
+	r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
+	if expiredReprobe {
+		// 到期 repair+复探仍失败：带新证据续隔离（Since 保留、attempts++、
+		// ExpiresAt 退避后移），而不是重写一条 attempts 清零的新隔离。
+		r.renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote, reason)
+		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+	}
 	if st := r.colabState(); st != nil {
 		if err := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
 			r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
@@ -4835,10 +4862,40 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 				r.cfg.trace, backend, err)
 		}
 	}
-	r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
 	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s reason=%s",
 		r.cfg.trace, backend, instanceID, gateRemote, reason)
 	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+}
+
+// renewExpiredCheckoutQuarantine 续期一条 TTL 到期且 repair/复探仍失败的
+// 隔离：新证据写入 Reason、Attempts 递增、ExpiresAt 按退避后移（Since 与
+// cooldown 不动），并回读 attempts/until 记事件。退避期内 Active 隔离会
+// 在探测前挡住放置，不会无限重复 repair。
+func (r *acpRunner) renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote, reason string) {
+	st := r.colabState()
+	if st == nil {
+		return
+	}
+	if err := st.RenewCheckoutQuarantineWithEvidenceFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
+		r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
+			"backend=%s path=%s err=%v", backend, gateRemote, err)
+		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
+			r.cfg.trace, backend, err)
+		return
+	}
+	attempts, until := 0, int64(0)
+	if h, ok := st.Health[backend]; ok {
+		for _, rec := range h.CheckoutQuarantines {
+			if rec.Repo == gateRemote {
+				attempts, until = rec.Attempts, rec.ExpiresAt
+			}
+		}
+		if attempts == 0 {
+			attempts, until = h.CheckoutAttempts, h.CheckoutUntil
+		}
+	}
+	r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s attempts=%d until=%d reason=%s（TTL 到期 repair 后仍未就绪，带新证据续隔离退避）",
+		r.cfg.trace, backend, gateRemote, attempts, until, reason)
 }
 
 // colabState 返回当前调度器的 Colab 状态面（可能为 nil）。

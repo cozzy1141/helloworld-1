@@ -337,15 +337,16 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 	agents := g.rs.Agents()
 	names := g.rs.BackendNames()
 	st := relayctl.GroupStatus{
-		ID:         g.id,
-		Listen:     g.listen,
-		Enabled:    enabled,
-		Agents:     len(agents),
-		AgentsZstd: g.rs.AgentsZstd(),
-		Members:    names,
-		Backends:   names,
-		Error:      errText,
-		Updated:    time.Now().Unix(),
+		ID:              g.id,
+		Listen:          g.listen,
+		Enabled:         enabled,
+		Agents:          len(agents),
+		AgentsZstd:      g.rs.AgentsZstd(),
+		AgentsPlaintext: g.rs.AgentsPlaintext(),
+		Members:         names,
+		Backends:        names,
+		Error:           errText,
+		Updated:         time.Now().Unix(),
 	}
 	// 后端端口级状态：绑端口失败与 REGISTER 被拒原因也落盘，
 	// 面板才能分清“端口被占用”与“没有执行端挂载”。
@@ -360,6 +361,9 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 			RejectAt:        bs.RejectAt,
 			AgentRegistered: bs.AgentRegistered,
 			ZstdNegotiated:  bs.ZstdNegotiated,
+			AgentVersion:    bs.AgentVersion,
+			ZstdVersion:     bs.ZstdVersion,
+			ZstdDowngrade:   bs.ZstdDowngrade,
 		})
 	}
 	if r, ok := g.rs.LastReject(); ok {
@@ -699,6 +703,13 @@ func allPortsListening(ports []int) bool {
 // Kept as a pure function so the relay-status.json -> bridgedb path is unit
 // tested without spinning a relay group.
 func wireStatus(w relay.WireStats) *relayctl.WireStats {
+	var byKind map[string]relayctl.KindStats
+	if len(w.ByKind) > 0 {
+		byKind = make(map[string]relayctl.KindStats, len(w.ByKind))
+		for k, v := range w.ByKind {
+			byKind[k] = relayctl.KindStats{Streams: v.Streams, In: v.In, Out: v.Out}
+		}
+	}
 	return &relayctl.WireStats{
 		Mode: w.Mode, ControlIn: w.ControlIn, ControlOut: w.ControlOut,
 		TunnelIn: w.TunnelIn, TunnelOut: w.TunnelOut,
@@ -710,6 +721,6 @@ func wireStatus(w relay.WireStats) *relayctl.WireStats {
 		DecodeErrors: w.DecodeErrors, Truncated: w.Truncated,
 		ShadowCompressedIn: w.ShadowCompressedIn, ShadowCompressedOut: w.ShadowCompressedOut,
 		SkippedAlreadyCompressed: w.SkippedAlreadyCompressed, ZstdStreams: w.ZstdStreams,
-		Streams: w.Streams,
+		Streams: w.Streams, ByKind: byKind,
 	}
 }

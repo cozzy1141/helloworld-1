@@ -363,6 +363,7 @@ const (
 	workspacePushModeEnvName = "BRIDGE_WORKSPACE_PUSH_MODE"
 	pushShadowEnvName        = "BRIDGE_PUSH_SHADOW"
 	workspacePushIncrEnvName = "BRIDGE_WORKSPACE_PUSH_INCREMENTAL"
+	workspacePushCASEnvName  = "BRIDGE_WORKSPACE_PUSH_CAS"
 	sessionGitDedupEnvName   = "BRIDGE_SESSION_GIT_SNAPSHOT_DEDUP_ZSTD"
 )
 
@@ -373,7 +374,7 @@ func injectPushEnv(env map[string]string) {
 	if env == nil {
 		return
 	}
-	for _, name := range []string{workspacePushModeEnvName, pushShadowEnvName, workspacePushIncrEnvName, sessionGitDedupEnvName} {
+	for _, name := range []string{workspacePushModeEnvName, pushShadowEnvName, workspacePushIncrEnvName, workspacePushCASEnvName, sessionGitDedupEnvName} {
 		v, ok := os.LookupEnv(name)
 		if !ok || strings.TrimSpace(v) == "" {
 			continue

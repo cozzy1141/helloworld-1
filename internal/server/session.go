@@ -884,7 +884,24 @@ func (s *Server) startSession(id, token, commandID, cwd string, argv []string, t
 	sess.pumps.Add(2)
 	go func() {
 		defer sess.pumps.Done()
-		pumpPipe(p.stdout, func(b []byte) { sess.appendOutput(proto.TypeStdout, b) })
+		// 工具结果 wire 侧截断：入环/上隧道前有界化（wirecap.go，env 默认开）。
+		wc := newWireCapper(id)
+		if wc == nil {
+			pumpPipe(p.stdout, func(b []byte) { sess.appendOutput(proto.TypeStdout, b) })
+			return
+		}
+		pumpPipe(p.stdout, func(b []byte) {
+			if out := wc.feed(b); len(out) > 0 {
+				sess.appendOutput(proto.TypeStdout, out)
+			}
+		})
+		if out := wc.flush(); len(out) > 0 {
+			sess.appendOutput(proto.TypeStdout, out)
+		}
+		st := wc.stats()
+		logf("wirecap session=%s lines=%d tool_lines=%d truncated=%d omitted=%d in=%d out=%d overflow=%d",
+			id, st.Lines, st.ToolLines, st.Truncated, st.OmittedBytes, st.InBytes, st.OutBytes, wc.overflow)
+		wc.proc.Close()
 	}()
 	go func() {
 		defer sess.pumps.Done()

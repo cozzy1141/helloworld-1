@@ -117,6 +117,11 @@ type BackendStatus struct {
 	// （§1.2 启用真行探针）：false 显式落盘，旧 relay 缺字段=UNKNOWN。
 	AgentRegistered bool `json:"agent_registered"`
 	ZstdNegotiated  bool `json:"zstd_negotiated"`
+	// AgentVersion/ZstdVersion/ZstdDowngrade 与 relay.BackendStatus
+	// 同名同义：执行端 binary 版本、协商 codec 版本、明文降级原因码。
+	AgentVersion  string `json:"agent_version"`
+	ZstdVersion   int    `json:"zstd_version"`
+	ZstdDowngrade string `json:"zstd_downgrade"`
 }
 
 // StreamDropStats 是 relay 进程上报的 STREAM-DROP 累计口径。
@@ -164,6 +169,15 @@ type WireStats struct {
 	ShadowCompressedOut      uint64 `json:"shadow_compressed_out"`
 	SkippedAlreadyCompressed uint64 `json:"skipped_already_compressed"`
 	ZstdStreams              uint64 `json:"zstd_streams"`
+	// ByKind 与 relay.WireStats.ByKind 同形：control 面按 stream kind 分账。
+	ByKind map[string]KindStats `json:"by_kind,omitempty"`
+}
+
+// KindStats 与 relay.KindStats 同形（单 kind 累计 streams/in/out）。
+type KindStats struct {
+	Streams uint64 `json:"streams"`
+	In      uint64 `json:"in"`
+	Out     uint64 `json:"out"`
 }
 
 // ByteFaces returns the byte counters as a face map. Frames, errors, and
@@ -173,13 +187,22 @@ func (w *WireStats) ByteFaces() map[string]uint64 {
 	if w == nil {
 		return nil
 	}
-	return map[string]uint64{
+	faces := map[string]uint64{
 		"control_in": w.ControlIn, "control_out": w.ControlOut,
 		"tunnel_in": w.TunnelIn, "tunnel_out": w.TunnelOut,
 		"payload_in": w.PayloadIn, "payload_out": w.PayloadOut,
 		"shadow_compressed_in":  w.ShadowCompressedIn,
 		"shadow_compressed_out": w.ShadowCompressedOut,
 	}
+	// kind 分账进同一结算面：kind_<kind>_in/out（连字符转下划线合
+	// bridgedb face 名规则）。注意 kind 面是 control 面的子账，汇总时
+	// 不得与 control_in/out 相加（双计）。
+	for kind, ks := range w.ByKind {
+		name := "kind_" + strings.ReplaceAll(kind, "-", "_")
+		faces[name+"_in"] = ks.In
+		faces[name+"_out"] = ks.Out
+	}
+	return faces
 }
 
 // HotReloadStatus 是 relay 进程上报的动态后端热加载计数。
@@ -202,11 +225,14 @@ type GroupStatus struct {
 	Agents  int    `json:"agents"`
 	// AgentsZstd 是本 group 已协商 stream-level zstd 的 agent 数
 	// （relay.AgentsZstd 透传；0=实测零，缺字段=旧 relay UNKNOWN）。
-	AgentsZstd int      `json:"agents_zstd"`
-	Members    []string `json:"members,omitempty"`  // 策略里的执行端名
-	Backends   []string `json:"backends,omitempty"` // 当前允许注册的后端名
-	Error      string   `json:"error,omitempty"`
-	Updated    int64    `json:"updated,omitempty"`
+	AgentsZstd int `json:"agents_zstd"`
+	// AgentsPlaintext 是 mode=on 却明文降级的 agent 数（旧 binary），
+	// 与 agents_zstd 合看；mode 非 on 恒 0。
+	AgentsPlaintext int      `json:"agents_plaintext"`
+	Members         []string `json:"members,omitempty"`  // 策略里的执行端名
+	Backends        []string `json:"backends,omitempty"` // 当前允许注册的后端名
+	Error           string   `json:"error,omitempty"`
+	Updated         int64    `json:"updated,omitempty"`
 	// BackendStates 是后端端口级状态；Reject/RejectName/RejectAt 是最近一次
 	// REGISTER 被拒的 group 级记录（握手期失败时拿不到后端名）。
 	BackendStates []BackendStatus `json:"backend_states,omitempty"`
