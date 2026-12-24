@@ -73,6 +73,8 @@ func cmdDB(args []string) {
 	backupPolicy := fs.String("policy", "", "backup/prune-backups: policy manifest 覆盖路径（回滚用；空=embed 或 BRIDGE_DB_BACKUP_POLICY）")
 	backupNoPrune := fs.Bool("no-prune", false, "backup: 写入后不触发清理")
 	backupApply := fs.Bool("apply", false, "prune-backups: 真正删除（默认 dry-run）")
+	restoreFrom := fs.String("from", "", "restore-backup: 备份文件（.bak-pre*.zst 或 legacy 明文）")
+	restoreTo := fs.String("to", "", "restore-backup: 恢复目标（必须不存在，拒绝覆盖）")
 
 	// executor-heartbeat：执行端主动推送遥测的期 1 shadow 消费者。
 	hbExecutors := fs.String("executors", "", "executor-heartbeat: 逗号分隔的执行端基地址（http(s):// 或 ws(s)://）")
@@ -119,6 +121,8 @@ func cmdDB(args []string) {
 		dbBackup(*dbPath, *backupRevision, *backupPolicy, *backupNoPrune, *dryRun, *jsonOut)
 	case "prune-backups":
 		dbPruneBackups(*dbPath, *backupPolicy, *backupApply, *dryRun, *jsonOut)
+	case "restore-backup":
+		dbRestoreBackup(*restoreFrom, *restoreTo, *jsonOut)
 	case "import-laneq":
 		dbImportLaneq(*dbPath, *laneqPath, *jsonOut, *dryRun)
 	case "import-relay":
@@ -242,22 +246,24 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "backup" && sub != "prune-backups" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "relay-bytes" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "backup" && sub != "prune-backups" && sub != "restore-backup" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "relay-bytes" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|backup|prune-backups|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|relay-bytes|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|backup|prune-backups|restore-backup|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|relay-bytes|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
 migrate                [-db PATH] [-json]           创建/升级统一 DB（显式命令）
 backup                 [-db PATH] [-revision SHA7] [-policy FILE] [-no-prune] [-dry-run] [-json]
-                       在 DB 旁写 bridge.db.bak-pre<sha7>-<YYYYMMDD>，校验后同路径触发清理（最新备份永不删）
+                       在 DB 旁写 bridge.db.bak-pre<sha7>-<YYYYMMDD>.zst（zstd 压缩，BRIDGE_DB_BACKUP_COMPRESS=0 回滚明文），解压校验后同路径触发清理（最新备份永不删）
 prune-backups          [-db PATH] [-policy FILE] [-apply] [-dry-run] [-json]
-                       默认 dry-run 列出可清理旧备份；-apply 才真正删除（先校验最新备份 integrity_check）
+                       默认 dry-run 列出可清理旧备份；-apply 才真正删除（先校验最新备份，.zst 先解压再 integrity_check）
+restore-backup         -from BACKUP -to DEST [-json]
+                       解压（或复制 legacy 明文）备份到不存在的目标并 integrity_check；拒绝覆盖，换入生产 DB 须运维显式 mv
 import-laneq           [-db PATH] [-laneq PATH] [-dry-run] [-json]
                        从 legacy lanequeue 导入票据与事件元数据；不导入 prompt 正文/事件 detail
 import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
@@ -419,6 +425,29 @@ func dbBackup(dbPath, revision, policyPath string, noPrune, pruneDryRun, jsonOut
 	fmt.Printf("backup: %s\nsize: %d\nsha256: %s\nrevision: %s\nretention: status=%s mode=%s candidates=%d kept=%d deleted=%d deleted_bytes=%d newest_verified=%t\n",
 		res.Path, res.Size, res.SHA256, res.Revision, res.Retention.Status, res.Retention.Mode,
 		res.Retention.Candidates, res.Retention.Kept, res.Retention.Deleted, res.Retention.DeletedBytes, res.Retention.NewestVerified)
+}
+
+func dbRestoreBackup(from, to string, jsonOut bool) {
+	if strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
+		fmt.Fprintln(os.Stderr, "bridge db restore-backup: 需要 -from BACKUP -to DEST")
+		os.Exit(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	size, err := bridgedb.RestoreBackup(ctx, from, to)
+	if err != nil {
+		if jsonOut {
+			writeJSON(os.Stdout, map[string]any{"ok": false, "error": err.Error(), "failure_class": bridgedb.ClassifyBackupFailure(err)})
+		} else {
+			fmt.Fprintf(os.Stderr, "bridge db restore-backup: %v\n", err)
+		}
+		os.Exit(1)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "from": from, "to": to, "size": size, "integrity": "ok"})
+		return
+	}
+	fmt.Printf("restored: %s -> %s\nsize: %d\nintegrity: ok\n", from, to, size)
 }
 
 func dbPruneBackups(dbPath, policyPath string, apply, dryRun, jsonOut bool) {
