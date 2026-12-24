@@ -60,7 +60,12 @@ func TestInterruptS2ReconcileRequeueSpawnCancelledOnce(t *testing.T) {
 	if _, err := l.Register(ctx, RegisterInput{
 		LaneID: "lane-spawn-cancelled", State: StateAbandoned,
 		LastError: "cancelled: dispatch_repo_probe_failed (repo probe failed; no external id)",
-		Folder:    "/work/project", CreatedAt: old.UnixMilli(), DispatchedAt: old.UnixMilli(),
+		Folder:    "/work/project",
+		// Successor tickets must carry prompt_ref (sink rejects empty);
+		// the empty-ref blocked path is covered by
+		// TestSpawnRequeueNoPromptRefBlockedVisible.
+		Metadata:  map[string]any{"prompt_ref": "tasks/s2-spawn-cancelled.md"},
+		CreatedAt: old.UnixMilli(), DispatchedAt: old.UnixMilli(),
 		UpdatedAt: old.UnixMilli(),
 	}); err != nil {
 		t.Fatal(err)

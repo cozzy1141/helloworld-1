@@ -96,6 +96,8 @@ func TestInterruptS1DispositionRequeueAndReadModel(t *testing.T) {
 	spawnOld := nowMS - int64(30*time.Minute/time.Millisecond)
 	if _, err := l.Register(ctx, RegisterInput{
 		LaneID: "lane-spawn", State: StateDispatching, CreatedAt: old,
+		// Successor tickets must carry prompt_ref (sink rejects empty).
+		Metadata: map[string]any{"prompt_ref": "tasks/s1-spawn.md"},
 		QueuedAt: old, DispatchedAt: spawnOld, UpdatedAt: old,
 	}); err != nil {
 		t.Fatal(err)

@@ -21,6 +21,8 @@ func TestInterruptS0R2QueueMirrorDoesNotDemoteRequeuedLane(t *testing.T) {
 	old := nowMS - int64(30*time.Minute/time.Millisecond)
 	if _, err := l.Register(ctx, RegisterInput{
 		LaneID: "lane-requeue-loop", State: StateDispatching,
+		// Successor tickets must carry prompt_ref (sink rejects empty).
+		Metadata:  map[string]any{"prompt_ref": "tasks/s0r2-requeue-loop.md"},
 		CreatedAt: old, QueuedAt: old, DispatchedAt: old, UpdatedAt: old,
 	}); err != nil {
 		t.Fatal(err)
