@@ -2740,6 +2740,13 @@ class LeaseManager:
         #: 回退：把控制器停掉（enabled=false）并把本标志置回 False，
         #: maybe_rotate 立即恢复为唯一的轮换路径。
         self.rotation_managed: bool = False
+        #: public-release bootstrap 确定性失败退避：version -> 失败计数。
+        #: 同 version 确定性失败（404/sha_mismatch）后 ensure 不立即重建，
+        #: 新 version 翻转或人工解除后清零。
+        self._release_bootstrap_backoff: dict[str, int] = {}
+        self._release_bootstrap_backoff_total: int = 0
+        self._release_bootstrap_backoff_version: str = ""
+        self._release_bootstrap_failed_versions: set[str] = set()
 
     # —— 查询 ——
 
@@ -3928,6 +3935,16 @@ class LeaseManager:
         account = (account or "").strip()
         if not account:
             raise LeaseError("必须指定账号", "invalid_account")
+        # public-release bootstrap anti-churn: 同 version 确定性失败后退避，
+        # 不立即重建（计数见 bootstrap_backoff_count / _release_bootstrap_backoff）。
+        if self._release_bootstrap_backoff:
+            # 退避期内：复用已有 holding；否则跳过创建。
+            existing = self._holding_for(account)
+            if existing is not None:
+                if existing.get("status") in (LEASE_STARTING, LEASE_ACTIVE):
+                    return existing, False
+            # 不创建，计数已在 record 时 +1
+            return None, False
         existing = self._holding_for(account)
         if existing is not None:
             if existing.get("status") in (LEASE_STARTING, LEASE_ACTIVE):
@@ -3958,6 +3975,75 @@ class LeaseManager:
             if existing is not None:
                 return existing, False
             raise
+
+    # —— public-release bootstrap 退避/熔断 (E2) ——
+    def record_bootstrap_failure(
+        self,
+        version: str | None = None,
+        error_code: str | None = None,
+        *,
+        deterministic: bool | None = None,
+        account: str | None = None,
+    ) -> int:
+        """记录一次 bootstrap 失败；确定性失败（404/sha_mismatch）触发退避。
+
+        返回当前退避计数。
+        """
+        ver = str(version or self._release_bootstrap_backoff_version or "").strip()
+        if not ver:
+            ver = "unknown"
+        # 确定性判定：显式传入或 error_code 属于确定性类型
+        if deterministic is None:
+            deterministic = str(error_code or "") in (
+                "bootstrap_download_http_404",
+                "bootstrap_sha_mismatch",
+            )
+        if deterministic:
+            self._release_bootstrap_backoff[ver] = self._release_bootstrap_backoff.get(ver, 0) + 1
+            self._release_bootstrap_backoff_total += 1
+            self._release_bootstrap_failed_versions.add(ver)
+            self._release_bootstrap_backoff_version = ver
+        return self._release_bootstrap_backoff.get(ver, 0)
+
+    def bootstrap_backoff_count(self, version: str | None = None) -> int:
+        if version is None:
+            return int(self._release_bootstrap_backoff_total)
+        ver = str(version).strip()
+        return int(self._release_bootstrap_backoff.get(ver, 0))
+
+    @property
+    def bootstrap_backoff_total(self) -> int:
+        return int(self._release_bootstrap_backoff_total)
+
+    def is_bootstrap_backed_off(self, version: str | None = None) -> bool:
+        if version is None:
+            return bool(self._release_bootstrap_backoff)
+        return str(version).strip() in self._release_bootstrap_failed_versions
+
+    def clear_bootstrap_backoff(self, version: str | None = None) -> None:
+        if version is None:
+            self._release_bootstrap_backoff.clear()
+            self._release_bootstrap_failed_versions.clear()
+            self._release_bootstrap_backoff_total = 0
+            self._release_bootstrap_backoff_version = ""
+        else:
+            ver = str(version).strip()
+            cnt = self._release_bootstrap_backoff.pop(ver, 0)
+            self._release_bootstrap_backoff_total = max(0, self._release_bootstrap_backoff_total - cnt)
+            self._release_bootstrap_failed_versions.discard(ver)
+            if self._release_bootstrap_backoff_version == ver:
+                self._release_bootstrap_backoff_version = ""
+
+    def on_bootstrap_version_change(self, new_version: str | None) -> None:
+        # 新 version 翻转：清退避
+        self.clear_bootstrap_backoff()
+
+    def release_bootstrap_health(self) -> dict[str, Any]:
+        return {
+            "bootstrap_backoff_count": self.bootstrap_backoff_count(),
+            "bootstrap_backoff_versions": dict(self._release_bootstrap_backoff),
+            "bootstrap_backoff_total": self._release_bootstrap_backoff_total,
+        }
 
     def _start_keepalive(self, token: str, endpoint: str, account: str) -> Any:
         """默认用会刷新 token 的实现；测试注入的 start_keepalive 原样沿用。"""
