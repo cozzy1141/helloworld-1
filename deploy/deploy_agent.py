@@ -286,7 +286,21 @@ def load_state(conn) -> dict:
     return state
 
 
-def save_state(conn, state: dict):
+def save_state(conn, state: dict, lock=None):
+    """Persist agent state; with lock=, fence stale writers (auto-claim B).
+
+    A holder whose advisory lock was stolen/expired (newer epoch owns the
+    row) must not overwrite the new owner's state: raise LockBusy instead.
+    """
+    if lock is not None and getattr(lock, "owner", None):
+        if lock.epoch is not None and int(state.get("epoch", 0)) != int(lock.epoch):
+            raise LockBusy(
+                f"stale epoch {state.get('epoch')} fenced by lock epoch {lock.epoch}")
+        row = conn.execute(
+            "SELECT owner_instance_id FROM advisory_locks WHERE lock_name=?",
+            (LOCK_NAME,)).fetchone()
+        if not row or row["owner_instance_id"] != lock.owner:
+            raise LockBusy("deploy agent lock lost/stolen (fenced save_state)")
     state["updated_at"] = utcnow()
     db_idem_put(conn, IDEM_SCOPE, "state", state)
 
@@ -384,7 +398,7 @@ class AgentLock:
         if cur.rowcount != 1:
             raise LockBusy("deploy agent lock lost/stolen")
         if state is not None:
-            save_state(self.conn, state)
+            save_state(self.conn, state, lock=self)
 
     def release(self):
         if not self.owner:
@@ -1075,7 +1089,7 @@ def check_db_opens(db_path: str):
 
 def evaluate_layer1(args, spec, services_present, expected_image_by_container, image_digest_map,
                     baseline_restarts, acp_manifest_path, acp_expect, recreate_failures,
-                    expected_absent_containers=None):
+                    expected_absent_containers=None, expected_digest=None):
     """Return tri-state layer-1 evaluation: PASS / FAIL / UNKNOWN.
 
     FAIL is reserved for hard failures enumerated in the batch-0 brief; any
@@ -1178,6 +1192,10 @@ def evaluate_layer1(args, spec, services_present, expected_image_by_container, i
         digest = (image_digest_map or {}).get(img_id) or (image_digest_map or {}).get(cname)
         if not img_id or not digest:
             digest_failures.append(f"{cname}: image_id={img_id or 'missing'} digest={digest or 'missing'}")
+        elif expected_digest and str(digest).lower() != str(expected_digest).lower():
+            # Digest pin (auto-claim A): non-empty is not enough.
+            digest_failures.append(
+                f"{cname}: digest mismatch got {digest} expected {expected_digest}")
     if digest_failures:
         add("per_container_digests", "FAIL", "; ".join(digest_failures))
     else:
@@ -1234,9 +1252,69 @@ def db_insert_receipt(conn, run_id, sha, status, summary):
         raise
 
 
+# Request states a run may still transition out of.  Terminal states
+# (DONE/FAILED/ROLLED_BACK/GATE_REFUSED) are never rewritten by a stale
+# run; re-deploy goes through an explicit new `request` (cmd_request).
+REQUEST_TRANSITIONABLE = ("DEPLOY_READY", "CLAIMED", "UNKNOWN")
+
+
+def claim_request(conn, sha, run_id, lock=None, force_manual=False,
+                  expected_digest=None):
+    """CAS-claim a DEPLOY_READY request (auto-claim precondition B).
+
+    Inside BEGIN IMMEDIATE only state==DEPLOY_READY transitions to CLAIMED
+    (stamping run_id/claim_epoch/claim_owner); any other state is REFUSED
+    with the payload untouched, so two racing claimants get exactly one
+    winner.  A missing request is refused too, unless force_manual=True
+    (explicit manual trigger self-creates the CLAIMED row, CLI compat);
+    force never overrides an existing non-READY/terminal request.
+    expected_digest (auto-claim A pin, already normalized by the caller):
+    stamped onto the claimed payload on success; if it conflicts with a
+    pin already stored on the request, the claim is refused untouched.
+    Returns (payload, None) on success, (None, reason) on refusal.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = db_idem_get(conn, READY_SCOPE, sha)
+        payload = row["payload"] if row and isinstance(row["payload"], dict) else None
+        if payload is None:
+            if not force_manual:
+                conn.execute("ROLLBACK")
+                return None, f"no DEPLOY_READY request for {sha}; run request first"
+            payload = {"sha": sha, "requested_at": utcnow(),
+                       "requested_by": "manual-trigger"}
+        elif payload.get("state") != "DEPLOY_READY":
+            conn.execute("ROLLBACK")
+            return None, (f"request for {sha} is {payload.get('state')}, "
+                          "not DEPLOY_READY; claim refused")
+        elif (expected_digest and payload.get("expected_digest")
+                and payload["expected_digest"] != expected_digest):
+            conn.execute("ROLLBACK")
+            return None, (f"expected_digest conflict for {sha}: request pin "
+                          f"{payload['expected_digest']} != {expected_digest}; "
+                          "claim refused")
+        payload = dict(payload)
+        payload.update({
+            "state": "CLAIMED", "claimed_at": utcnow(), "run_id": run_id,
+            "claim_epoch": lock.epoch if lock is not None else None,
+            "claim_owner": lock.owner if lock is not None else None,
+            "updated_at": utcnow(),
+        })
+        if expected_digest:
+            payload["expected_digest"] = expected_digest
+        db_idem_put(conn, READY_SCOPE, sha, payload)
+        conn.execute("COMMIT")
+        return payload, None
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+
+
 def set_request_state(conn, sha, new_state, extra=None):
     row = db_idem_get(conn, READY_SCOPE, sha)
     if not row or not isinstance(row["payload"], dict):
+        return None
+    if row["payload"].get("state") not in REQUEST_TRANSITIONABLE:
         return None
     payload = dict(row["payload"])
     payload["state"] = new_state
@@ -1267,7 +1345,7 @@ def perform_rollback(args, conn, state, lock, active_run, spec, run_ctx, layer1,
     active_run["rollback_attempted"] = True
     state["phase"] = "rolling_back"
     state["active_run"] = active_run
-    save_state(conn, state)
+    save_state(conn, state, lock=lock)
     lock.heartbeat(state)
     docker = run_ctx["docker"]
     report = {"attempted": True, "reason": reason, "layer1_before": layer1,
@@ -1374,7 +1452,7 @@ def perform_rollback(args, conn, state, lock, active_run, spec, run_ctx, layer1,
         "rollback_attempts": 1, "post_rollback_layer1": post["status"],
         "finished_at": utcnow(),
     }
-    save_state(conn, state)
+    save_state(conn, state, lock=lock)
     mark_requests_for_run(conn, sha, "ROLLED_BACK", {"run_id": active_run["run_id"]})
     db_insert_receipt(conn, active_run["run_id"], sha, "ROLLED_BACK", {
         "status": "ROLLED_BACK", "sha": sha, "reason": reason,
@@ -1387,8 +1465,44 @@ def perform_rollback(args, conn, state, lock, active_run, spec, run_ctx, layer1,
             "post_rollback_layer1": post}
 
 
-def image_ref_for_sha(sha: str, repo: str = "ghcr.io/stickland1101/bridge-control"):
+IMAGE_REPO = "ghcr.io/stickland1101/bridge-control"
+_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+NO_DIGEST_WARNING = ("no expected_digest: pulling mutable tag; digest is "
+                     "recorded after pull but not pinned (auto-claim A)")
+
+
+def image_ref_for_sha(sha: str, repo: str = IMAGE_REPO):
     return f"{repo}:sha-{sha[:7]}"
+
+
+def normalize_expected_digest(value):
+    """Validate/normalize an expected_digest pin (auto-claim A).
+
+    Accepts ``sha256:<64 hex>`` or ``<IMAGE_REPO>@sha256:<64 hex>`` and
+    returns the bare ``sha256:...`` form; ``None``/empty means no pin.
+    Anything else (bad hex, wrong repo, tag) raises AgentError so the
+    request is refused instead of silently deploying unpinned.
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str):
+        raise AgentError(f"expected_digest must be a string, got {type(value).__name__}")
+    v = value.strip().lower()
+    if "@" in v:
+        repo, _, digest = v.rpartition("@")
+        if repo != IMAGE_REPO:
+            raise AgentError(
+                f"expected_digest repo {repo!r} != {IMAGE_REPO!r}; refusing")
+        v = digest
+    if not _DIGEST_RE.match(v):
+        raise AgentError(
+            "expected_digest must be sha256:<64 hex> or "
+            f"{IMAGE_REPO}@sha256:<64 hex>, got {value!r}")
+    return v
+
+
+def image_ref_for_digest(digest: str, repo: str = IMAGE_REPO):
+    return f"{repo}@{digest}"
 
 
 def dry_run_plan(args, spec):
@@ -1402,7 +1516,9 @@ def dry_run_plan(args, spec):
     finally:
         if conn:
             conn.close()
-    image_ref = image_ref_for_sha(args.sha)
+    expected_digest = normalize_expected_digest(getattr(args, "expected_digest", None))
+    image_ref = (image_ref_for_digest(expected_digest) if expected_digest
+                 else image_ref_for_sha(args.sha))
     docker = Docker(args.docker)
     all_inspect = {}
     for name, rec in spec["services"].items():
@@ -1414,6 +1530,8 @@ def dry_run_plan(args, spec):
     reasons, gates = check_gates(args, Path(args.state_dir), load_control_env(args), None, state, persist=False)
     return {
         "status": "DRY_RUN", "sha": args.sha, "image_ref": image_ref,
+        "expected_digest": expected_digest,
+        **({} if expected_digest else {"warning": NO_DIGEST_WARNING}),
         "agent_version": AGENT_VERSION, "spec": {"path": spec["_path"], "hash": spec["_hash"],
                                                   "services": len(spec["services"])},
         "desired_services": desired, "diff": diff,
@@ -1433,7 +1551,8 @@ def load_control_env(args):
     return env
 
 
-def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None):
+def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None,
+                   force_manual_claim=False, request_expected_digest=None):
     sha = args.sha
     run_id = f"dep-{sha[:12]}-{int(now_epoch())}-{uuid.uuid4().hex[:6]}"
     state_dir = Path(args.state_dir)
@@ -1443,26 +1562,74 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             os.chmod(state_dir / "run", 0o700)
         except OSError:
             pass
-    image_ref = image_ref_for_sha(sha)
     control_env = load_control_env(args)
     conn = db_connect(args.db)
     require_tables(conn)
     state = load_state(conn)
+    # Digest pin resolution (auto-claim A): explicit arg > CLI > stored
+    # request payload. Invalid format refuses before claim/pull/switch.
+    raw_expected = request_expected_digest
+    if raw_expected is None:
+        raw_expected = getattr(args, "expected_digest", None)
+    if raw_expected is None and request_sha:
+        held0 = db_idem_get(conn, READY_SCOPE, request_sha)
+        if held0 and isinstance(held0["payload"], dict):
+            raw_expected = held0["payload"].get("expected_digest")
+    try:
+        expected_digest = normalize_expected_digest(raw_expected)
+    except AgentError as exc:
+        msg = f"invalid expected_digest: {exc}"
+        state["last_refusal"] = {"at": utcnow(), "code": "EXPECTED_DIGEST",
+                                 "message": msg}
+        save_state(conn, state)
+        write_meta(conn, state, {"alert": msg})
+        if request_sha:
+            mark_requests_for_run(conn, request_sha, "REFUSED",
+                                  {"reason": msg, "stage": "expected_digest"})
+        conn.close()
+        return {"status": "REFUSED", "error": msg, "run_id": run_id,
+                "stage": "expected_digest"}, 1
+    tag_ref = image_ref_for_sha(sha)
+    image_ref = image_ref_for_digest(expected_digest) if expected_digest else tag_ref
     lock = AgentLock(conn, ttl=args.lock_ttl)
     report = {"run_id": run_id, "sha": sha, "image_ref": image_ref,
+              "tag_ref": tag_ref, "expected_digest": expected_digest,
               "agent_version": AGENT_VERSION, "spec": {"path": spec["_path"], "hash": spec["_hash"]},
               "unknown": spec.get("unknown", [])}
+    if not expected_digest:
+        report["warning"] = NO_DIGEST_WARNING
     try:
         lock.acquire(state)
-        write_meta(conn, state, {"last_run_id": run_id, "last_sha": sha})
+        # Version/rollback refusals precede the claim so a barred SHA is
+        # refused without touching its (possibly terminal) request row.
+        refusal = None
+        if request_min_agent_version and semver_tuple(AGENT_VERSION) < semver_tuple(request_min_agent_version):
+            refusal = ("MIN_AGENT_VERSION",
+                       f"agent {AGENT_VERSION} below request minimum {request_min_agent_version}; refusing and alerting")
+        elif sha in (state.get("rolled_back_shas") or {}):
+            refusal = ("ROLLED_BACK_SHA",
+                       f"SHA {sha} was ROLLED_BACK and is barred from redeploy")
+        if refusal:
+            code, msg = refusal
+            state["last_refusal"] = {"at": utcnow(), "code": code, "message": msg}
+            save_state(conn, state, lock=lock)
+            write_meta(conn, state, {"alert": msg})
+            lock.release()
+            conn.close()
+            return {"status": "REFUSED", "error": msg, "run_id": run_id,
+                    "agent_version": AGENT_VERSION}, 1
         if request_sha:
-            held = db_idem_get(conn, READY_SCOPE, request_sha)
-            if held and isinstance(held["payload"], dict):
-                set_request_state(conn, request_sha, "CLAIMED", {"claimed_at": utcnow(), "run_id": run_id})
-            else:
-                db_idem_put(conn, READY_SCOPE, request_sha, {
-                    "sha": request_sha, "state": "CLAIMED", "requested_at": utcnow(),
-                    "requested_by": "manual-trigger", "run_id": run_id})
+            _claimed, claim_err = claim_request(
+                conn, request_sha, run_id, lock=lock,
+                force_manual=force_manual_claim,
+                expected_digest=expected_digest)
+            if claim_err:
+                lock.release()
+                conn.close()
+                return {"status": "REFUSED", "error": claim_err,
+                        "code": "CLAIM_REFUSED", "run_id": run_id,
+                        "agent_version": AGENT_VERSION}, 1
+        write_meta(conn, state, {"last_run_id": run_id, "last_sha": sha})
     except LockBusy as exc:
         conn.close()
         return {"status": "LOCKED", "error": str(exc), "run_id": run_id}, 1
@@ -1473,28 +1640,13 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
     docker = Docker(args.docker)
     run_ctx = {"docker": docker, "rollback": None}
     try:
-        # version/manifest refusal (no escape hatch)
-        if request_min_agent_version and semver_tuple(AGENT_VERSION) < semver_tuple(request_min_agent_version):
-            msg = f"agent {AGENT_VERSION} below request minimum {request_min_agent_version}; refusing and alerting"
-            state["last_refusal"] = {"at": utcnow(), "code": "MIN_AGENT_VERSION", "message": msg}
-            save_state(conn, state)
-            write_meta(conn, state, {"alert": msg})
-            return {"status": "REFUSED", "error": msg, "run_id": run_id,
-                    "agent_version": AGENT_VERSION}, 1
-        if sha in (state.get("rolled_back_shas") or {}):
-            msg = f"SHA {sha} was ROLLED_BACK and is barred from redeploy"
-            state["last_refusal"] = {"at": utcnow(), "code": "ROLLED_BACK_SHA", "message": msg}
-            save_state(conn, state)
-            write_meta(conn, state, {"alert": msg})
-            return {"status": "REFUSED", "error": msg, "run_id": run_id}, 1
-
         # pre-deploy gates
         escape = bool(args.escape_hatch or env_truthy("BRIDGE_DEPLOY_AGENT_ESCAPE_HATCH"))
         reasons, gates = check_gates(args, state_dir, control_env, conn, state, persist=True)
         report["gates"] = gates
         if reasons and not escape:
             state["last_gate_refusal"] = {"at": utcnow(), "reasons": reasons, "details": gates}
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             write_meta(conn, state, {"alert": "gate refusal: " + "; ".join(reasons)})
             mark_requests_for_run(conn, sha, "GATE_REFUSED", {"reasons": reasons})
             return {"status": "REFUSED", "error": "; ".join(reasons), "run_id": run_id,
@@ -1511,7 +1663,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
         except Exception as exc:
             state["last_prepare_failure"] = {"at": utcnow(), "stage": "db_snapshot",
                                              "error": str(exc)}
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             return {"status": "FAILED", "stage": "db_snapshot", "error": str(exc),
                     "run_id": run_id}, 1
         report["db_backup"] = db_backup
@@ -1524,7 +1676,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             except UnknownObservation as exc:
                 state["last_prepare_failure"] = {"at": utcnow(), "stage": "inspect",
                                                  "error": str(exc)}
-                save_state(conn, state)
+                save_state(conn, state, lock=lock)
                 return {"status": "UNKNOWN", "stage": "pre_switch_inspect",
                         "error": str(exc), "run_id": run_id}, 2
         existing_by_service = {name: all_inspect[rec["container_name"]]
@@ -1574,6 +1726,8 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                               (state.get("current") or {}).get("spec_path"))
         active_run = {
             "run_id": run_id, "sha": sha, "image_ref": image_ref,
+            "tag_ref": tag_ref, "expected_digest": expected_digest,
+            "warning": None if expected_digest else NO_DIGEST_WARNING,
             "spec_snapshot": str(spec_snapshot), "spec_hash": spec["_hash"],
             "rollback_spec_path": rollback_spec_path,
             "desired": desired, "previous_present": prev_present,
@@ -1588,7 +1742,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
         }
         state["phase"] = "deploying"
         state["active_run"] = active_run
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
         lock.heartbeat(state)
 
         # Pull immutable image with retry (nothing live changed).
@@ -1608,14 +1762,15 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             if attempt < int(args.pull_retries):
                 time.sleep(float(args.pull_interval))
             lock.heartbeat(state)
-        report["pull"] = {"ref": image_ref, "attempts": len(pull_attempts), "ok": pull_ok}
+        report["pull"] = {"ref": image_ref, "attempts": len(pull_attempts), "ok": pull_ok,
+                          "expected_digest": expected_digest}
         if not pull_ok:
             active_run["phase"] = "prepare_failed"
             state["active_run"] = None
             state["phase"] = "idle"
             state["last_run"] = {"run_id": run_id, "sha": sha, "status": "FAILED",
                                  "stage": "pull", "finished_at": utcnow()}
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             mark_requests_for_run(conn, sha, "FAILED", {"stage": "pull"})
             db_insert_receipt(conn, run_id, sha, "FAILED", {"status": "FAILED", "stage": "pull"})
             return {"status": "FAILED", "stage": "pull", "run_id": run_id,
@@ -1625,10 +1780,36 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
         image_id = image_info.get("id") or ""
         image_digest = image_info.get("digest") or ""
         report["image"] = {"id": image_id, "digest": image_digest or None,
+                           "expected_digest": expected_digest,
                            "digest_incomplete": not bool(image_digest)}
         active_run["image_id"] = image_id
         active_run["image_digest"] = image_digest
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
+        if expected_digest and image_digest.lower() != expected_digest:
+            # Tag re-pushed / registry served another image: refuse before
+            # acp sync and any container switch; live containers untouched.
+            msg = (f"digest mismatch: pulled {image_digest or 'missing'} "
+                   f"expected {expected_digest}; refusing to switch")
+            state["active_run"] = None
+            state["phase"] = "idle"
+            state["last_run"] = {"run_id": run_id, "sha": sha, "status": "FAILED",
+                                 "stage": "digest_mismatch", "finished_at": utcnow()}
+            state["last_refusal"] = {"at": utcnow(), "code": "DIGEST_MISMATCH",
+                                     "message": msg}
+            save_state(conn, state, lock=lock)
+            write_meta(conn, state, {"alert": msg})
+            mark_requests_for_run(conn, sha, "FAILED",
+                                  {"stage": "digest_mismatch",
+                                   "expected_digest": expected_digest,
+                                   "actual_digest": image_digest or None})
+            db_insert_receipt(conn, run_id, sha, "FAILED",
+                              {"status": "FAILED", "stage": "digest_mismatch",
+                               "expected_digest": expected_digest,
+                               "actual_digest": image_digest or None})
+            report["status"] = "FAILED"
+            report["stage"] = "digest_mismatch"
+            report["error"] = msg
+            return report, 1
 
         # acp-remote sync (existing script handles extract/backup/atomic swap).
         acp_manifest = None
@@ -1645,7 +1826,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                                              "error": str(acp_err)}
             state["last_run"] = {"run_id": run_id, "sha": sha, "status": "FAILED",
                                  "stage": "acp_sync", "finished_at": utcnow()}
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             mark_requests_for_run(conn, sha, "FAILED", {"stage": "acp_sync"})
             db_insert_receipt(conn, run_id, sha, "FAILED", {"status": "FAILED", "stage": "acp_sync"})
             return {"status": "FAILED", "stage": "acp_sync", "error": str(acp_err),
@@ -1655,7 +1836,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
         active_run["acp_manifest_path"] = acp_manifest
         active_run["acp_binary_sha"] = acp_binary_sha
         report["acp_manifest"] = {"path": acp_manifest, "binary_sha256": acp_binary_sha}
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
 
         # Pin previous LIVE image out of retention before switching.
         pinned = []
@@ -1667,7 +1848,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                 state["phase"] = "idle"
                 state["last_prepare_failure"] = {"at": utcnow(), "stage": "pin_known_good",
                                                  "error": f"docker tag failed rc={ptag.returncode}"}
-                save_state(conn, state)
+                save_state(conn, state, lock=lock)
                 return {"status": "FAILED", "stage": "pin_known_good",
                         "pinned": pinned, "run_id": run_id}, 1
         report["known_good_pin"] = pinned
@@ -1694,7 +1875,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                 bak = f"{cname}-bak-{run_id[:12]}"
                 switch["bak"] = bak
                 active_run["switches"].append(switch)
-                save_state(conn, state)
+                save_state(conn, state, lock=lock)
                 lock.heartbeat(state)
                 secs = duration_seconds(rec["definition"].get("stop_grace_period"), 10) or 10
                 pstop = docker.run(["stop", "-t", str(max(1, int(round(secs)))), cname], timeout=120)
@@ -1702,7 +1883,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                 if pstop.returncode != 0:
                     switch["error"] = f"stop rc={pstop.returncode}"
                     recreate_failures.append(f"{name} stop rc={pstop.returncode}")
-                    save_state(conn, state)
+                    save_state(conn, state, lock=lock)
                     stopped_before_fail = True
                     break
                 pren = docker.run(["rename", cname, bak], timeout=60)
@@ -1710,13 +1891,13 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                 if pren.returncode != 0:
                     switch["error"] = f"rename rc={pren.returncode}"
                     recreate_failures.append(f"{name} rename rc={pren.returncode}")
-                    save_state(conn, state)
+                    save_state(conn, state, lock=lock)
                     stopped_before_fail = True
                     break
             else:
                 active_run["switches"].append(switch)
                 active_run["created"].append(cname)
-                save_state(conn, state)
+                save_state(conn, state, lock=lock)
                 lock.heartbeat(state)
             try:
                 definition, public_env, runtime_env, env_files = service_runtime(
@@ -1741,7 +1922,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             if switch.get("rc") != 0:
                 recreate_failures.append(f"{name} rc={switch.get('rc')}")
             active_run["switches"][-1].update(switch)
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             lock.heartbeat(state)
             diff_done = one_diff["details"][name]
             report.setdefault("applied", []).append({
@@ -1767,7 +1948,8 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             baseline_restarts[cname] = int(pc.get("restart_count") or 0)
         layer1 = evaluate_layer1(
             args, spec, desired, expected_by_container, digest_map, baseline_restarts,
-            active_run.get("acp_manifest_path"), "new", recreate_failures)
+            active_run.get("acp_manifest_path"), "new", recreate_failures,
+            expected_digest=expected_digest)
         report["layer1"] = layer1
         report["diff"] = {
             "unchanged": pre_diff["unchanged"], "create": pre_diff["create"],
@@ -1813,6 +1995,8 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             state["current"] = {
                 "sha": sha, "image_ref": image_ref, "image_id": image_id,
                 "digest": image_digest or None,
+                "expected_digest": expected_digest,
+                "warning": None if expected_digest else NO_DIGEST_WARNING,
                 "spec_path": str(spec_snapshot), "spec_hash": spec["_hash"],
                 "containers": {
                     n: {"container": spec["services"][n]["container_name"],
@@ -1834,7 +2018,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
                          "create": len(pre_diff["create"]), "recreate": len(pre_diff["recreate"])},
                 "finished_at": utcnow(),
             }
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             mark_requests_for_run(conn, sha, "DONE", {"run_id": run_id})
             db_insert_receipt(conn, run_id, sha, "PASS", {
                 "status": "PASS", "sha": sha,
@@ -1859,7 +2043,7 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None)
             state["active_run"] = active_run
             state["last_run"] = {"run_id": run_id, "sha": sha, "status": "UNKNOWN",
                                  "finished_at": utcnow()}
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             mark_requests_for_run(conn, sha, "UNKNOWN", {"run_id": run_id})
             db_insert_receipt(conn, run_id, sha, "UNKNOWN", {
                 "status": "UNKNOWN", "sha": sha,
@@ -1949,6 +2133,13 @@ def cmd_request(args):
     if not re.match(r"^[0-9a-fA-F]{7,40}$", args.sha):
         raise AgentError("--sha must be 7-40 hex chars")
     sha = args.sha.lower()
+    try:
+        expected_digest = normalize_expected_digest(
+            getattr(args, "expected_digest", None))
+    except AgentError as exc:
+        print(json.dumps({"status": "REFUSED",
+                          "error": f"invalid expected_digest: {exc}"}))
+        return 1
     conn = db_connect(args.db)
     try:
         require_tables(conn)
@@ -1959,11 +2150,21 @@ def cmd_request(args):
             return 1
         existing = db_idem_get(conn, READY_SCOPE, sha)
         if existing and isinstance(existing["payload"], dict) and existing["payload"].get("state") in ("DEPLOY_READY", "CLAIMED"):
+            held_digest = existing["payload"].get("expected_digest")
+            if (held_digest or None) != expected_digest:
+                # Never silently keep/drop a pin on an existing request.
+                print(json.dumps({"status": "REFUSED",
+                                  "error": "existing request expected_digest "
+                                           f"{held_digest!r} != {expected_digest!r}"}))
+                return 1
             out = {"status": "EXISTS", "request": existing["payload"]}
         else:
             payload = {"sha": sha, "state": "DEPLOY_READY", "requested_at": utcnow(),
                        "requested_by": args.requested_by, "min_agent_version": args.min_agent_version,
+                       "expected_digest": expected_digest,
                        "trace_id": os.environ.get("BRIDGE_TRACE_ID", "")}
+            if not expected_digest:
+                payload["warning"] = NO_DIGEST_WARNING
             db_idem_put(conn, READY_SCOPE, sha, payload)
             out = {"status": "REQUESTED", "request": payload}
         print(json.dumps(redact_obj(out), indent=2))
@@ -2017,8 +2218,24 @@ def cmd_trigger(args, spec):
     finally:
         conn.close()
     req_min = req_payload.get("min_agent_version") if req_payload else None
+    req_digest = req_payload.get("expected_digest") if req_payload else None
+    cli_digest = getattr(args, "expected_digest", None)
+    try:
+        norm_req = normalize_expected_digest(req_digest)
+        norm_cli = normalize_expected_digest(cli_digest)
+    except AgentError as exc:
+        print(json.dumps({"status": "REFUSED",
+                          "error": f"invalid expected_digest: {exc}"}))
+        return 1
+    if norm_req and norm_cli and norm_req != norm_cli:
+        print(json.dumps({"status": "REFUSED",
+                          "error": "expected_digest conflict: request "
+                                   f"{norm_req} != trigger {norm_cli}"}))
+        return 1
     report, rc = execute_deploy(args, spec, request_sha=args.sha,
-                                request_min_agent_version=req_min)
+                                request_min_agent_version=req_min,
+                                force_manual_claim=True,
+                                request_expected_digest=norm_cli or norm_req)
     print(json.dumps(redact_obj(report), indent=2, sort_keys=True))
     return rc
 
@@ -2113,7 +2330,7 @@ def resume_active_run(args, conn, state, lock, spec):
         state["last_run"] = {"run_id": run_id, "sha": active.get("sha"),
                              "status": "FAILED", "stage": "resume_prepare_incomplete",
                              "finished_at": utcnow()}
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
         return {"resumed": "prepare_failed"}
     desired = active.get("desired") or spec["default_order"]
     recreate_failures = []
@@ -2150,7 +2367,7 @@ def resume_active_run(args, conn, state, lock, spec):
                 sw["bak"] = bak
             else:
                 bak = sw["bak"]
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             pstop = docker.run(["stop", "-t", "10", cname], timeout=120)
             if pstop.returncode != 0:
                 recreate_failures.append(f"{name} stop rc={pstop.returncode}")
@@ -2170,7 +2387,7 @@ def resume_active_run(args, conn, state, lock, spec):
             elif sw.get("bak") and sw.get("action") == "create":
                 sw["action"] = "recreate"
                 sw["bak"] = sw.get("bak")
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
         control_env = load_control_env(args)
         role_secrets = []
         runtime_env = None
@@ -2191,7 +2408,7 @@ def resume_active_run(args, conn, state, lock, spec):
                     Path(runtime_env).unlink()
                 except OSError:
                     pass
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
         lock.heartbeat(state)
         if sw.get("rc") != 0:
             break
@@ -2214,7 +2431,8 @@ def resume_active_run(args, conn, state, lock, spec):
     baseline = {spec["services"][n]["container_name"]:
                 int((prev_info.get(n) or {}).get("restart_count") or 0) for n in desired}
     layer1 = evaluate_layer1(args, spec, desired, expected_by_c, digest_map, baseline,
-                             active.get("acp_manifest_path"), "new", recreate_failures)
+                             active.get("acp_manifest_path"), "new", recreate_failures,
+                             expected_digest=active.get("expected_digest"))
     if layer1["status"] == "PASS":
         cleanup = []
         for sw in active.get("switches") or []:
@@ -2242,6 +2460,7 @@ def resume_active_run(args, conn, state, lock, spec):
         state["current"] = {
             "sha": active["sha"], "image_ref": active["image_ref"],
             "image_id": image_id, "digest": image_digest or None,
+            "expected_digest": active.get("expected_digest"),
             "spec_path": active.get("spec_snapshot"), "spec_hash": active.get("spec_hash"),
             "containers": {n: {"container": spec["services"][n]["container_name"],
                                "hash": spec["services"][n]["container_hash"],
@@ -2258,7 +2477,7 @@ def resume_active_run(args, conn, state, lock, spec):
         state["active_run"] = None
         state["last_run"] = {"run_id": run_id, "sha": active["sha"], "status": "PASS",
                              "resumed": True, "finished_at": utcnow()}
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
         mark_requests_for_run(conn, active["sha"], "DONE", {"run_id": run_id, "resumed": True})
         db_insert_receipt(conn, run_id, active["sha"], "PASS",
                           {"status": "PASS", "resumed": True, "sha": active["sha"]})
@@ -2269,7 +2488,7 @@ def resume_active_run(args, conn, state, lock, spec):
     if layer1["status"] == "UNKNOWN":
         state["phase"] = "UNKNOWN_HOLD"
         state["active_run"] = active
-        save_state(conn, state)
+        save_state(conn, state, lock=lock)
         return {"resumed": "deploying", "status": "UNKNOWN", "layer1": layer1}
     rb = perform_rollback(args, conn, state, lock, active, spec, run_ctx, layer1,
                           "restart resume layer1 FAIL")
@@ -2311,7 +2530,7 @@ def serve_tick(args, spec):
                 state = load_state(conn)
             recon = stable_reconcile(args, conn, state, spec, docker)
             state["last_reconcile"] = recon
-            save_state(conn, state)
+            save_state(conn, state, lock=lock)
             auto = auto_claim_enabled()
             pending = pending_ready_request(conn)
             claim = None
@@ -2338,7 +2557,8 @@ def cmd_serve(args, spec):
             args.sha = str(claim.get("sha") or "").lower()
             if args.sha and re.match(r"^[0-9a-f]{7,40}$", args.sha):
                 report, rc = execute_deploy(args, spec, request_sha=args.sha,
-                                            request_min_agent_version=claim.get("min_agent_version"))
+                                            request_min_agent_version=claim.get("min_agent_version"),
+                                            request_expected_digest=claim.get("expected_digest"))
                 out["deploy"] = report
                 out["deploy_rc"] = rc
                 print(json.dumps(redact_obj(out), indent=2, sort_keys=True))
@@ -2355,7 +2575,8 @@ def cmd_serve(args, spec):
                     args.sha = sha
                     report, rc = execute_deploy(
                         args, spec, request_sha=sha,
-                        request_min_agent_version=claim.get("min_agent_version"))
+                        request_min_agent_version=claim.get("min_agent_version"),
+                        request_expected_digest=claim.get("expected_digest"))
                     out["deploy"] = {"status": report.get("status"),
                                      "run_id": report.get("run_id"), "rc": rc}
             print(json.dumps(redact_obj(out), sort_keys=True), flush=True)
@@ -2398,6 +2619,7 @@ DEFAULTS = {
     "dry_run": False,
     "requested_by": f"{os.environ.get('USER', 'collin')}@{socket.gethostname()}",
     "min_agent_version": None,
+    "expected_digest": None,
     "ttl": 3600,
     "reason": "",
     "interval": 5,
@@ -2454,11 +2676,13 @@ def main(argv=None):
     subparser("status", "show deploy state from DB")
     sp = subparser("trigger", "manual one-command deploy (or dry-run plan)")
     sp.add_argument("--sha", required=True)
+    sp.add_argument("--expected-digest")
     sp.add_argument("--dry-run", action="store_true")
     sp.add_argument("--execute", action="store_true", help="accepted for explicitness; default executes")
     sp = subparser("request", "write DEPLOY_READY request into DB")
     sp.add_argument("--sha", required=True)
     sp.add_argument("--min-agent-version")
+    sp.add_argument("--expected-digest")
     sp = subparser("drain", "set drain flag with TTL")
     sp.add_argument("--ttl", type=float, required=True)
     sp.add_argument("--reason")

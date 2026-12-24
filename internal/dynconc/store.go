@@ -98,8 +98,20 @@ func SaveState(ctx context.Context, db *bridgedb.Store, st State) error {
 	})
 }
 
-// RunTick is the full shadow tick: load policy/state, observe, decide, persist
-// the decision and the next state. It never dispatches or kills anything.
+// SlotApplier is the enforce-mode consumer seam: it writes the decided
+// target into the dispatcher's enforced slot policy (lanequeue
+// slot_desired). hardMax is the explicit measured hard limit (0 =
+// unlimited); watermark is the low-water warning level.
+type SlotApplier interface {
+	ApplySlotTarget(ctx context.Context, target, hardMax, watermark int, dec Decision) error
+}
+
+// RunTick is the full tick: load policy/state, observe, decide, persist the
+// decision and the next state. In shadow (default) it never dispatches,
+// kills, or writes the queue slot policy. In enforce mode (policy.Applied)
+// it really writes clamped-canary_reserve to the consumer before recording
+// the decision; a missing or failing consumer is a loud error and the
+// decision is recorded with Applied=false, never claimed as effective.
 func RunTick(ctx context.Context, db *bridgedb.Store, col *Collector) (Decision, Observation, Policy, error) {
 	pol, err := LoadPolicy(ctx, db)
 	if err != nil {
@@ -115,6 +127,26 @@ func RunTick(ctx context.Context, db *bridgedb.Store, col *Collector) (Decision,
 		return Decision{}, Observation{}, pol, err
 	}
 	dec, next := Decide(obs, pol, st, obs.AtMS)
+	var applyErr error
+	if pol.Applied {
+		target := dec.Clamped - dec.CanaryReserved
+		if target < 1 {
+			target = 1
+		}
+		switch {
+		case col.Applier == nil:
+			applyErr = fmt.Errorf("dynconc: applied=true but no slot consumer wired")
+		default:
+			applyErr = col.Applier.ApplySlotTarget(ctx, target, pol.Upper(), pol.Watermark(), dec)
+		}
+		if applyErr != nil {
+			dec.ReasonCodes = dedupeStrings(append(dec.ReasonCodes, ReasonApplyFailed))
+		} else {
+			dec.Applied = true
+			dec.AppliedTarget = target
+			dec.ReasonCodes = dedupeStrings(append(dec.ReasonCodes, ReasonApplied))
+		}
+	}
 	if db != nil {
 		// Log the decision before advancing state: an audit row is never lost
 		// because a later state write failed.
@@ -124,6 +156,9 @@ func RunTick(ctx context.Context, db *bridgedb.Store, col *Collector) (Decision,
 		if err := SaveState(ctx, db, next); err != nil {
 			return dec, obs, pol, err
 		}
+	}
+	if applyErr != nil {
+		return dec, obs, pol, applyErr
 	}
 	return dec, obs, pol, nil
 }
