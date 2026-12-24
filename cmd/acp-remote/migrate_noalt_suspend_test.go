@@ -358,6 +358,7 @@ func fxTaskReasons(recs []map[string]any) []string {
 func TestNoAltSuspendEnvMappingAndCapRegistry(t *testing.T) {
 	t.Setenv("BRIDGE_SESSION_NOALT_SUSPEND", "")
 	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "")
+	t.Setenv("BRIDGE_NOALT_SUSPEND_TTL", "")
 	t.Setenv("BRIDGE_SESSION_MIGRATE_BUDGET", "")
 	t.Setenv("BRIDGE_DISPATCH_WAIT", "")
 	if got := noAltSuspendTTL(); got != 2*time.Hour {
@@ -373,10 +374,34 @@ func TestNoAltSuspendEnvMappingAndCapRegistry(t *testing.T) {
 	if got := noAltSuspendTTL(); got != 2*time.Hour {
 		t.Fatalf("旧 BUDGET=10m 不得映射为挂起上限（应保持默认 2h），得到 %s", got)
 	}
+	// NOALT-TTL-SPLIT (2026-12-24)：legacy BRIDGE_SESSION_SUSPEND_TTL 与
+	// 执行端冻结 TTL 同名双义——执行端 0=不冻结，acp-remote 旧语义
+	// 0/off=不限 park，运维设 0 关冻结会意外得无限 park。拆分后：
+	// legacy 仅正值作 park 上限回退，0/off 回默认 2h；不限 park 只由
+	// 新 env BRIDGE_NOALT_SUSPEND_TTL=0/off 显式表达，且新 env 最高优先级。
+	t.Setenv("BRIDGE_NOALT_SUSPEND_TTL", "")
 	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "0")
-	if got := noAltSuspendTTL(); got != 0 {
-		t.Fatalf("SUSPEND_TTL=0 应表示不限（0），得到 %s", got)
+	if got := noAltSuspendTTL(); got != 2*time.Hour {
+		t.Errorf("legacy SUSPEND_TTL=0 不得表示不限 park，应回默认 2h，得到 %s", got)
 	}
+	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "off")
+	if got := noAltSuspendTTL(); got != 2*time.Hour {
+		t.Errorf("legacy SUSPEND_TTL=off 不得表示不限 park，应回默认 2h，得到 %s", got)
+	}
+	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "2h")
+	t.Setenv("BRIDGE_NOALT_SUSPEND_TTL", "30m")
+	if got := noAltSuspendTTL(); got != 30*time.Minute {
+		t.Errorf("BRIDGE_NOALT_SUSPEND_TTL=30m 应覆盖 legacy=2h，得到 %s", got)
+	}
+	t.Setenv("BRIDGE_NOALT_SUSPEND_TTL", "off")
+	if got := noAltSuspendTTL(); got != 0 {
+		t.Errorf("BRIDGE_NOALT_SUSPEND_TTL=off 应表示不限 park（0），得到 %s", got)
+	}
+	t.Setenv("BRIDGE_NOALT_SUSPEND_TTL", "0")
+	if got := noAltSuspendTTL(); got != 0 {
+		t.Errorf("BRIDGE_NOALT_SUSPEND_TTL=0 应表示不限 park（0），得到 %s", got)
+	}
+	t.Setenv("BRIDGE_NOALT_SUSPEND_TTL", "")
 	t.Setenv("BRIDGE_SESSION_SUSPEND_TTL", "3h")
 	if got := noAltSuspendTTL(); got != 3*time.Hour {
 		t.Fatalf("SUSPEND_TTL=3h 应最高优先级，得到 %s", got)

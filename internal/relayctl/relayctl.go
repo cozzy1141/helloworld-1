@@ -119,10 +119,13 @@ type BackendStatus struct {
 // 与 internal/relay.StreamDropStats 的 JSON 形状一致；relay-status 与
 // /v1/stats 两处用同一套字段名，回测脚本无需分支解析。
 type StreamDropStats struct {
-	Total         uint64            `json:"total"`
-	ByClass       map[string]uint64 `json:"by_class,omitempty"`
-	LogSuppressed uint64            `json:"log_suppressed,omitempty"`
-	LastAt        int64             `json:"last_at,omitempty"`
+	Total     uint64            `json:"total"`
+	ByClass   map[string]uint64 `json:"by_class,omitempty"`
+	ByBackend map[string]uint64 `json:"by_backend,omitempty"`
+	// BytesDown 不带 omitempty，与 relay 侧同形：缺失=旧端未升级，0=实测零。
+	BytesDown     uint64 `json:"bytes_down"`
+	LogSuppressed uint64 `json:"log_suppressed,omitempty"`
+	LastAt        int64  `json:"last_at,omitempty"`
 }
 
 // WireStats 是 relay 数据面 per-face 字节计量快照。字段与

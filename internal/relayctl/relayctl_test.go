@@ -83,6 +83,7 @@ func TestStatusRoundTripAndSort(t *testing.T) {
 				ID: "18880", Listen: "127.0.0.1:18880", Enabled: true, Agents: 1, Members: []string{"agent"},
 				StreamDrops: &StreamDropStats{
 					Total: 3, ByClass: map[string]uint64{"remote-rst": 2, "tunnel-closed": 1},
+					ByBackend: map[string]uint64{"agent": 2, "colab-g": 1}, BytesDown: 390,
 					LogSuppressed: 7, LastAt: 1700000001,
 				},
 				HotReload: &HotReloadStatus{
@@ -111,7 +112,8 @@ func TestStatusRoundTripAndSort(t *testing.T) {
 		t.Fatalf("状态往返不一致：%+v", got)
 	}
 	drops := got.Groups[0].StreamDrops
-	if drops == nil || drops.Total != 3 || drops.ByClass["remote-rst"] != 2 || drops.LogSuppressed != 7 {
+	if drops == nil || drops.Total != 3 || drops.ByClass["remote-rst"] != 2 || drops.LogSuppressed != 7 ||
+		drops.ByBackend["agent"] != 2 || drops.ByBackend["colab-g"] != 1 || drops.BytesDown != 390 {
 		t.Fatalf("stream_drops 往返不一致：%+v", drops)
 	}
 	hot := got.Groups[0].HotReload

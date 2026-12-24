@@ -125,13 +125,15 @@ func TestStreamDropStatsSnapshotAndStatsEndpoint(t *testing.T) {
 	t.Cleanup(func() { setStreamDropLogWindow(oldWindow) })
 
 	f := newFixture(t, Config{BackendsSource: func() []BackendSpec { return nil }})
-	// 两次 remote-rst：首条放行，第二条被 5 分钟窗口抑制（计入 LogSuppressed）。
-	for i := 0; i < 2; i++ {
-		f.rs.noteStreamDrop("remote-rst")
+	// 两次 remote-rst（backend=agent，下行 100/250 字节）：首条放行，
+	// 第二条被 5 分钟窗口抑制（计入 LogSuppressed）。
+	for _, down := range []int64{100, 250} {
+		f.rs.noteStreamDrop("remote-rst", "agent", down)
 		f.rs.streamDrop("agent", nil, "remote-rst", nil)
 	}
-	f.rs.noteStreamDrop("tunnel-closed")
-	f.rs.streamDrop("agent", nil, "tunnel-closed", io.ErrUnexpectedEOF)
+	// 另一 backend 的一条 tunnel-closed（下行 40 字节）。
+	f.rs.noteStreamDrop("tunnel-closed", "colab-g", 40)
+	f.rs.streamDrop("colab-g", nil, "tunnel-closed", io.ErrUnexpectedEOF)
 
 	// 一次读不到真相源的 SyncBackends：轮询计数增长，并记 source_unavailable。
 	f.rs.SyncBackends()
@@ -144,8 +146,12 @@ func TestStreamDropStatsSnapshotAndStatsEndpoint(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("/v1/stats status=%d", resp.StatusCode)
 	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("读 /v1/stats: %v", err)
+	}
 	var got StatsView
-	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatalf("解析 /v1/stats: %v", err)
 	}
 	if !got.OK || got.Role != "relay" || got.PID <= 0 {
@@ -163,6 +169,36 @@ func TestStreamDropStatsSnapshotAndStatsEndpoint(t *testing.T) {
 	if got.StreamDrops.LastAt == 0 {
 		t.Fatal("stream_drops.last_at 应非 0")
 	}
+	// 真损失量测（STREAM-DROP-MEASURE）：原始 JSON 必须带 by_backend 与
+	// bytes_down，否则良性排空 RST 与真截断同计数、无法按 backend 归因。
+	// 两 backend 分开计数（agent 两条 remote-rst、colab-g 一条
+	// tunnel-closed），bytes_down 是三条被杀流已下行字节之和
+	// 100+250+40=390。用原始 JSON 断言而非结构体字段，锁的是线形状。
+	var raw struct {
+		StreamDrops map[string]json.RawMessage `json:"stream_drops"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		t.Fatalf("解析 /v1/stats 原始 JSON: %v", err)
+	}
+	if _, ok := raw.StreamDrops["by_backend"]; !ok {
+		t.Fatalf("stream_drops 缺 by_backend: %s", body)
+	}
+	if _, ok := raw.StreamDrops["bytes_down"]; !ok {
+		t.Fatalf("stream_drops 缺 bytes_down: %s", body)
+	}
+	var measure struct {
+		ByBackend map[string]uint64 `json:"by_backend"`
+		BytesDown uint64            `json:"bytes_down"`
+	}
+	if err := json.Unmarshal(mustRaw(t, body), &measure); err != nil {
+		t.Fatalf("解析 stream_drops 量测字段: %v", err)
+	}
+	if len(measure.ByBackend) != 2 || measure.ByBackend["agent"] != 2 || measure.ByBackend["colab-g"] != 1 {
+		t.Fatalf("stream_drops.by_backend=%v want agent=2 colab-g=1", measure.ByBackend)
+	}
+	if measure.BytesDown != 390 {
+		t.Fatalf("stream_drops.bytes_down=%d want 390 (100+250+40)", measure.BytesDown)
+	}
 	if got.HotReload.Syncs != 1 || got.HotReload.SourceUnavailable != 1 {
 		t.Fatalf("hot_reload=%+v", got.HotReload)
 	}
@@ -173,6 +209,20 @@ func TestStreamDropStatsSnapshotAndStatsEndpoint(t *testing.T) {
 	if n := f.logs.count("RELAY-STREAM-DROP"); n != 2 {
 		t.Fatalf("日志行数=%d want 2\n%s", n, f.logs.dump())
 	}
+}
+
+// mustRaw 返回 /v1/stats body 里 stream_drops 对象的原始 JSON。
+func mustRaw(t *testing.T, body []byte) []byte {
+	t.Helper()
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		t.Fatalf("解析 /v1/stats 顶层: %v", err)
+	}
+	sd, ok := top["stream_drops"]
+	if !ok {
+		t.Fatalf("/v1/stats 缺 stream_drops: %s", body)
+	}
+	return sd
 }
 
 func waitLogClass(t *testing.T, f *fixture, sub string, want int) {
