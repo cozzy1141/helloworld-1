@@ -46,6 +46,7 @@ const checkoutCloneTimeout = 120 * time.Second
 const checkoutCloneScript = `dir=$1
 origin=$2
 push=$3
+tier=$4
 if [ -z "$dir" ] || [ -z "$origin" ] || [ -z "$push" ]; then
   echo "clone_error=missing_arg"
   exit 2
@@ -102,7 +103,11 @@ if [ -e "$dir/.git" ]; then
   if ! git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1; then
     cred_injection_state
     errf=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-fetch-err.XXXXXX") || errf=/dev/null
-    GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch --filter=tree:0 --depth 1 origin HEAD 2>"$errf"
+    if [ "$tier" = "full" ]; then
+      GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch origin HEAD 2>"$errf"
+    else
+      GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch --filter=tree:0 --depth 1 origin HEAD 2>"$errf"
+    fi
     rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "clone_error=fetch_head"
@@ -128,7 +133,11 @@ cred_injection_state
 tmp="$dir.wsync-clone.$$"
 errf="$tmp.err"
 rm -rf "$tmp" "$errf"
-GIT_TERMINAL_PROMPT=0 git clone --filter=tree:0 --depth 1 --single-branch --no-tags "$origin" "$tmp" 2>"$errf"
+if [ "$tier" = "full" ]; then
+  GIT_TERMINAL_PROMPT=0 git clone --no-tags "$origin" "$tmp" 2>"$errf"
+else
+  GIT_TERMINAL_PROMPT=0 git clone --filter=tree:0 --depth 1 --single-branch --no-tags "$origin" "$tmp" 2>"$errf"
+fi
 rc=$?
 if [ "$rc" -ne 0 ]; then
   echo "clone_rc=$rc"
@@ -346,6 +355,27 @@ func checkoutCloneURLsForRepo(repo string) (origin, push string, err error) {
 	return origin, push, nil
 }
 
+// checkoutCloneTier picks the repair recipe: a merge-bound session for
+// this repo gets "full" (no shallow, no filter — merge ancestry checks
+// must never run on a partial clone, PLAN §0:31 clone tiering); every
+// other session keeps "partial" (tree:0 depth-1 single-branch). The
+// declared repo must match the checkout repo, so a merge grant for one
+// repo never widens another repo's repair clone.
+func checkoutCloneTier(grants []credbroker.Grant, declaredRepo, repo string) string {
+	if !credbroker.GrantsHaveMergeBinding(grants) {
+		return "partial"
+	}
+	declared, err := credbroker.NormalizeRepoBinding(strings.TrimSpace(declaredRepo))
+	if err != nil {
+		return "partial"
+	}
+	target, err := credbroker.NormalizeRepoBinding(strings.TrimSpace(repo))
+	if err != nil || declared != target {
+		return "partial"
+	}
+	return "full"
+}
+
 // repairCheckoutByClone repairs the lease checkout over the lease's own git
 // connection. It returns true when the repair script completed (the caller
 // re-probes), false when it was not applicable or failed (the caller keeps the
@@ -376,12 +406,16 @@ func (r *acpRunner) repairCheckoutByClone(ctx context.Context, c workspaceSyncCl
 		r.decisionf("checkout", "clone_skip", "-", "path=%s repo=%s reason=bad_repo err=%v", src.Remote, repo, err)
 		return false
 	}
+	tier := "partial"
+	if r.credDispatch != nil {
+		tier = checkoutCloneTier(r.credDispatch.cfg.Spec.Grants, r.credDispatch.cfg.Spec.Repo, repo)
+	}
 	env, mode := checkoutCloneEnvFn(repo)
 	var out bytes.Buffer
 	pctx, cancel := context.WithTimeout(ctx, checkoutCloneTimeout)
 	defer cancel()
 	code, execErr := c.Exec(pctx, client.ExecReq{
-		Argv:     []string{"/bin/sh", "-c", checkoutCloneScript, "sh", src.Remote, origin, push},
+		Argv:     []string{"/bin/sh", "-c", checkoutCloneScript, "sh", src.Remote, origin, push, tier},
 		Cwd:      "/tmp",
 		TimeoutS: int(checkoutCloneTimeout / time.Second),
 		Env:      env,
@@ -403,8 +437,8 @@ func (r *acpRunner) repairCheckoutByClone(ctx context.Context, c workspaceSyncCl
 			src.Remote, repo, code, class, mode, execErr)
 		return false
 	}
-	r.logf("DISPATCH-CHECKOUT-CLONE-OK trace=%s path=%s repo=%s mode=%s injection=env out=%s",
-		r.cfg.trace, src.Remote, repo, mode, detail)
-	r.decisionf("checkout", "clone_ok", "-", "path=%s repo=%s mode=%s injection=env", src.Remote, repo, mode)
+	r.logf("DISPATCH-CHECKOUT-CLONE-OK trace=%s path=%s repo=%s tier=%s mode=%s injection=env out=%s",
+		r.cfg.trace, src.Remote, repo, tier, mode, detail)
+	r.decisionf("checkout", "clone_ok", "-", "path=%s repo=%s tier=%s mode=%s injection=env", src.Remote, repo, tier, mode)
 	return true
 }
