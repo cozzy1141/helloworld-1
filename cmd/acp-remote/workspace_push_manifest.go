@@ -48,6 +48,7 @@ const (
 	// 只观察并落真实 manifest 行，不造 tar、不传输。off 仍是最高优先级。
 	// 它由 cmd/bridge/serve 无条件透传，主会话 canary 认领后才在现网打开。
 	envPushShadow                         = "BRIDGE_PUSH_SHADOW"
+	envWorkspacePushIncremental           = "BRIDGE_WORKSPACE_PUSH_INCREMENTAL"
 	envWorkspacePushManifestDir           = "BRIDGE_WORKSPACE_PUSH_MANIFEST_DIR"
 	envWorkspacePushManifestRetentionDays = "BRIDGE_WORKSPACE_PUSH_MANIFEST_RETENTION_DAYS"
 	envWorkspacePushManifestMaxFiles      = "BRIDGE_WORKSPACE_PUSH_MANIFEST_MAX_FILES"
@@ -104,6 +105,48 @@ func (r *acpRunner) workspacePushMode() (workspacePushMode, error) {
 		return workspacePushModeShadow, nil
 	}
 	return mode, nil
+}
+
+// workspacePushIncrementalEnabled 只认显式的 1/true/yes/on：开启后 on 模式会
+// 与同 lane/session 最近一次 done manifest 比较条目哈希，未变化就不做全量
+// 重同步（增量判据，防重复全量外送）。0600 文件值优先于进程环境。
+func (r *acpRunner) workspacePushIncrementalEnabled() bool {
+	raw := os.Getenv(envWorkspacePushIncremental)
+	if r != nil && r.f != nil {
+		raw = r.f.lookupEnv(envWorkspacePushIncremental)
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// latestDoneManifest 扫描 manifest 目录，找同 lane/session 最近一次 phase=done
+// 的记录；没有则返回 nil。文件名按时间戳顺序排序取最新。
+func latestDoneManifest(dir, lane, session string) *workspacePushRecord {
+	matches, err := filepath.Glob(filepath.Join(dir, "workspace-push-*.json"))
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	for _, p := range matches {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var prev workspacePushRecord
+		if err := json.Unmarshal(raw, &prev); err != nil {
+			continue
+		}
+		if prev.Phase != "done" || prev.Lane != lane || prev.Session != session {
+			continue
+		}
+		prev.path = p
+		return &prev
+	}
+	return nil
 }
 
 // pushShadowEnabled 只认显式的 1/true/yes/on；未设置或其它值一律关，
@@ -387,6 +430,17 @@ func (r *acpRunner) pushWorkspaceWithMode(ctx context.Context, c workspaceSyncCl
 	rec.Lane, rec.Session = r.workspacePushIdentifiers()
 	if r != nil && r.cfg != nil {
 		rec.Trace = redactSecrets(r.cfg.trace)
+	}
+	// 增量判据：on 模式下若最近一次 done manifest 的条目哈希与本次完全相同，
+	// 则不做全量重同步（跳过 PushDirStream），只落一行 incremental-skip 事件。
+	// 这是止血项：消除“workspace 无变化仍全量外送”的 TX 来源。
+	if mode == workspacePushModeOn && r.workspacePushIncrementalEnabled() {
+		if prev := latestDoneManifest(manifestDir, rec.Lane, rec.Session); prev != nil &&
+			prev.EntryListSHA256 == inv.EntryListSHA256 && prev.EntryCount == inv.EntryCount {
+			r.logWorkspacePushModeEvent(mode, trigger, localCwd, remoteCwd,
+				fmt.Sprintf("incremental-skip entries=%d bytes=%d unchanged_sha=%s", inv.EntryCount, inv.TotalBytes, inv.EntryListSHA256))
+			return 0, false, nil
+		}
 	}
 	rec.Phase = "start"
 	if mode == workspacePushModeShadow {
