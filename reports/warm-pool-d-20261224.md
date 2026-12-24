@@ -25,8 +25,9 @@
 
 ## Smoke
 
-(pending)
+Command: python manual smoke (RotationController.tick synthetic state)
+Result: reason=create successor, remaining=100s; actions=['CreateLease']; rc=0
 
 ## Branch head
 
-(pending)
+1e2e100061358b9906f80f59b32d487f1bce8e70
