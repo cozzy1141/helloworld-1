@@ -1534,10 +1534,15 @@ def start_bridge(token: str, *, attempt: int = 1) -> int | None:
         "-session-mem-mb", str(SESSION_MEM_MB),
         "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE,
         "-session-suspend-ttl", suspend_ttl,
+        # cred install/doctor 在 serve 子进程里跑：保持 direct 形态并显式透传。
+        "-env-passthrough", "BRIDGE_CRED_DIRECT_FETCH",
     ]
     expires_at = CLAIM_LEASE_EXPIRES_AT or (int(_START) + LEASE_TTL_S)
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = token
+    # 子进程（kernel 里的 bridge cred install）必须继承 direct 形态；
+    # serve 只透传显式列出的变量。
+    env["BRIDGE_CRED_DIRECT_FETCH"] = "1"
     env["BRIDGE_RUNTIME_KIND"] = "kaggle"
     if CLAIM_LEASE_ID:
         # serve 的 -lease-id 优先读 BRIDGE_LEASE_ID；两个 ID 都写 claim 原文，

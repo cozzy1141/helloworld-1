@@ -45,6 +45,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -880,8 +881,15 @@ def read_state(path: str | Path | None = None) -> dict[str, Any]:
     return vault_backup._read_state(Path(path or default_state_path()).expanduser())
 
 
-def write_state(path: str | Path | None, value: dict[str, Any]) -> None:
-    vault_backup._write_state(Path(path or default_state_path()).expanduser(), value)
+def write_state(
+    path: str | Path | None,
+    value: dict[str, Any],
+    *,
+    sleep: Callable[[float], None] | None = None,
+) -> bool:
+    return vault_backup._write_state(
+        Path(path or default_state_path()).expanduser(), value, sleep=sleep
+    )
 
 
 def load_cache(path: str | Path | None = None) -> dict[str, dict[str, dict[str, Any]]]:
@@ -922,12 +930,14 @@ def sync_once(
     quota_remote: str = "gdrive:",
     dry_run: bool = False,
     timeout: float = RCLONE_TIMEOUT_S,
+    sleep: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """执行一次同步并落状态文件。
 
     T1 在退避窗口内直接跳过；T2/T5 是显式调用，不受退避阻止（手动重试必须能生效）。
     `data_dir` 给定时对其做内容寻址快照（Phase 2）。`dry_run=True` 只评估不写远端/
-    状态，用于同步前估流量。返回 `{"result": {...}, "state": {...}, "state_file": ...}`。
+    状态，用于同步前估流量。Mirror/Drive 不可达时按统一分类降级，不阻塞补台。
+    返回 `{"result": {...}, "state": {...}, "state_file": ...}`。
     """
     if trigger not in ("t1", "t2", "t5"):
         raise SyncError(f"未知触发器：{trigger!r}")
@@ -962,7 +972,52 @@ def sync_once(
             runner=runner,
             dry_run=dry_run,
             timeout=timeout,
+            sleep=sleep,
         )
+        if backup.get("degraded"):
+            error_class = backup.get("error_class") or vault_backup.TRANSIENT
+            permanent = error_class == vault_backup.PERMANENT
+            failures += 1
+            backoff = 0.0 if permanent else sch.backoff_seconds(failures)
+            error = _scrub(str(backup.get("error") or "vault mirror degraded"))[:300]
+            state.update(
+                {
+                    "version": STATE_VERSION,
+                    "last_sync_at": _now_iso(),
+                    "last_trigger": trigger,
+                    "result": "degraded",
+                    "status": "degraded",
+                    "degraded": True,
+                    "fail_open": True,
+                    "error_class": error_class,
+                    "consecutive_failures": failures,
+                    "last_error": error,
+                    "next_retry_at": (now + backoff) if not permanent else 0,
+                    "alert": permanent,
+                    "degraded_at": _now_iso(),
+                    "vault_backup": {
+                        "status": backup.get("status"),
+                        "sha256": backup.get("sha256"),
+                        "remote_file": backup.get("remote_file"),
+                        "error_class": error_class,
+                        "attempts": backup.get("attempts"),
+                    },
+                }
+            )
+            state_ok = write_state(state_file, state, sleep=sleep)
+            result.update(
+                status="fail",
+                degraded=True,
+                fail_open=True,
+                error_class=error_class,
+                error=error,
+                backoff_s=backoff,
+                vault_backup=backup.get("status"),
+                attempts=backup.get("attempts"),
+            )
+            if not state_ok:
+                result["state_degraded"] = True
+            return {"result": result, "state": state, "state_file": str(state_file)}
         snapshot = None
         if data_dir:
             rc = vault_backup.Rclone(bin_path, config=config_path, runner=runner, timeout=timeout)
@@ -992,6 +1047,11 @@ def sync_once(
                 "last_sync_at": _now_iso(),
                 "last_trigger": trigger,
                 "result": "ok",
+                "status": "ok",
+                "degraded": False,
+                "fail_open": False,
+                "error_class": "",
+                "degraded_at": "",
                 "consecutive_failures": 0,
                 "last_error": "",
                 "next_retry_at": 0,
@@ -1019,7 +1079,13 @@ def sync_once(
                 "snapshot_count": snapshot.get("snapshot_count"),
                 "at": _now_iso(),
             }
-        save_cache(cache_file, cache_dirs)
+        try:
+            save_cache(cache_file, cache_dirs)
+        except OSError as exc:
+            # 索引缓存写失败只影响下次扫描速度，不能让已成功的同步变失败。
+            state["cache_degraded"] = True
+            state["cache_error"] = _scrub(str(exc))[:300]
+            result["cache_degraded"] = True
         result.update(
             status=snapshot.get("status") if snapshot else "ok",
             vault_backup=backup.get("status"),
@@ -1043,26 +1109,43 @@ def sync_once(
                 "next_retry_at": 0,
             }
         )
-        write_state(state_file, state)
+        write_state(state_file, state, sleep=sleep)
         result.update(status="quota_alert", error=_scrub(str(exc))[:300], quota=exc.quota)
         return {"result": result, "state": state, "state_file": str(state_file)}
     except Exception as exc:  # noqa: BLE001 — 任何失败都要落状态并退避
         failures += 1
-        backoff = sch.backoff_seconds(failures)
+        error_class = vault_backup.classify_backup_error(exc)
+        permanent = error_class == vault_backup.PERMANENT
+        backoff = 0.0 if permanent else sch.backoff_seconds(failures)
         error = _scrub(f"{type(exc).__name__}: {exc}")[:300]
         state.update(
             {
                 "version": STATE_VERSION,
                 "last_sync_at": _now_iso(),
                 "last_trigger": trigger,
-                "result": "fail",
+                "result": "degraded",
+                "status": "degraded",
+                "degraded": True,
+                "fail_open": True,
+                "error_class": error_class,
                 "consecutive_failures": failures,
                 "last_error": error,
-                "next_retry_at": now + backoff,
+                "next_retry_at": (now + backoff) if not permanent else 0,
+                "alert": permanent,
+                "degraded_at": _now_iso(),
             }
         )
-        result.update(status="fail", error=error, backoff_s=backoff)
-    write_state(state_file, state)
+        result.update(
+            status="fail",
+            degraded=True,
+            fail_open=True,
+            error_class=error_class,
+            error=error,
+            backoff_s=backoff,
+        )
+    state_ok = write_state(state_file, state, sleep=sleep)
+    if not state_ok:
+        result["state_degraded"] = True
     return {"result": result, "state": state, "state_file": str(state_file)}
 
 
@@ -1136,6 +1219,8 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
             )
             print(json.dumps(out["result"], indent=2, ensure_ascii=False))
+            if out["result"].get("degraded") or out["result"].get("fail_open"):
+                return 0
             status = out["result"].get("status")
             if status in ("ok", "backoff", "unchanged", "dry-run"):
                 return 0
