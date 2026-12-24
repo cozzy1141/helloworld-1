@@ -188,6 +188,50 @@ func Inventory(ctx context.Context, opts Options) (Result, error) {
 		res.Bases = append(res.Bases, b)
 	}
 
+	// Contains batch: one rev-list per available base gives the full
+	// ancestor set, so classifying N heads costs O(bases) git calls instead
+	// of N*bases merge-base --is-ancestor calls. A failed rev-list (shallow
+	// clone, missing objects) is UNKNOWN evidence for that base, never a
+	// negative. Loaded lazily on first head that needs ancestry.
+	var baseAncestors map[string]map[string]bool
+	baseAncestryErr := map[string]bool{}
+	loadAncestors := func() {
+		if baseAncestors != nil {
+			return
+		}
+		baseAncestors = map[string]map[string]bool{}
+		for _, base := range bases {
+			baseTip, ok := baseTips[base]
+			if !ok {
+				continue
+			}
+			if !isHexOID(baseTip) {
+				// ls-remote fields are unvalidated; never let a forged
+				// "-..." tip reach argv as an option.
+				baseAncestryErr[base] = true
+				continue
+			}
+			rl := run("rev-list", baseTip)
+			if rl.ExitCode != 0 {
+				baseAncestryErr[base] = true
+				continue
+			}
+			set := map[string]bool{}
+			for _, line := range strings.Split(rl.Stdout, "\n") {
+				if oid := strings.TrimSpace(line); oid != "" {
+					set[oid] = true
+				}
+			}
+			if !set[baseTip] {
+				// Empty output (or a set missing the tip itself) cannot
+				// prove negatives.
+				baseAncestryErr[base] = true
+				continue
+			}
+			baseAncestors[base] = set
+		}
+	}
+
 	refs := make([]string, 0, len(heads))
 	for ref := range heads {
 		refs = append(refs, ref)
@@ -224,20 +268,18 @@ func Inventory(ctx context.Context, opts Options) (Result, error) {
 			continue
 		}
 
+		loadAncestors()
 		ancestryErr := false
 		for _, base := range bases {
-			baseTip, ok := baseTips[base]
-			if !ok {
+			if _, ok := baseTips[base]; !ok {
 				continue
 			}
-			anc := run("merge-base", "--is-ancestor", e.Tip, baseTip)
-			switch anc.ExitCode {
-			case 0:
-				e.MergedInto = append(e.MergedInto, base)
-			case 1:
-				// Not an ancestor: a normal negative, keep checking.
-			default:
+			if baseAncestryErr[base] {
 				ancestryErr = true
+				continue
+			}
+			if baseAncestors[base][e.Tip] {
+				e.MergedInto = append(e.MergedInto, base)
 			}
 		}
 		if len(e.MergedInto) > 0 {
@@ -308,6 +350,18 @@ func Inventory(ctx context.Context, opts Options) (Result, error) {
 		res.Status = StatusPartial
 	}
 	return res, nil
+}
+
+func isHexOID(s string) bool {
+	if len(s) < 40 || len(s) > 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func parseHeads(stdout string) map[string]string {
