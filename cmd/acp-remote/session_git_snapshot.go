@@ -51,10 +51,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/stickland1101/bridge/internal/blobcaswire"
 	"github.com/stickland1101/bridge/internal/client"
 )
 
@@ -971,6 +973,13 @@ func writeDedupZstdGitSnapshot(dir, trace, sid string, snap *gitSnapshot) (snaps
 		return stats, err
 	}
 	stats.RawBytes = int64(len(payload))
+	if bw := blobCASWire(); bw != nil {
+		if ext, xerr := bw.ExtractSnapshot(payload); xerr == nil {
+			payload = ext
+		} else {
+			return stats, xerr
+		}
+	}
 	histDir := filepath.Join(dir, sessionSnapshotHistoryKey(trace, sid))
 	objPath := snapshotObjectPath(histDir, ref)
 	var stored int64
@@ -1116,6 +1125,16 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		return stats
 	}
 	stats.RawBytes = int64(len(data))
+	// blob-cas session-git 接线（BRIDGE_BLOB_CAS 默认 off=原样）。
+	// legacy 路径在此抽取；dedup-zstd 路径在 writeDedupZstdGitSnapshot
+	// 内对 canonical payload 抽取；shadow 只计数不改落盘。
+	if bw := blobCASWire(); bw != nil && stats.Mode != snapshotStoreOn {
+		if ext, xerr := bw.ExtractSnapshot(data); xerr == nil {
+			data = ext
+		} else {
+			stats.Fallback = "blobcas extract: " + xerr.Error()
+		}
+	}
 	switch stats.Mode {
 	case snapshotStoreOn:
 		res, werr := writeDedupZstdGitSnapshot(dir, trace, sid, snap)
@@ -1206,6 +1225,13 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 				continue
 			}
 			plain = decoded
+		}
+		if bw := blobCASWire(); bw != nil {
+			expanded, xerr := bw.ExpandSnapshot(plain)
+			if xerr != nil {
+				continue // $blob 展开失败：跳过该候选，绝不拿标记当内容恢复
+			}
+			plain = expanded
 		}
 		var snap gitSnapshot
 		if json.Unmarshal(plain, &snap) != nil {
@@ -1517,4 +1543,33 @@ func restoreGitSnapshotIsolation(ctx context.Context, tgt isoTarget, snap *gitSn
 	}
 	res.Note = strings.Join(parts, "；")
 	return res, firstErr
+}
+
+// blobCASWire 返回进程级缓存的 blob-cas 接线（env 门控，默认 off 且无
+// root 时返回 nil=零行为变化）。配置错误（shadow/on 无 root）同样返回
+// nil 并只记一次——写端保持内联、读端旧内联兼容；$blob 标记若已存在
+// 而 root 未配置，ExpandSnapshot 会显式报错跳过候选，不静默误恢复。
+var (
+	blobCASOnce sync.Once
+	blobCASInst *blobcaswire.Wire
+)
+
+func blobCASWire() *blobcaswire.Wire {
+	blobCASOnce.Do(func() {
+		bw, err := blobcaswire.FromEnv(nil)
+		if err != nil {
+			return
+		}
+		if bw.Mode() == blobcaswire.Off && bw.Root() == "" {
+			return
+		}
+		// store root 不得落在 session-git 目录内（防快照递归捕获 store）。
+		if dir, derr := sessionGitDirPath(); derr == nil && bw.Root() != "" {
+			if blobcaswire.GuardRootOutside(bw.Root(), dir) != nil {
+				return
+			}
+		}
+		blobCASInst = bw
+	})
+	return blobCASInst
 }

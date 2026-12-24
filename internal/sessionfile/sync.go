@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/stickland1101/bridge/internal/blobcaswire"
 	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
@@ -64,6 +65,10 @@ type Puller struct {
 	// KeepPlaintext 在 Zstd 模式下把解压后的可读视图写回 LocalPath，
 	// 兼容仍直接读明文文件的消费者（默认 false，即压缩日志为唯一副本）。
 	KeepPlaintext bool
+	// BlobCAS 可选：转录大字段抽 CAS（BRIDGE_BLOB_CAS 门控，默认 nil=关）。
+	// 写端 append 前 Extract，读端（明文视图/续写恢复/ForPush）Expand；
+	// p.remote 始终保留未抽取原文，offset 语义不变。
+	BlobCAS *blobcaswire.Wire
 
 	off    int64
 	remote []byte
@@ -113,6 +118,9 @@ func (p *Puller) ensureStore() error {
 		return err
 	}
 	p.storedLines = int64(LineCount(content))
+	if content, err = p.expandStored(content); err != nil {
+		return err
+	}
 	if l.Offset() > 0 && len(p.remote) == 0 {
 		src, ok := p.readSource()
 		if !ok {
@@ -282,6 +290,9 @@ func (p *Puller) Pull(ctx context.Context, rr RemoteReader, remotePath string) (
 			if err != nil {
 				return res, err
 			}
+			if content, err = p.expandStored(content); err != nil {
+				return res, err
+			}
 			if rewritten, ok := RewriteHeaderCwd(content, p.LocalCwd); ok {
 				content = rewritten
 			}
@@ -316,6 +327,13 @@ func (p *Puller) appendStore(chunk []byte) error {
 	if p.proc != nil {
 		var err error
 		stored, err = p.proc.Process(chunk)
+		if err != nil {
+			return err
+		}
+	}
+	if p.BlobCAS != nil {
+		var err error
+		stored, err = p.BlobCAS.ExtractTranscript(stored)
 		if err != nil {
 			return err
 		}
@@ -393,7 +411,9 @@ func (p *Puller) ForPush(remoteCwd string) ([]byte, bool) {
 		if _, err := os.Stat(p.zstdPath()); err == nil {
 			if l, err := transcriptz.Open(p.zstdPath()); err == nil {
 				if data, err := l.ReadFrom(0, 0); err == nil {
-					payload = data
+					if expanded, xerr := p.expandStored(data); xerr == nil {
+						payload = expanded
+					}
 				}
 				l.Close()
 			}
@@ -410,4 +430,21 @@ func (p *Puller) ForPush(remoteCwd string) ([]byte, bool) {
 		fixed = rewritten
 	}
 	return fixed, true
+}
+
+// expandStored 是转录读端 Expand 钩子：先（调用方已）解 zstd，再展开
+// $blob 标记。BlobCAS nil（默认关）时原样返回，旧内联行恒兼容。
+func (p *Puller) expandStored(data []byte) ([]byte, error) {
+	if p.BlobCAS == nil {
+		return data, nil
+	}
+	return p.BlobCAS.ExpandTranscript(data)
+}
+
+// BlobCASStats 返回 blob-cas 接线计数（未配置时零值 mode=off）。
+func (p *Puller) BlobCASStats() blobcaswire.Stats {
+	if p.BlobCAS == nil {
+		return blobcaswire.Stats{Mode: "off"}
+	}
+	return p.BlobCAS.Stats()
 }
