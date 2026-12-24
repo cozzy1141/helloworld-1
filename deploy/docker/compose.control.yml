@@ -497,8 +497,11 @@ services:
     <<: *control-image
     container_name: bridge-cred-lease
     profiles: ["cred-lease"]
+    # 等 broker healthcheck（18996/healthz）过才起，避免 admin.sock 未就绪
+    # 时 watch 失败退出 Restarting（旧绕行是脚本 sleep 25，未入仓）。
     depends_on:
-      - cred-broker
+      cred-broker:
+        condition: service_healthy
     environment:
       HOME: /home/bridge
       BRIDGE_CRED_LEASE_BOOTSTRAP: "on"
