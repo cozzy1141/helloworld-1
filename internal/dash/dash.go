@@ -326,13 +326,19 @@ type SchedState struct {
 	MaxAdapters    int     `json:"max_local_adapters"`
 	// AdaptersStatus/Err/Scope 显式标注进程数据源状态：ok、no_data、
 	// error 或 degraded；缺失/失败不当成真实 0。
-	AdaptersStatus string                 `json:"adapters_status,omitempty"`
-	AdaptersErr    string                 `json:"adapters_err,omitempty"`
-	AdaptersScope  string                 `json:"adapters_scope,omitempty"`
-	Admission      *sched.AdmissionStatus `json:"admission,omitempty"`
-	Leases         []sched.Lease          `json:"leases"`
-	LeasesStatus   string                 `json:"leases_status"`
-	LeasesError    string                 `json:"leases_error,omitempty"`
+	AdaptersStatus string `json:"adapters_status,omitempty"`
+	AdaptersErr    string `json:"adapters_err,omitempty"`
+	// PolicyStatus/PolicyError 显式标注调度策略数据源状态（同 AdaptersStatus
+	// 口径）：ok、no_data（文件缺失/为空/null/未配置）或 error（损坏/不可读）。
+	// 非 ok 时 Mode/MaxLocalCLI/MaxAdapters 等 policy 数字是 DefaultPolicy
+	// 回退值，不得当真值展示。
+	PolicyStatus  string                 `json:"policy_status,omitempty"`
+	PolicyError   string                 `json:"policy_error,omitempty"`
+	AdaptersScope string                 `json:"adapters_scope,omitempty"`
+	Admission     *sched.AdmissionStatus `json:"admission,omitempty"`
+	Leases        []sched.Lease          `json:"leases"`
+	LeasesStatus  string                 `json:"leases_status"`
+	LeasesError   string                 `json:"leases_error,omitempty"`
 	// Affinities 是跨 codeg 重启的落点记忆（只读展示，身份字段已脱敏）。
 	Affinities       []sched.Affinity `json:"affinities"`
 	AffinityPath     string           `json:"affinity_path"`
@@ -398,7 +404,8 @@ type Config struct {
 	BridgeDBPath string
 	// DashDBReadEnable is the approved dash DB-read cutover flag (CLI flag
 	// default false; env BRIDGE_DASH_DB_READ_ENABLE; rollback wins via
-	// BRIDGE_DASH_DB_READ_DISABLED). Ignored before the shadow review date.
+	// BRIDGE_DASH_DB_READ_DISABLED). Applied additionally requires the
+	// continuous shadow-ledger evidence window; there is no date gate.
 	DashDBReadEnable bool
 	// DBReadMarkerPath overrides the persistent applied-state marker path.
 	// Empty uses BRIDGE_DASH_DB_READ_MARKER or ~/.local/state/bridge/...
@@ -569,9 +576,11 @@ type Collector struct {
 	health HealthLedger
 
 	// shadowMu 只用于节流 db 读 shadow 日志；applied 仅在显式切流并落盘 marker 后为 true。
-	shadowMu      sync.Mutex
-	shadowLogLine string
-	shadowLogAt   time.Time
+	shadowMu            sync.Mutex
+	shadowLogLine       string
+	shadowLogAt         time.Time
+	shadowLedgerLastMS  int64
+	shadowLedgerLastKey string
 
 	// tempKeyGateState is the S3 auto-removal gate. It owns only process-local
 	// in-flight leases and the shadow anchor; DB/config mutations stay in the
@@ -849,18 +858,25 @@ func (c *Collector) Snapshot() Snapshot {
 		SupplyErr:                 supplyErr,
 	})
 	// Shadow DB read compare: computed from the same overview snapshot. It is
-	// observe-only unless the explicit cutover switch clears the review date,
-	// and only then does a persisted marker allow applied=true. Explicit
-	// BridgeDBPath wins; otherwise the unified default DB is consulted.
+	// observe-only unless the explicit cutover switch and the continuous
+	// ledger-evidence gate pass, and only then does a persisted marker allow
+	// applied=true. Explicit BridgeDBPath wins; otherwise the unified
+	// default DB is consulted.
 	shadowPath := strings.TrimSpace(c.cfg.BridgeDBPath)
 	if shadowPath == "" {
 		shadowPath = bridgedb.DefaultPath()
 	}
 	if shadowPath != "" {
-		rep := buildDBReadShadowReport(context.Background(), shadowPath, out.Overview, time.Now().UnixMilli(), c.snap.Providers)
+		rep := buildDBReadShadowReport(context.Background(), shadowPath, out.Overview, time.Now().UnixMilli(), c.snap.Providers, out.Backends)
+		if c.dashDBReadCutoverEnabled() {
+			// Post-cutover the overview feeding the "legacy" side is itself
+			// DB-derived: label it instead of presenting a self-compare as
+			// an independent legacy-vs-DB match.
+			rep.LegacySource = DBReadShadowDBSource
+		}
 		c.applyDBReadCutoverState(&rep)
-		if ledgerPath := strings.TrimSpace(c.cfg.DBReadShadowLedgerPath); ledgerPath != "" {
-			if err := appendDBReadShadowLedger(ledgerPath, &rep); err != nil {
+		if ledgerPath := c.dbReadShadowLedgerPath(); ledgerPath != "" {
+			if err := c.appendDBReadShadowLedgerThrottled(ledgerPath, &rep); err != nil {
 				fmt.Fprintf(os.Stderr, "dash: db-read-shadow-ledger write failed: %v\n", err)
 			}
 		}
@@ -1792,6 +1808,9 @@ func (c *Collector) collectSched() *SchedState {
 	if err != nil {
 		pol = sched.DefaultPolicy()
 	}
+	// LoadPolicy 对缺失/空/null 静默回退默认、损坏才报错；面板必须把
+	// 回退显形，否则默认 policy 数字会被当真值（E3）。
+	policyStatus, policyError := schedPolicyStatus(c.cfg.SchedPolicyPath, err)
 	c.schedMu.Lock()
 	defer c.schedMu.Unlock()
 	if c.schedMgr == nil {
@@ -1849,6 +1868,8 @@ func (c *Collector) collectSched() *SchedState {
 		MaxAdapters:      pol.Local.MaxLocalAdapters,
 		AdaptersStatus:   adm.AdaptersStatus,
 		AdaptersErr:      adm.AdaptersErr,
+		PolicyStatus:     policyStatus,
+		PolicyError:      policyError,
 		AdaptersScope:    adm.ScanFilter,
 		Admission:        &adm,
 		Leases:           leases,
@@ -1894,6 +1915,42 @@ func applyUnifiedLeases(db *unifiedDashSources, sp **SchedState) {
 		st.Colab = &ColabState{Leases: []sched.ColabLease{}}
 	}
 	st.Colab.Leases = append([]sched.ColabLease{}, db.colabLeases...)
+}
+
+// schedPolicyStatus classifies the policy file behind collectSched using the
+// same ok/no_data/error vocabulary as AdaptersStatus. sched.LoadPolicy
+// silently substitutes DefaultPolicy for a missing, empty or JSON-null file
+// (null unmarshals as a no-op) and only errors on corrupt content, so the
+// file itself is inspected here: anything that did not actually configure
+// the policy is no_data, corrupt/unreadable is error, and in both cases the
+// detail says the panel numbers are defaults, not truth.
+func schedPolicyStatus(path string, loadErr error) (status, detail string) {
+	if loadErr != nil {
+		return DataSourceStatusError, "policy 加载失败，面板数字为默认值: " + loadErr.Error()
+	}
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return DataSourceStatusNoData, "未配置 policy 文件，面板数字为默认值"
+	}
+	switch strings.ToLower(trimmed) {
+	case "off", "0", "false", "none":
+		// Explicit operator off-switch (see sched.LoadPolicyWithStatus).
+		return DataSourceStatusOK, ""
+	}
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return DataSourceStatusNoData, "policy 文件缺失，面板数字为默认值"
+	}
+	if err != nil {
+		return DataSourceStatusError, "policy 文件不可读，面板数字为默认值: " + err.Error()
+	}
+	switch strings.TrimSpace(string(raw)) {
+	case "":
+		return DataSourceStatusNoData, "policy 文件为空，面板数字为默认值"
+	case "null":
+		return DataSourceStatusNoData, "policy 文件为 null，面板数字为默认值"
+	}
+	return DataSourceStatusOK, ""
 }
 
 func observationStatus(err error) (status, detail string) {

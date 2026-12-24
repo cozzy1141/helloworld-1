@@ -49,7 +49,7 @@ func TestDBReadShadowUnattributedSessionIsUnknown(t *testing.T) {
 	}
 	st.Close()
 
-	rep := buildDBReadShadowReport(ctx, dbPath, shadowTestLegacyOverview(), nowMS, nil)
+	rep := buildDBReadShadowReport(ctx, dbPath, shadowTestLegacyOverview(), nowMS, nil, nil)
 	for _, p := range rep.Pools {
 		for _, name := range []string{"sessions", "live_sessions"} {
 			m := p.Metrics[name]

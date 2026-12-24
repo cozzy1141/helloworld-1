@@ -23,6 +23,7 @@ type dashImportOptions struct {
 	modelScopeLease   string
 	modelScopeAILease string
 	sessionsPath      string
+	providerStatusDir string
 	laneqPath         string
 	jsonOut           bool
 	dryRun            bool
@@ -46,6 +47,19 @@ func dbImportDash(o dashImportOptions) {
 	// Read every legacy source before opening the target so dry-run and parse
 	// errors never create or mutate the unified DB.
 	compsPresent, comps, err := dashcollect.ReadComponents(o.backendsPath, now)
+	if err == nil {
+		var providerDirs []string
+		if strings.TrimSpace(o.providerStatusDir) != "" {
+			providerDirs = []string{o.providerStatusDir}
+		} else {
+			// Same derivation as collect-dash: lease-file sibling dirs.
+			providerDirs = dashcollect.ProviderStatusDirsFor(o.colabLease, o.kaggleLease, o.modelScopeLease, o.modelScopeAILease, o.leasesPath)
+		}
+		comps = dashcollect.ApplyComponentHealth(comps, providerDirs, now)
+		if len(comps) > 0 {
+			compsPresent = true
+		}
+	}
 	if err != nil {
 		dbImportErr("import-dash/backends", err, o.jsonOut)
 	} else if compsPresent {

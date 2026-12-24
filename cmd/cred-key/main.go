@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/credevents"
 )
 
 func main() {
@@ -82,6 +83,11 @@ func usage() {
   rotate-master -store DIR -key-file PATH -new-key-file PATH
   migrate-staged -store DIR -key-file PATH -staged PATH -name NAME [-search-roots DIRS] [-delete-roots DIRS]
 
+Writes dual-write to the unified bridge.db (cred_secrets) with a keys.json
+mirror whenever a DB is identifiable (-db PATH, $BRIDGE_DB,
+$BRIDGE_STATE_DIR/bridge.db, or an existing <store>/bridge.db); -db off is
+the explicit keys.json-only escape hatch.
+
 A credential value is only ever read from stdin or from the 0600 file named by
 -in. It is never taken from an argv flag and never printed.
 `)
@@ -105,15 +111,49 @@ type common struct {
 	store   string
 	keyFile string
 	audit   string
+	db      string
 }
 
 func (c *common) register(fs *flag.FlagSet) {
 	fs.StringVar(&c.store, "store", "", "state directory holding keys.json (required)")
 	fs.StringVar(&c.keyFile, "key-file", "", "master key file (0600, 32 bytes; required)")
 	fs.StringVar(&c.audit, "audit", "", "audit log path (default <store>/audit.jsonl)")
+	fs.StringVar(&c.db, "db", "", "unified bridge.db path for DB dual-write (default: $BRIDGE_DB, $BRIDGE_STATE_DIR/bridge.db, or <store>/bridge.db when it exists; \"off\" forces legacy keys.json-only)")
+}
+
+// dbPath resolves the unified DB for dual-write. Pure keys.json writes are
+// the resurrection hole (E3): an import never lands in cred_secrets and a
+// delete leaves the DB row, so a broker restart (DB wins) revives the
+// entry. DB mode is therefore the default whenever a bridge.db is
+// identifiable; legacy keys.json-only requires an explicit -db off escape.
+func (c *common) dbPath() (path string, legacy bool) {
+	switch strings.ToLower(strings.TrimSpace(c.db)) {
+	case "off", "none", "keys_json", "keys.json", "legacy":
+		return "", true
+	case "":
+	default:
+		return strings.TrimSpace(c.db), false
+	}
+	if v := strings.TrimSpace(os.Getenv(credevents.DefaultPathEnv)); v != "" {
+		return v, false
+	}
+	if v := strings.TrimSpace(os.Getenv(credevents.DefaultStateDirEnv)); v != "" {
+		return filepath.Join(v, "bridge.db"), false
+	}
+	if candidate := filepath.Join(c.store, "bridge.db"); fileExists(candidate) {
+		return candidate, false
+	}
+	return "", true
+}
+
+func fileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
 }
 
 // open builds the keystore, failing closed when the store or key is missing.
+// In DB mode writes go to cred_secrets with a keys.json mirror, matching the
+// broker; the sink is left open for the process lifetime (CLI is one-shot).
 func (c *common) open() (*credbroker.KeyStore, error) {
 	if strings.TrimSpace(c.store) == "" {
 		return nil, fmt.Errorf("-store is required")
@@ -130,7 +170,18 @@ func (c *common) open() (*credbroker.KeyStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	return credbroker.OpenKeyStore(filepath.Join(c.store, credbroker.KeystoreFile), master, audit)
+	keysPath := filepath.Join(c.store, credbroker.KeystoreFile)
+	dbPath, legacy := c.dbPath()
+	if legacy {
+		if strings.TrimSpace(c.db) != "" {
+			fmt.Fprintln(os.Stderr, "cred-key: WARNING -db off: keys.json-only write; if a broker later runs DB mode, deleted entries can resurrect from cred_secrets")
+		}
+		return credbroker.OpenKeyStore(keysPath, master, audit)
+	}
+	sink := credevents.OpenSink(credevents.Options{Path: dbPath})
+	audit.SetSink(credevents.NewBrokerAuditSink(sink))
+	return credbroker.OpenKeyStoreWithOptions(keysPath, master, audit,
+		credbroker.KeyStoreOptions{DB: credevents.NewBrokerSecretStore(sink), Source: "db"})
 }
 
 func cmdInitKey(args []string) error {

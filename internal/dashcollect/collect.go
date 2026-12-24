@@ -44,6 +44,11 @@ type Options struct {
 	// RelayStatusPath is the relay-status.json to mirror into the unified DB
 	// before sampling supply. Empty disables the relay ingest.
 	RelayStatusPath string
+	// ProviderStatusDirs are the provider-status discovery dirs used as the
+	// component health source. Nil derives env override + lease-file sibling
+	// provider-status/ dirs; an explicit empty slice disables health
+	// collection (components stay health unknown, never active).
+	ProviderStatusDirs []string
 	// LockTimeout bounds waiting for the SQLite writer lock (or for a
 	// configured owner socket to come back) before the pass fails. Zero uses
 	// DefaultLockTimeout; a negative value keeps the old fail-fast behavior.
@@ -161,6 +166,12 @@ func CollectOnce(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		skipRead("components", err)
 		compsPresent, comps = false, nil
+	}
+	// Health facts + provider-discovered dynamic components. Even without
+	// backends.json, provider rows are an observed components snapshot.
+	comps = ApplyComponentHealth(comps, resolveProviderStatusDirs(opts), nowMS)
+	if len(comps) > 0 {
+		compsPresent = true
 	}
 	if !compsPresent {
 		res.Skipped = append(res.Skipped, "components:"+opts.BackendsPath)
@@ -698,16 +709,25 @@ func ReadComponents(path string, now int64) (bool, []bridgedb.DashComponent, err
 		case b.Kind == "unknown" || b.Kind == "":
 			kind = "remote"
 		}
+		// Configuration is not health: without a provider-status fact the
+		// row is health unknown / state disabled. ApplyComponentHealth
+		// upgrades rows that do have a health source. Minting "active"
+		// here was the structural online虚高 (DB online != legacy probe).
 		meta, _ := json.Marshal(map[string]any{
-			"provider":     b.Provider,
-			"runtime_kind": b.Kind,
-			"local":        b.Local,
-			"env_tier":     b.EnvTier,
+			"provider":           b.Provider,
+			"runtime_kind":       b.Kind,
+			"local":              b.Local,
+			"env_tier":           b.EnvTier,
+			"source":             "backends",
+			"health_state":       "unknown",
+			"health_source":      "none",
+			"health_observed_at": int64(0),
+			"health_checked_at":  now / 1000,
 		})
 		out = append(out, bridgedb.DashComponent{
 			Name: b.Name, Kind: kind, URL: b.URL, Priority: b.Priority,
 			SessionEnabled: b.Session, ExecEnabled: b.Exec,
-			MaxSessions: b.MaxConcurrent, State: "active", UpdatedAt: updated,
+			MaxSessions: b.MaxConcurrent, State: "disabled", UpdatedAt: updated,
 			MetadataJSON: string(meta),
 		})
 	}
@@ -929,13 +949,31 @@ func SessionsFromEventsAt(events []sessionlog.Event, nowMS int64, staleAfter tim
 		staleAfter = DefaultSessionStaleAfter
 	}
 	sessions := sessionlog.BuildSessionsAt(events, time.Unix(nowMS/1000, 0), sessionlog.ShimAlive)
+	// Live口径与 legacy registry 一致：逻辑会话（SID/trace 归并）running
+	// 才算 live；被 DISCONNECT/RETRY/MIGRATE 淘汰的 stale 旧连接不计。
+	// BuildSessions 是展示口径（按 ID），单看它会把 stale 写成 active。
+	liveKeys := map[string]bool{}
+	for _, ls := range sessionlog.LiveSessionsAt(events, time.Unix(nowMS/1000, 0), sessionlog.ShimAlive) {
+		if ls.State != "running" {
+			continue
+		}
+		for _, k := range []string{ls.ID, ls.SID, ls.Trace} {
+			if k != "" {
+				liveKeys[k] = true
+			}
+		}
+	}
 	out := make([]bridgedb.DashSession, 0, len(sessions))
 	for _, s := range sessions {
 		state := "active"
 		switch s.State {
-		case "running", "stale":
+		case "running":
 			state = "active"
-		case "lost":
+			if !liveKeys[s.ID] && !liveKeys[s.SID] && !liveKeys[findSessionTrace(s)] {
+				// 逻辑会话已被淘汰/结束，展示行不得冒充 live。
+				state = "lost"
+			}
+		case "stale", "lost":
 			state = "lost"
 		default:
 			state = "ended"

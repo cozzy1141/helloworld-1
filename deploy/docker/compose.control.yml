@@ -189,10 +189,17 @@ services:
       # 只改容器内路径，须仍指向挂载点，否则计数回 No Data；设成不存在路径
       # 可临时停扫。
       CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
-      # Dash DB-read cutover is default OFF; enable only after the 2026-12-28
-      # shadow review. BRIDGE_DASH_DB_READ_DISABLED=1 is the rollback escape.
+      # Dash DB-read cutover is default OFF (ENABLE=1 is a deployment claim).
+      # Applied additionally requires continuous shadow-ledger evidence
+      # (>=30 frames / >=30min), so the ledger path must be wired even while
+      # ENABLE=0 or no evidence ever accumulates. RESIDUAL_ALLOW names
+      # tolerated diff residuals ("pool/metric,...", default empty = diff
+      # must be 0). BRIDGE_DASH_DB_READ_DISABLED=1 is the rollback escape.
       BRIDGE_DASH_DB_READ_ENABLE: "${BRIDGE_DASH_DB_READ_ENABLE:-0}"
       BRIDGE_DASH_DB_READ_DISABLED: "${BRIDGE_DASH_DB_READ_DISABLED:-0}"
+      BRIDGE_DASH_DB_READ_SHADOW_LEDGER: "${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-/home/bridge/.local/state/bridge/dash-db-read-shadow.jsonl}"
+      BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW: "${BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW:-}"
+      BRIDGE_DASH_DB_READ_MARKER: "${BRIDGE_DASH_DB_READ_MARKER:-/home/bridge/.local/state/bridge/dash-db-read-applied.json}"
       # dash_snapshots writer is default ON; 0/false/no/off/disabled skips only
       # the snapshot row while domain collection stays active. Cron/timer
       # `docker exec bridge-dash` inherits this container environment.

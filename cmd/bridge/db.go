@@ -154,7 +154,7 @@ func cmdDB(args []string) {
 		dbImportDash(dashImportOptions{
 			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
-			sessionsPath: sp, laneqPath: *laneqPath,
+			sessionsPath: sp, laneqPath: *laneqPath, providerStatusDir: *providerStatusDir,
 			jsonOut: *jsonOut, dryRun: *dryRun,
 		})
 	case "collect-dash":
@@ -182,7 +182,7 @@ func cmdDB(args []string) {
 		dbCollectDash(dashCollectCLIOptions{
 			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
-			sessionsPath: sp, relayStatusPath: *statusPath, interval: *collectInterval, once: *collectOnce,
+			sessionsPath: sp, relayStatusPath: *statusPath, providerStatusDir: *providerStatusDir, interval: *collectInterval, once: *collectOnce,
 			jsonOut: *jsonOut, lockTimeout: *collectLockTimeout,
 		})
 	case "cred-events":

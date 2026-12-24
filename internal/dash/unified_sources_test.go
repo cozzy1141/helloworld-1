@@ -236,7 +236,6 @@ func TestUnifiedDashCutoverReadsPassivelyWithoutLegacyOptIn(t *testing.T) {
 	}
 	t.Setenv(DashDBReadEnableEnv, "")
 	t.Setenv(DashDBReadDisabledEnv, "")
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
 	t.Setenv(bridgedb.ReadEnv, "")
 	cfg := Config{
 		History: 5, BridgeDBPath: dbPath, DashDBReadEnable: true,
