@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -64,6 +65,13 @@ func Serve(ctx context.Context, socket string, opts bridgedb.Options) error {
 	defer store.Close()
 	if store.DegradedReason() != "" {
 		return bridgedb.ErrSchemaTooNew
+	}
+	// Same-path backup retention hook: if a deploy/migration wrote a
+	// bridge.db.bak-pre* backup before starting the owner, verify the newest
+	// backup and trim older accumulation before serving. Failures are logged
+	// (classified transient/permanent in bridgedb) and never block startup.
+	if pr, perr := bridgedb.RunStartupBackupRetention(startup, store.Path()); perr != nil {
+		log.Printf("state owner: backup retention failed (%s): %v", pr.FailureClass, perr)
 	}
 	h := &ownerHandler{store: store, writer: make(chan struct{}, 1)}
 	initial, err := store.ReadRelayObservation(startup)
