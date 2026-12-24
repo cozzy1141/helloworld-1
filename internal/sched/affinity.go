@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/fslock"
@@ -77,7 +78,14 @@ func affinityPathForStore(leasesPath string) string {
 //
 // 所有写操作都在独立 flock 下完成。调用方必须遵守锁顺序：**不要**在持有
 // leases 锁时调用这里的方法（sched.Manager 的写入都在 Store.Update 返回之后）。
+//
+// mu 先把同进程调用串行化，flock 的 timeout 只界跨进程等待：每次写都要
+// file+dir 两次 fsync，慢盘上单次可达 ~100ms 量级，若同进程并发写各自拿
+// 2s flock 期限对串行队列竞速，队列尾必然超时丢写（TestAffinityConcurrentPuts
+// 24 并发实测）。同进程排队有进展保证，不设期限；跨进程卡死仍由 timeout 界定。
+// 前提：同一路径同进程只有一个 AffinityStore 实例（NewManager 构造一份）。
 type AffinityStore struct {
+	mu       sync.Mutex
 	path     string
 	lockPath string
 	timeout  time.Duration
@@ -99,6 +107,8 @@ func (s *AffinityStore) Get(key string) (Affinity, bool, error) {
 	if s == nil || key == "" {
 		return Affinity{}, false, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	f, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return Affinity{}, false, err
@@ -121,6 +131,8 @@ func (s *AffinityStore) List() ([]Affinity, error) {
 	if s == nil {
 		return nil, nil
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	f, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -339,6 +351,8 @@ func (s *AffinityStore) Prune(now time.Time, ttl time.Duration, max int, keepKey
 }
 
 func (s *AffinityStore) update(fn func(*affinityFile) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err

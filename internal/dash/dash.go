@@ -1554,6 +1554,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleCredsRenewals(w, r)
 		case strings.HasSuffix(p, "/api/creds"):
 			c.handleCreds(w, r)
+		case strings.HasSuffix(p, "/api/temp-keys/outcome"):
+			c.handleTempKeyOutcome(w, r)
 		case strings.HasSuffix(p, "/api/temp-keys/gate"):
 			c.handleTempKeyGate(w, r)
 		case strings.HasSuffix(p, "/api/temp-keys"):

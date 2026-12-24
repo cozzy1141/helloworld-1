@@ -88,3 +88,90 @@ func cmdChannelHealthTicker(args []string) {
 		os.Exit(1)
 	}
 }
+
+// channelHealthTickerConfig is the env-injected in-process probe ticker
+// wiring for long-running bridge processes (dash). The ticker used to exist
+// only as the `channel-health-ticker` CLI subcommand that nothing started,
+// so probe state never refreshed in production. It now runs inside dash
+// when injected — no cron/systemd timer involved (timers are paused by
+// user order; new function integrates into bridge first).
+//
+// Enable rules: BRIDGE_CHANNEL_HEALTH_TICKER=0 forces off; =1 forces on;
+// otherwise injecting BRIDGE_CHANNEL_HEALTH_CONFIG turns it on. Interval
+// defaults to 2m, inside the 5m freshness TTL.
+type channelHealthTickerConfig struct {
+	Enabled    bool
+	ConfigPath string
+	Interval   time.Duration
+}
+
+func channelHealthTickerSettings(lookup func(string) (string, bool)) channelHealthTickerConfig {
+	if lookup == nil {
+		lookup = os.LookupEnv
+	}
+	get := func(k string) string {
+		v, _ := lookup(k)
+		return strings.TrimSpace(v)
+	}
+	cfg := channelHealthTickerConfig{
+		ConfigPath: get("BRIDGE_CHANNEL_HEALTH_CONFIG"),
+		Interval:   2 * time.Minute,
+	}
+	if v := get("BRIDGE_CHANNEL_HEALTH_TICKER_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.Interval = d
+		}
+	}
+	switch strings.ToLower(get("BRIDGE_CHANNEL_HEALTH_TICKER")) {
+	case "0", "false", "off", "no":
+		cfg.Enabled = false
+	case "1", "true", "on", "yes":
+		cfg.Enabled = true
+	default:
+		cfg.Enabled = cfg.ConfigPath != ""
+	}
+	return cfg
+}
+
+// startChannelHealthTicker launches the probe ticker goroutine when env
+// injection enables it. It returns whether it started. Failures are logged
+// and never fatal to the host process; each tick still writes breaker state
+// plus channel_probe_ticks/results true rows via RunProbeTicker.
+func startChannelHealthTicker(ctx context.Context, dbPath string) bool {
+	settings := channelHealthTickerSettings(os.LookupEnv)
+	if !settings.Enabled {
+		return false
+	}
+	cfg, warnings, err := channelhealth.LoadConfig(settings.ConfigPath)
+	for _, w := range warnings {
+		fmt.Fprintf(os.Stderr, "channel-health ticker: %s\n", w)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "channel-health ticker: load config: %v (ticker not started)\n", err)
+		return false
+	}
+	path := strings.TrimSpace(dbPath)
+	if path == "" {
+		path = bridgedb.DefaultPath()
+	}
+	go func() {
+		store, err := bridgedb.Open(ctx, bridgedb.Options{
+			Path:              path,
+			Role:              "channel-health-ticker",
+			WriterLockTimeout: 5 * time.Second,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "channel-health ticker: open db: %v\n", err)
+			return
+		}
+		defer store.Close()
+		fmt.Printf("channel-health ticker: 已启动 interval=%s state=%s\n", settings.Interval, cfg.EffectiveStatePath())
+		if _, err := channelhealth.RunProbeTicker(ctx, cfg, cfg.EffectiveStatePath(), store, channelhealth.TickerOptions{
+			Interval: settings.Interval,
+			Probe:    channelhealth.ProbeOptions{InboxRoot: cfg.InboxRoot, LaneID: cfg.LaneID},
+		}); err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "channel-health ticker: %v\n", err)
+		}
+	}()
+	return true
+}

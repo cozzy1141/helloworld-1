@@ -369,7 +369,7 @@ func validateAndNormalize(cfg *Config) ([]string, error) {
 }
 
 // forbiddenToken reports whether s names a forbidden model/identifier family:
-// deepseek-v4.1-flash-1214, gpt family tokens, or apimoor. Provider names like
+// the gptload -1214 full name, gpt family tokens, or apimoor. Provider names like
 // gptload are intentionally allowed; standalone gpt / gpt-* model tokens are not.
 func forbiddenToken(s string) (string, bool) {
 	raw := strings.TrimSpace(s)
@@ -377,7 +377,11 @@ func forbiddenToken(s string) (string, bool) {
 		return "", false
 	}
 	lower := strings.ToLower(raw)
-	if strings.Contains(lower, ForbiddenModel) {
+	// -1214 ban is full-name only: gptload/deepseek-v4.1-flash-1214 (and the
+	// bare model name) is forbidden, while the wanai full name
+	// wanai/deepseek-ai/DeepSeek-V4.1-Flash-1214 is the unbanned TEMP_MODEL
+	// binding and must never be substring-killed.
+	if lower == ForbiddenModel || lower == "gptload/"+ForbiddenModel {
 		return ForbiddenModel, true
 	}
 	if strings.Contains(lower, "apimoor") {

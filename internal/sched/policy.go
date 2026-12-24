@@ -266,6 +266,11 @@ type RoutingPolicy struct {
 	// Order/Priority 只作打分权重，候选集来自当前真实接入的执行端。
 	// 环境变量 BRIDGE_ROUTING_DYNAMIC=1/0 可显式覆盖（灰度/逃生）。
 	Dynamic *bool `json:"dynamic,omitempty"`
+	// DynamicPools 是单池切流名单（来源类型，如 ["colab"]）：非空即单池
+	// applied——只有名单内池的候选按动态打分重排（回填其 legacy 位置，
+	// 豁免 Order 白名单），其余池固定序逐字不变。local 永不入池。
+	// 空名单时 Dynamic 的全池语义不变；env=0 逃生覆盖本字段。
+	DynamicPools []string `json:"dynamic_pools,omitempty"`
 }
 
 // IsBalance 报告是否为负载均衡模式。

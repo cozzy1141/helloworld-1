@@ -326,7 +326,7 @@ func TestBacktestConcurrentSyncAndDropCountersRace(t *testing.T) {
 				class = "tunnel-closed"
 			}
 			for i := 0; i < notesPer; i++ {
-				rs.noteStreamDrop(class)
+				rs.noteStreamDrop(class, "agent", 0)
 				// 并发读快照：只要求不竞争崩溃，静默后才断言相等。
 				_ = rs.StreamDropStats()
 				_ = rs.HotReloadStats()

@@ -29,7 +29,7 @@ func testEntry(now time.Time) Entry {
 func TestTTLExpiresPoolEntry(t *testing.T) {
 	now := testNow()
 	e := testEntry(now)
-	e.CreatedAtMS = now.Add(-25 * time.Hour).UnixMilli()
+	e.CreatedAtMS = now.Add(-73 * time.Hour).UnixMilli()
 	d := Evaluate(e, DefaultPolicy(), now)
 	if d.Action != ActionRemove || d.Reason != ReasonTTLExpired {
 		t.Fatalf("decision = %+v, want remove/%s", d, ReasonTTLExpired)
@@ -39,8 +39,8 @@ func TestTTLExpiresPoolEntry(t *testing.T) {
 	}
 }
 
-// TestAuthQuotaIsolation pins the auth/quota isolation thresholds: auth needs
-// one confirmed failure, quota needs two, and a single quota hit still holds.
+// TestAuthQuotaIsolation pins the design thresholds: 401 and 402 isolate on
+// the first hit; 429 holds at one and isolates (transfers) at two.
 func TestAuthQuotaIsolation(t *testing.T) {
 	now := testNow()
 	p := DefaultPolicy()
@@ -53,15 +53,21 @@ func TestAuthQuotaIsolation(t *testing.T) {
 	}
 
 	quota := testEntry(now)
-	quota.Classification = channelhealth.ClassRateLimited
-	quota.ConsecutiveFailures = 2
+	quota.QuotaExhausted = true
+	quota.ConsecutiveFailures = 1
 	if d := Evaluate(quota, p, now); d.Action != ActionIsolate || d.Reason != ReasonQuotaExhausted {
 		t.Fatalf("quota decision = %+v, want isolate/%s", d, ReasonQuotaExhausted)
 	}
 
-	quota.ConsecutiveFailures = 1
-	if d := Evaluate(quota, p, now); d.Action != ActionHold {
-		t.Fatalf("below-threshold quota decision = %+v, want hold", d)
+	rate := testEntry(now)
+	rate.Classification = channelhealth.ClassRateLimited
+	rate.ConsecutiveFailures = 1
+	if d := Evaluate(rate, p, now); d.Action != ActionHold {
+		t.Fatalf("below-threshold rate decision = %+v, want hold", d)
+	}
+	rate.ConsecutiveFailures = 2
+	if d := Evaluate(rate, p, now); d.Action != ActionIsolate || d.Reason != ReasonRateLimited {
+		t.Fatalf("rate decision = %+v, want isolate/%s", d, ReasonRateLimited)
 	}
 }
 
@@ -74,6 +80,10 @@ func TestProbeConsecutiveFailuresRemove(t *testing.T) {
 	d := Evaluate(e, DefaultPolicy(), now)
 	if d.Action != ActionRemove || d.Reason != ReasonProbeFailures {
 		t.Fatalf("decision = %+v, want remove/%s", d, ReasonProbeFailures)
+	}
+	e.ConsecutiveFailures--
+	if d := Evaluate(e, DefaultPolicy(), now); d.Action != ActionIsolate || d.Reason != ReasonRateLimited {
+		t.Fatalf("503x2 decision = %+v, want isolate/%s", d, ReasonRateLimited)
 	}
 	e.ConsecutiveFailures--
 	if d := Evaluate(e, DefaultPolicy(), now); d.Action != ActionHold {
@@ -105,7 +115,7 @@ func TestIsolationGraceThenRemove(t *testing.T) {
 		!strings.Contains(d.Reason, ReasonAuthDisabled) {
 		t.Fatalf("inside grace decision = %+v, want isolated hold", d)
 	}
-	e.IsolatedAtMS = now.Add(-2 * time.Hour).UnixMilli()
+	e.IsolatedAtMS = now.Add(-25 * time.Hour).UnixMilli()
 	if d := Evaluate(e, DefaultPolicy(), now); d.Action != ActionRemove ||
 		d.Reason != ReasonIsolationGrace {
 		t.Fatalf("after grace decision = %+v, want remove/%s", d, ReasonIsolationGrace)
@@ -120,7 +130,7 @@ func TestInFlightIsNotKilled(t *testing.T) {
 	g := NewGate(DefaultPolicy())
 	g.now = func() time.Time { return now }
 	e := testEntry(now)
-	e.CreatedAtMS = now.Add(-25 * time.Hour).UnixMilli()
+	e.CreatedAtMS = now.Add(-73 * time.Hour).UnixMilli()
 
 	lease := g.Acquire(e.Name)
 	d := g.PlanAt([]Entry{e}, now)[0]

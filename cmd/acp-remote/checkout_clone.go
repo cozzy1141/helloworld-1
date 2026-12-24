@@ -38,7 +38,11 @@ if [ -z "$dir" ] || [ -z "$origin" ] || [ -z "$push" ]; then
   exit 2
 fi
 if [ -e "$dir/.git" ]; then
-  git -C "$dir" remote set-url origin "$origin" || { echo "clone_error=set_origin"; exit 5; }
+  if git -C "$dir" remote get-url origin >/dev/null 2>&1; then
+    git -C "$dir" remote set-url origin "$origin" || { echo "clone_error=set_origin"; exit 5; }
+  else
+    git -C "$dir" remote add origin "$origin" || { echo "clone_error=add_origin"; exit 5; }
+  fi
   git -C "$dir" config remote.origin.pushurl "$push" || { echo "clone_error=set_pushurl"; exit 5; }
   if ! git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1; then
     GIT_TERMINAL_PROMPT=0 git -C "$dir" fetch --filter=tree:0 --depth 1 origin HEAD || { echo "clone_error=fetch_head"; exit 6; }

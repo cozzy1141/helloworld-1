@@ -5,6 +5,17 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# Installer deploy/disk-retention-cron/install.sh --systemd-dir installs this as a user unit and expands %h against $HOME for the heartbeat check; keep %h (do not hard-code) so that check and test_disk_retention_wiring remap keep working.
 # 活跃 apply 行：唯一破坏性 writer；--apply 必须带 policy apply_gate.ack
 # （缺/错 ack 时工具 rc=2 零写入）。installer 默认 dry-run 会切换到下面的注释行。
 # 生产启用：install.sh --enable --apply --apply-ack keeper-reviewed-dryrun --systemd-dir ...

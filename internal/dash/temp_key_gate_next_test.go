@@ -110,7 +110,7 @@ func TestTempKeyGateSweepRemovalMatrix(t *testing.T) {
 			// An isolated row is removed once the isolation grace expires.
 			if tc.want.dbKept {
 				mutateTempKeyRow(t, c, "good", func(row *bridgedb.TempKeyPoolEntry) {
-					row.IsolatedAtMS = time.Now().Add(-2 * time.Hour).UnixMilli()
+					row.IsolatedAtMS = time.Now().Add(-49 * time.Hour).UnixMilli() // past auth 24h / quality 48h grace
 				})
 				if errs := c.tempKeyGateSweep(context.Background()); len(errs) != 0 {
 					t.Fatalf("grace sweep errors = %v", errs)

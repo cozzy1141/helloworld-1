@@ -7,6 +7,17 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# RETIRED schedule: pin stays so a leftover system-scope copy cannot run as root into /root before retention-converge.sh removes it.
 # Governs timestamp snapshots written by colab-lab/harness/session_backup_cron.sh.
 # Defaults: 6 snapshots / 24h / 1 GiB; newest never deleted; only
 # YYYYMMDD-HHMMSS real directories directly under the root are touched.

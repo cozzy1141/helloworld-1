@@ -225,9 +225,19 @@ type BackendStatus struct {
 // Total/ByClass 仍是每一次计数，LogSuppressed 记录被限频吞掉的日志条数。
 // 回测时日志行数用于和 727-916 行/4h 基线对比，本结构用于确认计数没有被
 // 日志抑制掩盖。
+//
+// ByBackend 按 backend 归因（良性排空 RST 与真截断过去同计数、无从分辨
+// 是哪个执行端在掉流）；BytesDown 是被杀流在 drop 前已下行（执行端->
+// 控制面）字节之和，不是丢失字节（未送达量 relay 无从得知）——与
+// ByClass/ByBackend 合看：大 BytesDown 的 remote-rst 多为排空收尾，
+// 小 BytesDown 的 tunnel-closed/half-open-timeout 才是真截断。
+// BytesDown 不带 omitempty：字段缺失 = 旧端未升级，0 = 新端实测为零，
+// 两者不能混为一谈。
 type StreamDropStats struct {
 	Total         uint64            `json:"total"`
 	ByClass       map[string]uint64 `json:"by_class,omitempty"`
+	ByBackend     map[string]uint64 `json:"by_backend,omitempty"`
+	BytesDown     uint64            `json:"bytes_down"`
 	LogSuppressed uint64            `json:"log_suppressed,omitempty"`
 	LastAt        int64             `json:"last_at,omitempty"`
 }
@@ -400,6 +410,8 @@ type Server struct {
 	// 最近一次计数时间。与 streamDrops 总量一起进 /v1/stats 与
 	// relay-status.json，回测不再只能靠 grep 日志。
 	streamDropClasses    sync.Map // class -> *atomic.Uint64
+	streamDropBackends   sync.Map // backend -> *atomic.Uint64
+	streamDropBytesDown  atomic.Uint64
 	streamDropSuppressed atomic.Uint64
 	streamDropLastUnix   atomic.Int64
 
@@ -2187,38 +2199,55 @@ func (s *Server) closeAllWith(reason string, includeDraining bool) {
 // 健康隧道顶替必须是 drain，这个计数在顶替前后都不应增长。
 func (s *Server) StreamDrops() uint64 { return s.streamDrops.Load() }
 
-// StreamDropStats 返回按 class 拆分的 STREAM-DROP 累计快照。
+// StreamDropStats 返回按 class/backend 拆分的 STREAM-DROP 累计快照。
 func (s *Server) StreamDropStats() StreamDropStats {
-	out := StreamDropStats{
+	return StreamDropStats{
 		Total:         s.streamDrops.Load(),
+		ByClass:       counterMapSnapshot(&s.streamDropClasses),
+		ByBackend:     counterMapSnapshot(&s.streamDropBackends),
+		BytesDown:     s.streamDropBytesDown.Load(),
 		LogSuppressed: s.streamDropSuppressed.Load(),
 		LastAt:        s.streamDropLastUnix.Load(),
 	}
-	s.streamDropClasses.Range(func(key, value any) bool {
-		class, ok := key.(string)
-		if !ok || class == "" {
+}
+
+// counterMapSnapshot 把 string -> *atomic.Uint64 的 sync.Map 拍成普通
+// map；空表返回 nil（JSON omitempty 不透出空对象）。
+func counterMapSnapshot(m *sync.Map) map[string]uint64 {
+	var out map[string]uint64
+	m.Range(func(key, value any) bool {
+		name, ok := key.(string)
+		if !ok || name == "" {
 			return true
 		}
 		counter, ok := value.(*atomic.Uint64)
 		if !ok {
 			return true
 		}
-		if out.ByClass == nil {
-			out.ByClass = make(map[string]uint64)
+		if out == nil {
+			out = make(map[string]uint64)
 		}
-		out.ByClass[class] = counter.Load()
+		out[name] = counter.Load()
 		return true
 	})
 	return out
 }
 
-// noteStreamDrop 记一次 STREAM-DROP 计数；class 同时进分项表。
-// 日志与计数分开：streamDrop 可能被限频，计数不能。
-func (s *Server) noteStreamDrop(class string) {
+// noteStreamDrop 记一次 STREAM-DROP 计数；class/backend 同时进分项表，
+// downBytes 是该流 drop 前已下行的字节数（handleConn 的下行 copyBuf
+// 返回值 n）。日志与计数分开：streamDrop 可能被限频，计数不能。
+func (s *Server) noteStreamDrop(class, backend string, downBytes int64) {
 	s.streamDrops.Add(1)
 	if class != "" {
 		v, _ := s.streamDropClasses.LoadOrStore(class, &atomic.Uint64{})
 		v.(*atomic.Uint64).Add(1)
+	}
+	if backend != "" {
+		v, _ := s.streamDropBackends.LoadOrStore(backend, &atomic.Uint64{})
+		v.(*atomic.Uint64).Add(1)
+	}
+	if downBytes > 0 {
+		s.streamDropBytesDown.Add(uint64(downBytes))
 	}
 	s.streamDropLastUnix.Store(time.Now().Unix())
 }
@@ -2408,7 +2437,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 			return
 		}
 		class, derr := streamDropClassForPeer(reason, ag.mux.Err(), ag.closeFIN)
-		s.noteStreamDrop(class)
+		s.noteStreamDrop(class, name, n)
 		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 		return
 	}
@@ -2436,10 +2465,10 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 			return
 		}
 		class, derr := streamDropClassForPeer(reason, ag.mux.Err(), ag.closeFIN)
-		s.noteStreamDrop(class)
+		s.noteStreamDrop(class, name, n)
 		s.streamDrop(name, conn.RemoteAddr(), class, derr)
 	case <-timer.C:
-		s.noteStreamDrop("half-open-timeout")
+		s.noteStreamDrop("half-open-timeout", name, n)
 		s.streamDrop(name, conn.RemoteAddr(), "half-open-timeout", errStreamUpWaitTimeout)
 	}
 }

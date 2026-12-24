@@ -2,6 +2,7 @@ package sched
 
 import (
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"sort"
@@ -190,8 +191,44 @@ type DynamicDecision struct {
 	Why        []string
 }
 
+// DynamicLogf 是 sched 侧动态决策日志出口（decide 真路径的 DYN-ROUTE /
+// DYN-APPLIED 真行）。默认 log.Printf 真打；测试可替换捕获。
+var DynamicLogf = func(format string, a ...any) { log.Printf(format, a...) }
+
+// DynamicPoolsNormalized 返回归一化单池名单：小写、去空、去重，并剔除
+// local（本地永不入池、永不派发，写进名单也忽略）。
+func (r RoutingPolicy) DynamicPoolsNormalized() []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range r.DynamicPools {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if p == "" || p == DynamicSourceLocal || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// DynamicPoolApplied 报告该来源是否在单池 applied 名单内。名单为空表示
+// 全池动态语义（由 DynamicEnabled 决定），这里返回 false；local 永 false。
+func (r RoutingPolicy) DynamicPoolApplied(source string, local bool) bool {
+	if local {
+		return false
+	}
+	src := strings.ToLower(strings.TrimSpace(source))
+	for _, p := range r.DynamicPoolsNormalized() {
+		if p == src {
+			return true
+		}
+	}
+	return false
+}
+
 // DynamicEnabled 报告本次选路是否启用动态候选/打分。环境变量显式覆盖配置，
 // 让灰度与逃生不需要改 sched.json：BRIDGE_ROUTING_DYNAMIC=0 立即回到旧逻辑。
+// dynamic_pools 非空即单池 applied（implies enabled），配置一处真相。
 func (r RoutingPolicy) DynamicEnabled() bool {
 	if v, ok := os.LookupEnv("BRIDGE_ROUTING_DYNAMIC"); ok {
 		switch strings.ToLower(strings.TrimSpace(v)) {
@@ -201,7 +238,78 @@ func (r RoutingPolicy) DynamicEnabled() bool {
 			return true
 		}
 	}
+	if len(r.DynamicPoolsNormalized()) > 0 {
+		return true
+	}
 	return r.Dynamic != nil && *r.Dynamic
+}
+
+// DynamicApplied 是一次单池 applied 的结果：最终序、池成员决策与可 grep 的
+// 汇总行。OldNames 是 legacy 序，NewNames 是 applied 后序；两者只在池成员
+// 占据的位置上可能不同，非池候选位置逐字不变。
+type DynamicApplied struct {
+	Pools         []string
+	OldNames      []string
+	NewNames      []string
+	Order         []int // 最终序对应的 DynamicInput.Index 序列
+	PoolDecisions []DynamicDecision
+	Selected      string
+	Changed       bool
+}
+
+// Line 输出 DYN-APPLIED 汇总真行：一条 grep 证明单池已 applied、选中谁、
+// 旧序与新序差在哪。池成员逐台分数在各自 DYN-ROUTE 行。
+func (a DynamicApplied) Line() string {
+	return fmt.Sprintf("DYN-APPLIED pools=[%s] selected=%s old=[%s] new=[%s] changed=%t reason=single-pool-dynamic-score fixed-order-disabled-for-pool",
+		strings.Join(a.Pools, ","), a.Selected,
+		strings.Join(a.OldNames, ","), strings.Join(a.NewNames, ","), a.Changed)
+}
+
+// LogApplied 把池成员 DYN-ROUTE 行与 DYN-APPLIED 汇总行打到 logf。
+func (a DynamicApplied) LogApplied(logf func(string, ...any)) {
+	for _, d := range a.PoolDecisions {
+		logf("%s", d.Line())
+	}
+	logf("%s", a.Line())
+}
+
+// ApplyDynamicPools 对 legacy 序做单池 applied：池成员（source∈pools 且非
+// local）按动态打分重排后回填其在 legacy 序中占据的位置；非池候选位置与
+// 相对序逐字不变。UNKNOWN 只降权不排除；池成员不因负权重被删（local 已
+// 在入池判定处剔除）。pools 为空时不做任何重排（全池语义走 RankDynamic）。
+func ApplyDynamicPools(legacy []DynamicInput, pools []string, now int64) DynamicApplied {
+	rp := RoutingPolicy{DynamicPools: pools}
+	norm := rp.DynamicPoolsNormalized()
+	a := DynamicApplied{Pools: norm}
+	for _, in := range legacy {
+		a.OldNames = append(a.OldNames, in.Name)
+	}
+	var members []DynamicInput
+	for _, in := range legacy {
+		if rp.DynamicPoolApplied(in.Source, in.Local) {
+			members = append(members, in)
+		}
+	}
+	a.PoolDecisions = RankDynamic(members, now)
+	ranked := make([]DynamicInput, 0, len(a.PoolDecisions))
+	for _, d := range a.PoolDecisions {
+		ranked = append(ranked, d.Input)
+	}
+	next := 0
+	for _, in := range legacy {
+		final := in
+		if rp.DynamicPoolApplied(in.Source, in.Local) && next < len(ranked) {
+			final = ranked[next]
+			next++
+		}
+		a.NewNames = append(a.NewNames, final.Name)
+		a.Order = append(a.Order, final.Index)
+	}
+	if len(a.NewNames) > 0 {
+		a.Selected = a.NewNames[0]
+	}
+	a.Changed = strings.Join(a.OldNames, ",") != strings.Join(a.NewNames, ",")
+	return a
 }
 
 // RankDynamic 对全部候选打分并降序排列。它不做准入/排除：调用方先过健康、

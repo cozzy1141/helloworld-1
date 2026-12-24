@@ -369,6 +369,8 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 	st.StreamDrops = &relayctl.StreamDropStats{
 		Total:         sd.Total,
 		ByClass:       copyUint64Map(sd.ByClass),
+		ByBackend:     copyUint64Map(sd.ByBackend),
+		BytesDown:     sd.BytesDown,
 		LogSuppressed: sd.LogSuppressed,
 		LastAt:        sd.LastAt,
 	}

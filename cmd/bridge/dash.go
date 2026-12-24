@@ -343,6 +343,9 @@ func cmdDash(args []string) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	go col.Run(ctx, opts.Interval)
+	// channel-health probe ticker: in-process, env-injected (see
+	// channelhealth_ticker.go). No cron; off unless config/ticker env set.
+	startChannelHealthTicker(ctx, *bridgeDBFile)
 	if *collectInterval > 0 {
 		// 生产调度由 deploy/collect-dash-cron/deploy-ensure.sh 安装的外部每分钟
 		// collect-dash -once 提供（systemd timer 优先，cron 回退）。部署入口不得
