@@ -110,6 +110,10 @@ type PipelineWriteResult struct {
 	ChangeChanged  bool           `json:"change_changed"`
 	TrainChanged   bool           `json:"train_changed"`
 	EventsAppended int            `json:"events_appended"`
+	// StaleReceipt is true when the observation carried a superseded head
+	// and tried to move the state: nothing advanced, and at most one
+	// stale_receipt event was recorded for that change+stale head.
+	StaleReceipt bool `json:"stale_receipt,omitempty"`
 }
 
 // PipelineSnapshot is the reader view of the pipeline tables.
@@ -467,10 +471,67 @@ func writePipelineTrainChangeTx(ctx context.Context, tx *sql.Tx, t PipelineTrain
 	return nil
 }
 
+// pipelineHeadSeenTx reports whether head was previously recorded as this
+// change's head in append-only history (change_observed/change_updated
+// payloads carry head_sha). A previously recorded head that is no longer
+// current is superseded; a never-recorded head is new. This distinguishes a
+// stale receipt replaying an old head from a legitimate observation where a
+// fresh head and a state transition arrive together, without an attempt
+// column (phase 2).
+func pipelineHeadSeenTx(ctx context.Context, tx *sql.Tx, changeID, head string) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pipeline_events
+		 WHERE change_id=? AND kind IN ('change_observed','change_updated')
+		   AND instr(payload_json,?)>0`,
+		changeID, `"head_sha":"`+head+`"`).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("bridgedb: check pipeline head history: %w", err)
+	}
+	return n > 0, nil
+}
+
+// recordStaleReceiptTx appends the stale_receipt event for one
+// change+superseded head, at most once: the event_key is derived from
+// change+stale head only, and an existing row is a dedup no-op regardless of
+// the replay's attempted state or timestamp.
+func recordStaleReceiptTx(ctx context.Context, tx *sql.Tx, existing, in PipelineChange, trainID string, nowMS int64) (int, error) {
+	key := "stale_receipt:" + existing.ChangeID + ":" +
+		pipelineEventDigest(existing.ChangeID, in.HeadSHA)
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pipeline_events WHERE event_key=?`, key).Scan(&n); err != nil {
+		return 0, fmt.Errorf("bridgedb: check stale_receipt dedup: %w", err)
+	}
+	if n > 0 {
+		return 0, nil
+	}
+	payload, _ := json.Marshal(map[string]any{
+		"change_id": existing.ChangeID, "lane_id": existing.LaneID,
+		"current_head_sha": existing.HeadSHA, "stale_head_sha": in.HeadSHA,
+		"current_state": existing.State, "attempted_state": in.State,
+		"source": in.Source,
+	})
+	return appendPipelineEventTx(ctx, tx, PipelineEvent{
+		EventKey: key, ChangeID: existing.ChangeID, TrainID: trainID,
+		LaneID: existing.LaneID, Kind: "stale_receipt",
+		FromState: existing.State, ToState: in.State, Source: in.Source,
+		Reason:      "stale receipt: superseded head, state not advanced",
+		PayloadJSON: string(payload), CreatedAtMS: in.UpdatedAtMS,
+	}, nowMS)
+}
+
 // RecordPipelineObservation materializes one change+train projection, its
 // train_changes relation row, and any resulting append-only events in a single
 // transaction. Replaying the same observation is idempotent: timestamps never
 // regress and no duplicate history is appended.
+//
+// Orca phase-1 head/state CAS: an observation carrying a head_sha that
+// differs from the change's current head, was previously recorded for this
+// change (superseded), and tries to move the state is a stale receipt —
+// neither change nor train advances and one stale_receipt event is recorded
+// per change+stale head. Observations with no head, with the current head,
+// or with a never-recorded (new) head keep the legacy behaviour.
 func (s *Store) RecordPipelineObservation(ctx context.Context, obs PipelineObservation) (PipelineWriteResult, error) {
 	if s.degraded != "" {
 		return PipelineWriteResult{}, fmt.Errorf("bridgedb: degraded: %s", s.degraded)
@@ -538,6 +599,38 @@ func (s *Store) RecordPipelineObservation(ctx context.Context, obs PipelineObser
 	case err != nil:
 		return PipelineWriteResult{}, err
 	default:
+		// Head/state CAS: a superseded head trying to move the state is a
+		// stale receipt. Record it once and advance nothing (change, train
+		// and relation row all stay at the current projection).
+		if inChange.HeadSHA != "" && existingChange.HeadSHA != "" &&
+			inChange.HeadSHA != existingChange.HeadSHA &&
+			inChange.State != existingChange.State {
+			seen, err := pipelineHeadSeenTx(ctx, tx, existingChange.ChangeID, inChange.HeadSHA)
+			if err != nil {
+				return PipelineWriteResult{}, err
+			}
+			if seen {
+				n, err := recordStaleReceiptTx(ctx, tx, existingChange, inChange, inTrain.TrainID, nowMS)
+				if err != nil {
+					return PipelineWriteResult{}, err
+				}
+				result.Change = existingChange
+				result.StaleReceipt = true
+				result.EventsAppended += n
+				if existingTrain, err := scanPipelineTrain(tx.QueryRowContext(ctx,
+					`SELECT `+pipelineTrainCols+` FROM trains WHERE train_id=?`, inTrain.TrainID)); err == nil {
+					result.Train = existingTrain
+				} else if !errors.Is(err, ErrNotFound) {
+					return PipelineWriteResult{}, err
+				} else {
+					result.Train = inTrain
+				}
+				if err := tx.Commit(); err != nil {
+					return PipelineWriteResult{}, fmt.Errorf("bridgedb: commit stale receipt: %w", err)
+				}
+				return result, nil
+			}
+		}
 		finalChange := existingChange
 		if inChange.UpdatedAtMS >= existingChange.UpdatedAtMS {
 			finalChange.Repo = firstNonEmptyString(inChange.Repo, existingChange.Repo)

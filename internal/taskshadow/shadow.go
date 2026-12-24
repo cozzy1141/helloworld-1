@@ -7,6 +7,8 @@
 package taskshadow
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -120,6 +122,21 @@ func LoadRecords(path string) ([]Record, error) {
 		return nil, fmt.Errorf("taskshadow: %s has no JSON records and no PLAN lines", path)
 	}
 	return recs, nil
+}
+
+// DigestRecords is the canonical digest of one diff side (sorted
+// task_id|state|attempts|epoch|updated_at lines, sha256 hex). It lets a
+// receipt pin exactly which PLAN export was diffed, so a later reader can
+// tell a true PLAN-vs-DB reconciliation from an authority self-diff.
+func DigestRecords(recs []Record) string {
+	lines := make([]string, 0, len(recs))
+	for _, r := range recs {
+		lines = append(lines, fmt.Sprintf("%s|%s|%s|%s|%s",
+			r.TaskID, r.State, intPtrString(r.Attempts), intPtrString(r.Epoch), intPtrString(r.UpdatedAt)))
+	}
+	sort.Strings(lines)
+	sum := sha256.Sum256([]byte(strings.Join(lines, "\n")))
+	return hex.EncodeToString(sum[:])
 }
 
 // Diff reconciles the two sides.  It is pure: no I/O and no mutation.  Every

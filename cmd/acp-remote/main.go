@@ -1897,6 +1897,25 @@ func (r *acpRunner) setQueueStarted(t time.Time) {
 	}
 }
 
+// fastFailWait 返回确定不可用候选集的排队上限；0 表示不快速失败。
+func fastFailWait(rejected string) time.Duration {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_DISPATCH_FASTFAIL")); v != "" {
+		if v == "0" || v == "off" {
+			return 0
+		}
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
+	}
+	r := strings.ToLower(rejected)
+	for _, k := range []string{"saturated", "503", "cooldown", "空载", "unhealthy", "disabled"} {
+		if strings.Contains(r, k) {
+			return 60 * time.Second
+		}
+	}
+	return 0
+}
+
 // dispatchRecheck 是排队期间重新准入的周期（spec：15s）。
 func dispatchRecheck() time.Duration {
 	if d := durationEnv("BRIDGE_DISPATCH_RECHECK"); d > 0 {
@@ -1926,6 +1945,12 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 	queueStarted := time.Now()
 	queue := taskqueue.Open("")
 	waitFor := effectiveWait(waitMax, f.queueDeadline)
+	// 快速失败：候选全为 saturated/空载/cooldown 等确定不可用类时不占满
+	// 10m 排队预算（queue_exhausted 63 次真杀路）；60s 内无候选转 ready
+	// 即终局，successor 由上层带退避重派。env BRIDGE_DISPATCH_FASTFAIL 可调，0 关闭。
+	if ff := fastFailWait(rejected); ff > 0 && ff < waitFor {
+		waitFor = ff
+	}
 	recheck := dispatchRecheck()
 	ticket := taskqueue.Ticket{
 		ID: trace, PID: os.Getpid(), StartTicks: taskqueue.SelfStartTicks(),

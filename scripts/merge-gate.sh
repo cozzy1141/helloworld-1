@@ -5,14 +5,16 @@
 #
 #   go build ./...
 #   go vet ./...
+#   go test ./internal/capguard/...   (no-finite-cap-default guard, PLAN §4.1)
 #
-# Any build/vet red -> exit 1 with a red-packet list and the original output
-# tail. Only build/vet are blocked: no gofmt, no golangci-lint, no coverage, no
-# full `go test ./...` (related-package tests stay the merge lane's job).
+# Any build/vet/capguard red -> exit 1 with a red-packet list and the original
+# output tail. Only build/vet/capguard are blocked: no gofmt, no golangci-lint,
+# no coverage, no full `go test ./...` (related-package tests stay the merge
+# session's job).
 #
 # Exit codes:
 #   0  PASS, or the explicit escape hatch was used (printed as ESCAPED, never PASS)
-#   1  RED: build and/or vet failed for code reasons
+#   1  RED: build, vet and/or capguard failed for code reasons
 #   2  UNKNOWN: toolchain/environment/timeout failure (never reported as PASS)
 #   3  usage/config error
 #
@@ -39,7 +41,7 @@ usage() {
   cat <<'EOF'
 usage: merge-gate.sh [-C DIR] [-h]
 
-Whole-tree merge gate: go build ./... + go vet ./... on DIR (default: cwd).
+Whole-tree merge gate: go build ./... + go vet ./... + capguard on DIR (default: cwd).
 exit 0 PASS (or logged escape hatch), 1 RED, 2 UNKNOWN (env/toolchain/timeout),
 3 usage/config error.
 Env: MERGE_GATE_TIMEOUT, MERGE_GATE_CACHE_DIR, MERGE_GATE_TMPDIR,
@@ -91,7 +93,7 @@ case "$escape" in
       exit 3
     fi
     log "ESCAPE HATCH USED tree=$tree reason=$escape_reason"
-    log "escape hatch skips build/vet; result is ESCAPED, not PASS"
+    log "escape hatch skips build/vet/capguard; result is ESCAPED, not PASS"
     echo "MERGE_GATE=ESCAPED"
     echo "MERGE_GATE_TREE=$tree"
     echo "MERGE_GATE_ESCAPE_REASON=$escape_reason"
@@ -132,7 +134,8 @@ log "tree=$tree gocache=$GOCACHE gotmpdir=$GOTMPDIR gomodcache=${GOMODCACHE:-<in
 
 build_out="$tmp_dir/build.out.$$"
 vet_out="$tmp_dir/vet.out.$$"
-trap 'rm -f "$build_out" "$vet_out"' EXIT
+capguard_out="$tmp_dir/capguard.out.$$"
+trap 'rm -f "$build_out" "$vet_out" "$capguard_out"' EXIT
 
 build_rc=0
 ( cd "$tree" && timeout "$timeout_dur" go build ./... ) >"$build_out" 2>&1 || build_rc=$?
@@ -144,6 +147,16 @@ if [ "$build_rc" -eq 124 ]; then
   vet_skipped="yes (build timed out)"
 else
   ( cd "$tree" && timeout "$timeout_dur" go vet ./... ) >"$vet_out" 2>&1 || vet_rc=$?
+fi
+
+# capguard: no-finite-cap-default invariant guard (internal/capguard).
+# Same skip rule as vet when build timed out.
+capguard_rc=0
+capguard_skipped=""
+if [ "$build_rc" -eq 124 ]; then
+  capguard_skipped="yes (build timed out)"
+else
+  ( cd "$tree" && timeout "$timeout_dur" go test ./internal/capguard/... ) >"$capguard_out" 2>&1 || capguard_rc=$?
 fi
 
 # Environment/toolchain failure patterns. These are matched only when a phase
@@ -178,6 +191,11 @@ if [ -n "$vet_skipped" ]; then
 else
   vet_class=$(phase_class "$vet_rc" "$vet_out")
 fi
+if [ -n "$capguard_skipped" ]; then
+  capguard_class=UNKNOWN
+else
+  capguard_class=$(phase_class "$capguard_rc" "$capguard_out")
+fi
 
 packets() {
   local file=$1 headers
@@ -206,7 +224,8 @@ packets() {
 }
 build_packets=$(packets "$build_out")
 vet_packets=$(packets "$vet_out")
-all_packets=$(printf '%s\n%s\n' "$build_packets" "$vet_packets" | sed '/^$/d' | sort -u)
+capguard_packets=$(packets "$capguard_out")
+all_packets=$(printf '%s\n%s\n%s\n' "$build_packets" "$vet_packets" "$capguard_packets" | sed '/^$/d' | sort -u)
 
 tail_phase() { # <name> <rc> <class> <file>
   local name=$1 rc=$2 class=$3 file=$4 lines
@@ -223,6 +242,11 @@ vet_rc_out=$vet_rc
 echo "MERGE_GATE_VET_RC=$vet_rc_out"
 echo "MERGE_GATE_VET_CLASS=$vet_class"
 [ -n "$vet_skipped" ] && echo "MERGE_GATE_VET_SKIPPED=$vet_skipped"
+capguard_rc_out=$capguard_rc
+[ -n "$capguard_skipped" ] && capguard_rc_out=skipped
+echo "MERGE_GATE_CAPGUARD_RC=$capguard_rc_out"
+echo "MERGE_GATE_CAPGUARD_CLASS=$capguard_class"
+[ -n "$capguard_skipped" ] && echo "MERGE_GATE_CAPGUARD_SKIPPED=$capguard_skipped"
 echo "MERGE_GATE_RED_PACKETS:"
 if [ -n "$all_packets" ]; then
   printf '%s\n' "$all_packets" | sed 's/^/RED_PACKET: /'
@@ -231,12 +255,13 @@ else
 fi
 tail_phase "go build ./..." "$build_rc" "$build_class" "$build_out"
 tail_phase "go vet ./..." "$vet_rc" "$vet_class" "$vet_out"
+tail_phase "go test ./internal/capguard/..." "$capguard_rc" "$capguard_class" "$capguard_out"
 
-if [ "$build_class" = RED ] || [ "$vet_class" = RED ]; then
+if [ "$build_class" = RED ] || [ "$vet_class" = RED ] || [ "$capguard_class" = RED ]; then
   echo "MERGE_GATE=RED"
   exit 1
 fi
-if [ "$build_class" = UNKNOWN ] || [ "$vet_class" = UNKNOWN ]; then
+if [ "$build_class" = UNKNOWN ] || [ "$vet_class" = UNKNOWN ] || [ "$capguard_class" = UNKNOWN ]; then
   echo "MERGE_GATE=UNKNOWN"
   echo "MERGE_GATE_CLASS=environment"
   exit 2

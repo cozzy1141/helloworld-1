@@ -574,6 +574,9 @@ type Engine struct {
 	// (including storage/settle errors). It must be fast and non-blocking;
 	// deploy health uses it as a loop heartbeat without altering Tick.
 	OnTick func(res TickResult, err error)
+	// AdmissionMode optionally overrides BRIDGE_LANE_ADMISSION
+	// (audit|enforce|off, default audit). See admission.go.
+	AdmissionMode string
 
 	lastWakeErr string // joined watcher errors last reported to TickResult
 }
@@ -603,6 +606,11 @@ type TickResult struct {
 	InboxWakeLanes  []string `json:"inbox_wake_lanes,omitempty"`
 
 	Settle *SettleResult `json:"settle,omitempty"`
+
+	// Admission is the composition snapshot for this tick (nil when
+	// admission mode is off). In audit mode Skipped holds would-skip
+	// decisions; dispatch itself was unchanged.
+	Admission *AdmissionSummary `json:"admission,omitempty"`
 }
 
 func (e *Engine) now() time.Time {
@@ -773,6 +781,44 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 		return res, nil
 	}
 
+	// Admission snapshot (audit/enforce): judge composition once before
+	// claiming so would-skip/skip decisions are recorded even if capacity
+	// then blocks every claim. Audit is fail-open (a snapshot error is
+	// reported and legacy dispatch proceeds); enforce is fail-closed
+	// (without composition data it must not dispatch blind). Enforce
+	// re-evaluates per claim iteration below as active composition moves.
+	admissionMode := e.admissionMode()
+	seenSkips := map[string]bool{}
+	// frozenSkips is the snapshot skip set: in enforce mode those tickets
+	// stay queued for the whole tick (the infra-half gate is judged on
+	// the snapshot), even after the queued infra claims within the tick.
+	frozenSkips := map[string]bool{}
+	if admissionMode != AdmissionOff {
+		ready, rerr := e.Store.ReadyTickets(ctx, nil)
+		var activeComp map[AdmissionCategory]int
+		if rerr == nil {
+			activeComp, rerr = e.Store.ActiveComposition(ctx)
+		}
+		if rerr != nil {
+			if admissionMode == AdmissionEnforce {
+				return res, rerr
+			}
+			res.Errors = append(res.Errors, "admission audit snapshot: "+rerr.Error())
+		} else {
+			res.Admission = &AdmissionSummary{
+				Mode: admissionMode, Limit: limit,
+				Active: activeComp, Ready: compositionOf(ready),
+			}
+			decisions := DecideAdmission(ready, activeComp, limit, e.now())
+			e.noteAdmissionSkips(ctx, &res, seenSkips, nil, decisions, limit, activeComp)
+			for _, d := range decisions {
+				if !d.Admit {
+					frozenSkips[d.TicketID] = true
+				}
+			}
+		}
+	}
+
 	ledger := e.Store.LedgerPath()
 	reserver := e.reserver()
 	// remaining is this tick's per-backend budget. The first health snapshot
@@ -808,12 +854,45 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 		if active >= limit {
 			break
 		}
-		next, err := e.Store.PeekNextExcluding(ctx, blockedTiers)
-		if err != nil {
-			return res, err
-		}
-		if next == nil {
-			break
+		var next *Ticket
+		if admissionMode == AdmissionEnforce && res.Admission != nil {
+			// Enforce candidate selection: first admitted ticket in
+			// admission rank order. Skipped tickets stay queued; a
+			// capacity-blocked tier drops out of the ready set, so its
+			// infra tickets no longer hold slots against other tiers.
+			ready, err := e.Store.ReadyTickets(ctx, blockedTiers)
+			if err != nil {
+				return res, err
+			}
+			activeComp, err := e.Store.ActiveComposition(ctx)
+			if err != nil {
+				return res, err
+			}
+			decisions := DecideAdmission(ready, activeComp, limit, e.now())
+			e.noteAdmissionSkips(ctx, &res, seenSkips, frozenSkips, decisions, limit, activeComp)
+			byID := make(map[string]Ticket, len(ready))
+			for _, t := range ready {
+				byID[t.TicketID] = t
+			}
+			for _, d := range decisions {
+				if d.Admit && !frozenSkips[d.TicketID] {
+					t := byID[d.TicketID]
+					next = &t
+					break
+				}
+			}
+			if next == nil {
+				break
+			}
+		} else {
+			peeked, err := e.Store.PeekNextExcluding(ctx, blockedTiers)
+			if err != nil {
+				return res, err
+			}
+			if peeked == nil {
+				break
+			}
+			next = peeked
 		}
 		slots, err := e.Capacity.FreeSlots(ctx, CapacityRequest{
 			AgentType: next.AgentType, EnvTier: next.EnvTier, LaneID: next.LaneID,
@@ -1020,6 +1099,31 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 	return res, nil
 }
 
+// noteAdmissionSkips folds skip decisions into the tick summary and the
+// events table, once per ticket+reason per tick (recordAdmissionSkips
+// additionally suppresses repeats across ticks).
+func (e *Engine) noteAdmissionSkips(ctx context.Context, res *TickResult, seen, frozen map[string]bool, decisions []AdmissionDecision, limit int, activeComp map[AdmissionCategory]int) {
+	if res.Admission == nil {
+		return
+	}
+	var fresh []AdmissionDecision
+	for _, d := range decisions {
+		if d.Admit || frozen[d.TicketID] {
+			continue
+		}
+		key := d.TicketID + "\x00" + d.Reason
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		res.Admission.Skipped = append(res.Admission.Skipped, d)
+		fresh = append(fresh, d)
+	}
+	if len(fresh) > 0 {
+		e.Store.recordAdmissionSkips(ctx, res.Admission.Mode, fresh, limit, activeComp)
+	}
+}
+
 // releaseTerminalInflight frees id-bound in-flight reservations whose ticket
 // already reached a terminal state (completed/failed/cancelled/expired). It is
 // the single terminal funnel for every path that ends a ticket, including a
@@ -1134,6 +1238,14 @@ func (e *Engine) Run(ctx context.Context, interval time.Duration, logf func(stri
 		if res.InboxWakeEvents > 0 {
 			logf("laneq tick: inbox-wake events=%d lanes=%s refill_triggered=%v refill_rate_limited=%v",
 				res.InboxWakeEvents, strings.Join(res.InboxWakeLanes, ","), res.RefillTriggered, res.RefillRateLimited)
+		}
+		if adm := res.Admission; adm != nil && len(adm.Skipped) > 0 {
+			parts := make([]string, 0, len(adm.Skipped))
+			for _, d := range adm.Skipped {
+				parts = append(parts, d.DispatchID+":"+d.Reason)
+			}
+			logf("laneq admission: mode=%s limit=%d active=%v ready=%v skipped=[%s]",
+				adm.Mode, adm.Limit, adm.Active, adm.Ready, strings.Join(parts, " "))
 		}
 		if len(res.Dispatched) > 0 || res.Expired > 0 || res.Recovered > 0 {
 			logf("laneq tick: dispatched=%d expired=%d recovered=%d requeued=%d failed=%d free_slots=%d",
