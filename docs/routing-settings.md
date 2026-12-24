@@ -189,3 +189,20 @@ paths:{backends, sched}}`（只读、脱敏，不要求 admin；面板本身的�
   <log>`（或 stdin）逐行重算分数并对账，任一台对不上即非零退出。
 
 动态模式不改 `backends.json` 的在线真相源：掉线后端仍在选路时被现探测滤掉。
+
+## 单池切流（`routing.dynamic_pools`）
+
+全池动态之前的灰度步：`sched.json` 的 routing 段写
+`"dynamic_pools": ["colab"]` 即单池 applied（非空即启用，不必再开
+`dynamic`）。只有名单内来源池的候选按动态打分重排——重排结果回填它们在
+旧固定序中占据的位置，池成员豁免 `order` 白名单（动态发现）；其余池的
+候选位置与相对序逐字不变，`local` 永不入池（写进名单也忽略）。
+
+- decision log 真行：池成员逐台 `DYN-ROUTE ...`，加一行
+  `DYN-APPLIED pools=[colab] selected=... old=[...] new=[...] changed=...`，
+  router / sched decide / preflight 三路径同语义；`bridge sched replay`
+  可对 `DYN-ROUTE` 行回放对账。
+- 逃生/回滚：删 `dynamic_pools`，或 `BRIDGE_ROUTING_DYNAMIC=0` 重启，
+  立即全回固定序。
+- 扩池：名单加来源名（如 `["colab","kaggle"]`）；全池切流改为
+  `dynamic=true` 并删 `dynamic_pools`。

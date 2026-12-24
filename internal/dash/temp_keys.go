@@ -18,6 +18,7 @@ import (
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/channelhealth"
 	"github.com/stickland1101/bridge/internal/credbroker"
+	"github.com/stickland1101/bridge/internal/tempkeygate"
 )
 
 const (
@@ -45,6 +46,8 @@ type tempKeyAddRequest struct {
 	Models       []string `json:"models"`
 	API          string   `json:"api"`
 	Provider     string   `json:"provider"`
+	// TTLHours: absent = design default 72h; explicit 0 = no expiry.
+	TTLHours *float64 `json:"ttl_hours"`
 }
 
 type tempKeyDeleteRequest struct {
@@ -234,9 +237,16 @@ func (c *Collector) handleTempKeys(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		wiringErr := c.tempKeyWiringReady()
+		entries := make([]tempkeygate.Entry, 0, len(list))
+		for _, row := range list {
+			entries = append(entries, tempKeyGateEntry(row))
+		}
+		now := time.Now().UTC()
 		out := map[string]any{
 			"ok": true, "enabled": c.credsEnabled(), "wiring_ready": wiringErr == nil,
 			"missing_db": missing, "entries": list,
+			"temp_model":     tempkeygate.TempModelAlias(entries, now),
+			"transfer_chain": tempkeygate.TransferChain(entries, now),
 		}
 		if wiringErr != nil {
 			out["wiring_error"] = wiringErr.Error()
@@ -408,13 +418,27 @@ func (c *Collector) handleTempKeyAdd(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	ttlHours := 72.0
+	if req.TTLHours != nil {
+		ttlHours = *req.TTLHours
+	}
+	if ttlHours < 0 {
+		c.audit(r, "temp-keys.add", entry, false, "invalid ttl_hours")
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "ttl_hours 非法"})
+		return
+	}
 	now := time.Now().UTC()
+	expiresAtMS := int64(-1) // explicit ttl_hours=0: no expiry sentinel
+	if ttlHours > 0 {
+		expiresAtMS = now.Add(time.Duration(ttlHours * float64(time.Hour))).UnixMilli()
+	}
 	newRow := bridgedb.TempKeyPoolEntry{
 		Name: short, Entry: entry, Provider: provider, BaseURL: baseURL,
 		Model: model, API: apiType, CredRef: "cred://" + entry,
 		State: bridgedb.TempKeyPoolStatePooled, ProbeStatus: "ok",
 		ProbeChatHTTP: http.StatusOK, ProbeToolHTTP: http.StatusOK,
 		ProbeRequests: outcome.Requests, ProbeAtMS: now.UnixMilli(),
+		ExpiresAtMS: expiresAtMS,
 		UpdatedAtMS: now.UnixMilli(),
 	}
 	// Precompute the generated models.json before writing either side so a

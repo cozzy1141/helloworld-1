@@ -49,7 +49,8 @@ func TestGateDeniesOpenChannel(t *testing.T) {
 	}
 }
 
-// Fail-first: stale probe data must deny routing.
+// UNKNOWN never kills: stale probe data (dead ticker) allows routing;
+// only positive evidence denies. (2026-12-24 true-consume spec change.)
 func TestGateDeniesStaleChannel(t *testing.T) {
 	lookup := testLookup("gate-secret")
 	cfg := testConfig("http://127.0.0.1:1")
@@ -59,8 +60,8 @@ func TestGateDeniesStaleChannel(t *testing.T) {
 	st.Channels[ch.ID] = gateTestState(ch, CircuitClosed, ClassOK, now.Add(-2*time.Hour), lookup)
 
 	allow, reason := Gate(cfg, st, ch.ID, now, lookup)
-	if allow || reason != "stale" {
-		t.Fatalf("stale channel: allow=%v reason=%q, want deny/stale", allow, reason)
+	if !allow || reason != "stale" {
+		t.Fatalf("stale channel: allow=%v reason=%q, want allow/stale (UNKNOWN)", allow, reason)
 	}
 }
 
@@ -79,11 +80,11 @@ func TestGateAllowsClosedFreshChannel(t *testing.T) {
 	}
 }
 
-func TestGateUnknownChannelDenied(t *testing.T) {
+func TestGateUnknownChannelAllowed(t *testing.T) {
 	cfg := testConfig("http://127.0.0.1:1")
 	allow, reason := Gate(cfg, newState(), "not-a-channel", time.Now().UTC(), testLookup("k"))
-	if allow || !strings.Contains(reason, "unknown") {
-		t.Fatalf("unknown channel: allow=%v reason=%q", allow, reason)
+	if !allow || !strings.Contains(reason, "unknown") {
+		t.Fatalf("unknown channel must allow (UNKNOWN): allow=%v reason=%q", allow, reason)
 	}
 }
 

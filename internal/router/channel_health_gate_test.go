@@ -173,18 +173,19 @@ func TestChannelHealthUnmappedPolicy(t *testing.T) {
 		},
 		"channel_health": map[string]any{"enabled": true, "config_path": cfgPath, "state_path": statePath},
 	}
+	// UNKNOWN never kills: unmapped allows by default (2026-12-24 spec).
 	rt := loadRouter(t, base)
-	if got := rt.Candidates(context.Background(), true); len(got) != 0 {
-		t.Fatalf("unmapped backend must default to deny, got %+v", got)
-	}
-	base["channel_health"].(map[string]any)["unmapped"] = "allow"
-	rt = loadRouter(t, base)
 	if got := rt.Candidates(context.Background(), true); len(got) != 1 {
-		t.Fatalf("unmapped=allow must keep backend, got %+v", got)
+		t.Fatalf("unmapped backend must default to allow (UNKNOWN), got %+v", got)
+	}
+	base["channel_health"].(map[string]any)["unmapped"] = "deny"
+	rt = loadRouter(t, base)
+	if got := rt.Candidates(context.Background(), true); len(got) != 0 {
+		t.Fatalf("unmapped=deny must filter backend, got %+v", got)
 	}
 }
 
-func TestChannelHealthMissingStateDenies(t *testing.T) {
+func TestChannelHealthMissingStateAllowsUnknown(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()
 	cfgPath, statePath := channelHealthFixture(t, dir, now)
@@ -197,8 +198,8 @@ func TestChannelHealthMissingStateDenies(t *testing.T) {
 		},
 		"channel_health": map[string]any{"enabled": true, "config_path": cfgPath, "state_path": statePath},
 	})
-	if got := rt.Candidates(context.Background(), true); len(got) != 0 {
-		t.Fatalf("missing state must be fail-closed when enabled, got %+v", got)
+	if got := rt.Candidates(context.Background(), true); len(got) != 1 {
+		t.Fatalf("missing state is UNKNOWN and must not kill candidates, got %+v", got)
 	}
 }
 
@@ -269,11 +270,13 @@ func TestChannelHealthShadowCutoverEnforces(t *testing.T) {
 	}
 }
 
-// The shadow outlet is bounded to 24h even when the caller asks for longer,
-// and a missing deadline defaults to the same 24h ceiling.
+// Shadow must carry a bounded outlet inside 24h. A missing or
+// beyond-ceiling deadline enforces immediately — clamping to a rolling
+// now+24h recomputed the deadline per decision and shadow never expired
+// (2026-12-24 true-consume fix).
 func TestChannelHealthShadowCutoverBoundedTo24h(t *testing.T) {
 	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	max := now.Add(24 * time.Hour).UnixMilli()
+	max := now.UnixMilli() // no outlet: enforce now
 	cases := []struct {
 		name string
 		hc   ChannelHealthConfig

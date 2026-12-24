@@ -81,23 +81,31 @@ type Config struct {
 // Backends map to channels through client.Backend.ChannelID (or an exact
 // case-insensitive name match against a configured channel id). Enabled=false
 // keeps the legacy behavior byte for byte. When enabled, Unmapped decides what
-// happens to a backend with no channel mapping: "allow" or "deny" (default).
-// A missing/unreadable state file is fail-closed (no_data), never a probe.
+// happens to a backend with no channel mapping: "allow" (default; UNKNOWN
+// never kills) or explicit "deny". A missing/unreadable state or config file
+// is likewise UNKNOWN and allows — the gate denies only on positive evidence
+// (open breaker in cooldown, forbidden model, unobserved placeholder).
 //
 // Mode selects the consumption stage: "shadow" only observes and logs the
-// would-deny decisions, while "enforce" (the default for compatibility) also
-// removes denied backends from the candidate set. Shadow is never unbounded:
-// EffectiveCutoverMS caps it at MaxShadowWindow (24h) and the gate starts
-// enforcing as soon as that deadline passes. A shadow without an outlet is
-// therefore impossible, and an operator can cut over immediately by setting
-// mode=enforce.
+// would-deny decisions, while "enforce" (the default) also removes denied
+// backends from the candidate set. Shadow must carry a bounded outlet:
+// CutoverAtMS inside (now, now+MaxShadowWindow]. A missing or beyond-ceiling
+// deadline has no outlet and enforces immediately — the previous rolling
+// "now+24h" clamp recomputed the deadline on every decision, so shadow
+// never expired.
+//
+// Every denial / would-deny and one summary per routing decision land as
+// JSONL true rows in DecisionLogPath (default: env
+// BRIDGE_CHANNEL_HEALTH_DECISION_LOG, else channel-health-decisions.jsonl
+// next to the state file) with channel/classification/action/reason.
 type ChannelHealthConfig struct {
-	Enabled     bool   `json:"enabled"`
-	Mode        string `json:"mode,omitempty"`
-	CutoverAtMS int64  `json:"cutover_at_ms,omitempty"`
-	ConfigPath  string `json:"config_path,omitempty"`
-	StatePath   string `json:"state_path,omitempty"`
-	Unmapped    string `json:"unmapped,omitempty"`
+	Enabled         bool   `json:"enabled"`
+	Mode            string `json:"mode,omitempty"`
+	CutoverAtMS     int64  `json:"cutover_at_ms,omitempty"`
+	ConfigPath      string `json:"config_path,omitempty"`
+	StatePath       string `json:"state_path,omitempty"`
+	Unmapped        string `json:"unmapped,omitempty"`
+	DecisionLogPath string `json:"decision_log_path,omitempty"`
 }
 
 // MaxShadowWindow is the hard ceiling for shadow-only channel-health routing.
@@ -105,15 +113,17 @@ const MaxShadowWindow = 24 * time.Hour
 
 // EffectiveCutoverMS returns the millisecond deadline at which shadow mode
 // starts enforcing. Non-shadow modes have no shadow outlet and return 0. A
-// missing deadline defaults to the 24h ceiling; a deadline beyond the ceiling
-// is clamped to it, so shadow can never outlive MaxShadowWindow.
+// deadline inside (now, now+MaxShadowWindow] is honoured; an already-passed
+// deadline enforces. A missing deadline, or one beyond the 24h ceiling, has
+// no bounded outlet and enforces immediately (returns now): clamping to a
+// rolling now+24h would recompute the deadline on every decision and shadow
+// would never expire.
 func (c ChannelHealthConfig) EffectiveCutoverMS(now time.Time) int64 {
 	if !strings.EqualFold(strings.TrimSpace(c.Mode), "shadow") {
 		return 0
 	}
-	ceiling := now.Add(MaxShadowWindow).UnixMilli()
-	if c.CutoverAtMS <= 0 || c.CutoverAtMS > ceiling {
-		return ceiling
+	if c.CutoverAtMS <= 0 || c.CutoverAtMS > now.Add(MaxShadowWindow).UnixMilli() {
+		return now.UnixMilli()
 	}
 	return c.CutoverAtMS
 }
@@ -400,16 +410,18 @@ func (r *Router) ordered() []client.Backend {
 // channelHealthGate is one read-only snapshot of channel-health config/state
 // for a single routing decision. It is nil when the gate is disabled.
 type channelHealthGate struct {
-	cfg         *channelhealth.Config
-	state       *channelhealth.StateFile
-	unmapped    string
-	lookup      func(string) (string, bool)
-	now         time.Time
-	err         string
-	mode        string
-	cutoverAtMS int64
-	checked     int
-	wouldDeny   int
+	cfg             *channelhealth.Config
+	state           *channelhealth.StateFile
+	unmapped        string
+	lookup          func(string) (string, bool)
+	now             time.Time
+	err             string
+	mode            string
+	cutoverAtMS     int64
+	decisionLogPath string
+	checked         int
+	wouldDeny       int
+	denied          int
 }
 
 // newChannelHealthGate loads the gate inputs once per routing decision. It
@@ -429,6 +441,7 @@ func (r *Router) newChannelHealthGate(now time.Time) *channelHealthGate {
 	cfg, _, err := channelhealth.LoadConfig(hc.ConfigPath)
 	if err != nil {
 		g.err = "config_error"
+		g.decisionLogPath = channelHealthDecisionLogPath(hc, "")
 		return g
 	}
 	g.cfg = cfg
@@ -436,13 +449,54 @@ func (r *Router) newChannelHealthGate(now time.Time) *channelHealthGate {
 	if statePath == "" {
 		statePath = cfg.EffectiveStatePath()
 	}
+	g.decisionLogPath = channelHealthDecisionLogPath(hc, statePath)
 	st, err := channelhealth.LoadState(statePath)
 	if err != nil {
+		// Missing/unreadable state is UNKNOWN: allow, never kill-all.
 		g.err = "state_error"
+		g.state = &channelhealth.StateFile{Version: 1, Channels: map[string]*channelhealth.ChannelState{}}
 		return g
 	}
 	g.state = st
 	return g
+}
+
+// channelHealthDecisionLogPath resolves the decision-log true-row sink:
+// explicit config, then BRIDGE_CHANNEL_HEALTH_DECISION_LOG, then next to the
+// state file. Empty only when no anchor exists (config error, no state path).
+func channelHealthDecisionLogPath(hc *ChannelHealthConfig, statePath string) string {
+	if p := strings.TrimSpace(hc.DecisionLogPath); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(os.Getenv("BRIDGE_CHANNEL_HEALTH_DECISION_LOG")); p != "" {
+		return p
+	}
+	if strings.TrimSpace(statePath) != "" {
+		return filepath.Join(filepath.Dir(statePath), channelhealth.DefaultDecisionLogName)
+	}
+	return ""
+}
+
+// logDecision lands one decision-log true row. A write failure is logged,
+// never fatal to routing.
+func (g *channelHealthGate) logDecision(b client.Backend, d channelhealth.GateDecision, action string) {
+	if g == nil || g.decisionLogPath == "" {
+		return
+	}
+	rec := channelhealth.DecisionLogRecord{
+		GeneratedAtMS:  g.now.UnixMilli(),
+		Channel:        d.Channel,
+		Backend:        b.Name,
+		Classification: string(d.Classification),
+		ErrorClass:     string(d.ErrorClass),
+		Action:         action,
+		Reason:         d.Reason,
+		Mode:           g.mode,
+		CutoverAtMS:    g.cutoverAtMS,
+	}
+	if err := channelhealth.AppendDecisionLog(g.decisionLogPath, rec); err != nil {
+		Logf("router: channel-health decision log append failed: %v", err)
+	}
 }
 
 // allow returns whether backend b may enter the candidate set plus the gate
@@ -463,8 +517,11 @@ func (g *channelHealthGate) allow(b client.Backend) (bool, channelhealth.GateDec
 	if g.shadowActive() {
 		g.wouldDeny++
 		Logf("router: channel-health shadow would deny backend %s: %s (cutover_at_ms=%d)", b.Name, d.Reason, g.cutoverAtMS)
+		g.logDecision(b, d, "shadow_would_deny")
 		return true, d
 	}
+	g.denied++
+	g.logDecision(b, d, "deny")
 	return false, d
 }
 
@@ -474,19 +531,40 @@ func (g *channelHealthGate) shadowActive() bool {
 	return g != nil && g.mode == "shadow" && g.now.UnixMilli() < g.cutoverAtMS
 }
 
-// logShadowSummary records one routing decision's shadow evidence. It is a
-// no-op outside shadow mode and never writes channel-health state.
+// logShadowSummary records one routing decision's consumption evidence: a
+// decision-log summary true row in both modes (checked/would_deny/denied),
+// plus the shadow Logf line. It never writes channel-health state.
 func (g *channelHealthGate) logShadowSummary() {
-	if g == nil || g.mode != "shadow" {
+	if g == nil || g.checked == 0 {
 		return
 	}
-	Logf("router: channel-health shadow summary: checked=%d would_deny=%d cutover_at_ms=%d enforced=%t",
-		g.checked, g.wouldDeny, g.cutoverAtMS, g.now.UnixMilli() >= g.cutoverAtMS)
+	if g.mode == "shadow" {
+		Logf("router: channel-health shadow summary: checked=%d would_deny=%d cutover_at_ms=%d enforced=%t",
+			g.checked, g.wouldDeny, g.cutoverAtMS, g.now.UnixMilli() >= g.cutoverAtMS)
+	}
+	if g.decisionLogPath == "" {
+		return
+	}
+	rec := channelhealth.DecisionLogRecord{
+		GeneratedAtMS: g.now.UnixMilli(),
+		Action:        "summary",
+		Reason:        g.err,
+		Mode:          g.mode,
+		CutoverAtMS:   g.cutoverAtMS,
+		Checked:       g.checked,
+		WouldDeny:     g.wouldDeny,
+		Denied:        g.denied,
+	}
+	if err := channelhealth.AppendDecisionLog(g.decisionLogPath, rec); err != nil {
+		Logf("router: channel-health decision log append failed: %v", err)
+	}
 }
 
 func (g *channelHealthGate) decide(b client.Backend) channelhealth.GateDecision {
-	if g.err != "" {
+	if g.err == "config_error" {
+		// Broken config is UNKNOWN, not evidence against any backend.
 		return channelhealth.GateDecision{
+			Allow: true, Channel: strings.TrimSpace(b.ChannelID),
 			Reason: g.err, Classification: channelhealth.ClassNoData,
 			ErrorClass: channelhealth.ClassNoData.ErrorClass(),
 		}
@@ -501,12 +579,19 @@ func (g *channelHealthGate) decide(b client.Backend) channelhealth.GateDecision 
 		}
 	}
 	if id == "" {
-		if strings.EqualFold(strings.TrimSpace(g.unmapped), "allow") {
-			return channelhealth.GateDecision{Allow: true, Classification: channelhealth.ClassOK}
+		// Unmapped is UNKNOWN and allows by default; only an explicit
+		// unmapped="deny" kills an unmapped backend.
+		if strings.EqualFold(strings.TrimSpace(g.unmapped), "deny") {
+			return channelhealth.GateDecision{
+				Channel: b.Name,
+				Reason:  "unmapped_backend", Classification: channelhealth.ClassNoData,
+				ErrorClass: channelhealth.ClassNoData.ErrorClass(),
+			}
 		}
 		return channelhealth.GateDecision{
-			Reason: "unmapped_backend", Classification: channelhealth.ClassNoData,
-			ErrorClass: channelhealth.ClassNoData.ErrorClass(),
+			Allow: true, Channel: b.Name, Reason: "unmapped_backend",
+			Classification: channelhealth.ClassNoData,
+			ErrorClass:     channelhealth.ClassNoData.ErrorClass(),
 		}
 	}
 	return channelhealth.GateDetailed(g.cfg, g.state, id, g.now, g.lookup)
@@ -877,8 +962,10 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if balance && b.Local && !rp.IncludeLocalEnabled() {
 			continue // balance 模式下本地默认不参与，只做兜底
 		}
-		if !dynamic && len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
-			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
+		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 &&
+			(!dynamic || (len(rp.DynamicPoolsNormalized()) > 0 &&
+				!rp.DynamicPoolApplied(sched.DynamicSource(b.Kind, ""), b.Local))) {
+			continue // Order 白名单：全池动态豁免；单池 applied 只有池成员豁免
 		}
 		if !sched.CanaryAllows(b.Canary) {
 			Logf("router: backend %s skipped: canary=%q not passed", b.Name, b.Canary)
@@ -985,6 +1072,31 @@ func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, re
 			AdapterFits:     true,
 		})
 	}
+	if pools := rp.DynamicPoolsNormalized(); len(pools) > 0 {
+		// 单池 applied：legacy 序先算（池成员未列入 order 时排最后层，
+		// 不被白名单删掉），池内动态重排回填，非池位置逐字不变。
+		legacy := legacyOrderCandidates(out, rp, req.EstMB > 0)
+		byIndex := make(map[int]sched.DynamicInput, len(inputs))
+		for _, in := range inputs {
+			byIndex[in.Index] = in
+		}
+		legacyInputs := make([]sched.DynamicInput, 0, len(legacy))
+		for _, x := range legacy {
+			for i := range out {
+				if out[i].b.Name == x.b.Name {
+					legacyInputs = append(legacyInputs, byIndex[i])
+					break
+				}
+			}
+		}
+		applied := sched.ApplyDynamicPools(legacyInputs, pools, now.Unix())
+		applied.LogApplied(Logf)
+		bs := make([]client.Backend, 0, len(applied.Order))
+		for _, idx := range applied.Order {
+			bs = append(bs, out[idx].b)
+		}
+		return bs
+	}
 	decisions := sched.RankDynamic(inputs, now.Unix())
 	for _, d := range decisions {
 		Logf("%s", d.Line())
@@ -1002,14 +1114,10 @@ func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, re
 
 // oldShadowOrder 复现旧 CandidatesFor 的排序（含 order 白名单过滤），只用于
 // 动态模式的 shadow 日志，不参与真实决策。
-func oldShadowOrder(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool) []string {
-	kept := make([]routingCandidate, 0, len(out))
-	for _, x := range out {
-		if len(rp.Order) > 0 && rp.OrderIndex(x.b.Name) < 0 {
-			continue
-		}
-		kept = append(kept, x)
-	}
+// legacyOrderCandidates 按旧固定序规则排序（不做白名单过滤）：balance 按
+// key、order 分层（未列出排最后层）、EstMB 时层内按 score。
+func legacyOrderCandidates(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool) []routingCandidate {
+	kept := append([]routingCandidate(nil), out...)
 	switch {
 	case rp.IsBalance():
 		sort.SliceStable(kept, func(i, j int) bool { return kept[i].key > kept[j].key })
@@ -1027,6 +1135,18 @@ func oldShadowOrder(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool)
 	case hasEst:
 		sort.SliceStable(kept, func(i, j int) bool { return kept[i].score > kept[j].score })
 	}
+	return kept
+}
+
+func oldShadowOrder(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool) []string {
+	kept := make([]routingCandidate, 0, len(out))
+	for _, x := range out {
+		if len(rp.Order) > 0 && rp.OrderIndex(x.b.Name) < 0 {
+			continue
+		}
+		kept = append(kept, x)
+	}
+	kept = legacyOrderCandidates(kept, rp, hasEst)
 	names := make([]string, 0, len(kept))
 	for _, x := range kept {
 		names = append(names, x.b.Name)
@@ -1378,8 +1498,10 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		if !req.NeedSession && !b.Exec {
 			continue
 		}
-		if !dynamic && len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 {
-			continue // Order 非空时即为候选集全集：未列出的后端不参与派发
+		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 &&
+			(!dynamic || (len(rp.DynamicPoolsNormalized()) > 0 &&
+				!rp.DynamicPoolApplied(sched.DynamicSource(b.Kind, ""), b.Local))) {
+			continue // Order 白名单：全池动态豁免；单池 applied 只有池成员豁免
 		}
 		if !sched.CanaryAllows(b.Canary) {
 			continue // canary 未 PASS 的执行端也不进入排队
