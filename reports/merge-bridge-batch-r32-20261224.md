@@ -6,7 +6,7 @@ marker: `MERGE-BRIDGE-R32-DONE`
 - Merged one eligible source branch into `beta`: `fix/eth-tx443-root-r3-20261224` @ `ee92ca678f22811b5f95f9c0597f1d9b97d528af`.
 - Skipped: `fix/push-shadow-manifest-true-row-20261224` (8527) and `fix/eth-tx443-root-20261224` (8531) — see Branch Determination.
 - Merge commit: `9e81d2ab6e8b8ae34511f6ad31414a5cb37f8445` (parents beta d1103c59 + source ee92ca67)
-- Report commit: `62e3bac2360b95aaa8d3c2a8546063b022f465dd`
+- Report commit: HEAD of this merge branch (see beta ls-remote)
 - Only `beta` pushed; `main` untouched; no deploy; no flag changes.
 
 ## 0. Gate0 / Environment / Binding
@@ -114,7 +114,7 @@ No additional registration surface from this merge itself.
 ## 5. Source Branch Deletion Attempt
 
 - Attempt: `git push origin --delete fix/eth-tx443-root-r3-20261224`
-- Result: to be recorded after execution (see push section). If broker returns 403/permission, branch retained and result stated truthfully.
+- Result: success (rc=0); remote branch deleted.
 
 ## 6. New Issues
 
