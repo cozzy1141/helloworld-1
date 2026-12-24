@@ -1,7 +1,7 @@
 {
   "schema": "bridge-retention-surface-manifest/v1",
   "revision": "2026-12-24-r2",
-  "description": "Data-only registration of the five legacy hand-installed retention cron surfaces plus the unified retention watermark/exit/owner facts. This manifest does not install, remove or edit any cron/systemd unit; deploy/retention-converge.sh remains the only schedule mutation path and deploy/disk-retention.py remains the sole destructive retention writer.",
+  "description": "Data-only registration of the five legacy hand-installed retention cron surfaces plus the unified retention watermark/exit/owner facts. deploy/disk-retention.py remains the sole scheduled destructive retention writer; same-path bridge.db backup retention is an in-process owner hook in internal/bridgedb registered in db_backup_retention. This manifest does not install, remove or edit any cron/systemd unit; deploy/retention-converge.sh remains the only schedule mutation path.",
   "repo": "bridge",
   "changes_live_cron_behavior": false,
   "owner": {
@@ -9,7 +9,8 @@
     "retention_writer": "deploy/disk-retention.py",
     "alert_consumer": "internal/diskalert",
     "manifest_maintainer": "retention lane",
-    "escalation": "lane_inbox disk-watermark-alerts (blocked/milestone)"
+    "escalation": "lane_inbox disk-watermark-alerts (blocked/milestone)",
+    "db_backup_retention": "internal/bridgedb (same-path after backup write / owner startup)"
   },
   "watermark": {
     "policy_path": "deploy/disk-retention-policy.json",
@@ -89,5 +90,21 @@
       "control_plane_state": "UNKNOWN (not visible from the executor; keeper verifies /etc/cron.d and crontab -l)",
       "destructive_apply": false
     }
-  ]
+  ],
+  "db_backup_retention": {
+    "policy_path": "deploy/bridge-db-backup-policy.json",
+    "embedded_policy": "internal/bridgedb/backup_policy.json",
+    "schema": "bridge-db-backup-policy/v1",
+    "owner": "internal/bridgedb",
+    "trigger": "same path immediately after bridge.db backup write; also bridge db migrate and stateowner/reconciler-owner startup hook",
+    "policy_env": "BRIDGE_DB_BACKUP_POLICY",
+    "disable_env": "BRIDGE_DB_BACKUP_RETENTION_DISABLED",
+    "newest_always_kept": true,
+    "verify_latest": "PRAGMA integrity_check read-only before any delete; corrupt newest aborts cleanup zero deletes",
+    "state_file": "<db>.backup-retention.json",
+    "log_marker": "event=bridge-db-backup-retention",
+    "rollback": "BRIDGE_DB_BACKUP_RETENTION_DISABLED=1 skips cleanup with zero deletes; BRIDGE_DB_BACKUP_POLICY or --policy points at a previous manifest to roll back keep_count/max_age_hours without code change",
+    "changes_live_cron_behavior": false,
+    "control_plane_state": "UNKNOWN (production cleanup not executed by this task; existing backups listed dry-run only)"
+  }
 }

@@ -1,0 +1,22 @@
+{
+  "schema": "bridge-db-backup-policy/v1",
+  "revision": "2026-12-24-r1",
+  "retention": {
+    "keep_count": 1,
+    "max_age_hours": 24,
+    "verify_latest": true
+  },
+  "naming": {
+    "backup_prefix": ".bak-pre",
+    "date_layout": "20060102",
+    "patterns": [
+      ".bak-pre",
+      ".db.bak"
+    ]
+  },
+  "rollback": {
+    "disable_env": "BRIDGE_DB_BACKUP_RETENTION_DISABLED",
+    "policy_env": "BRIDGE_DB_BACKUP_POLICY",
+    "note": "Set disable_env=1 to skip all cleanup; set policy_env to a previous manifest path (or pass --policy) to roll back count/age parameters without a code change. The newest verified backup is always kept."
+  }
+}
