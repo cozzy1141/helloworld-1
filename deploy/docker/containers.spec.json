@@ -260,7 +260,7 @@
       ]
     },
     "dash": {
-      "container_hash": "57fb309867ade396fd796050c4f7dc0120ed29da6ff7e600cf67e7f2e98c17db",
+      "container_hash": "eddfea22e4f8d85cd8fb6589b67389ee31050a2772295e8bd6fb1eebc188a579",
       "container_name": "bridge-dash",
       "default_enabled": true,
       "definition": {
@@ -324,6 +324,7 @@
           "/home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro",
           "/home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro",
           "/home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro",
+          "/home/collin/.local/state/colab-lab/provider-status:/home/bridge/.local/state/colab-lab/provider-status:ro",
           "/etc/os-release:/host-os-release:ro",
           "/sys/fs/cgroup:/sys/fs/cgroup:ro"
         ]
@@ -351,6 +352,7 @@
         "/home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro",
         "/home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro",
         "/home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro",
+        "/home/collin/.local/state/colab-lab/provider-status:/home/bridge/.local/state/colab-lab/provider-status:ro",
         "/etc/os-release:/host-os-release:ro",
         "/sys/fs/cgroup:/sys/fs/cgroup:ro"
       ]
