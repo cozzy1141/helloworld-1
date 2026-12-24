@@ -40,6 +40,10 @@ STOPPED = "stopped"
 FAILED = "failed"
 LOST = "lost"
 
+# 租约 warm pool 正规化（D）：warm/draining 作为真状态，而不仅是日志词/flag。
+WARM = "warm"
+DRAINING = "draining"
+
 HOLDING_STATUSES = {STARTING, ACTIVE, STOPPING}
 TERMINAL_STATUSES = {STOPPED, FAILED, LOST}
 
@@ -464,6 +468,15 @@ class LeaseView:
     #: 排空豁免只认 marker，**不会**据这些历史字段重新启用（见 ``_drain_exempt_ids``）。
     sentinel: bool = False
     skip_drain: bool = False
+    #: 状态进入时间（epoch 秒）；状态机单写者推进时落账。
+    entered_at: float | None = None
+    entered_at_ts: float | None = None
+    #: 进入当前状态的原因码（失败分型等）。
+    reason_code: str = ""
+    reason: str = ""
+    status_reason: str = ""
+    entry_reason: str = ""
+    entered_reason: str = ""
     #: 分配后从 endpoint `m-s-<region>` 解析出的地区（未知为空串）。
     region: str = ""
 

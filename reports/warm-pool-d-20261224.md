@@ -1,0 +1,32 @@
+# Settlement report — warm pool normalization (D)
+
+- Marker: WARM-POOL-DONE
+- Branch: fix/warm-pool-20261224
+- Base: origin/beta
+- Workdir: /work/colab-lab
+
+## Gate0
+
+- rg for min_serving|warm|successor|bringup_backoff|lease_retired located rotation controller and lease storage.
+- Old branch fix/lease-warm-pool-v2-20261216 (1d2830f) not present in this repo; no reusable commit found locally. Reuse existing rotation.py/rotation_controller.py and LeaseManager storage; no parallel controller/state file created.
+- Conclusion: warm was role/log word + draining bool; this lane normalizes constants/fields and keeps existing tests green.
+
+## Scope (core face only)
+
+- State constants + entered_at/reason_code fields.
+- Serviceable excludes non-active warm status; placement only active (bridge side separate branch).
+- Fail-first tests in tests/test_warm_pool_d_core_20261224.py.
+
+## Successor checklist
+
+- Bridge consumer face (provider-status/dash/collect warm split, placement only active): fix/warm-pool-status-20261224 after merge.
+- Kaggle pool same state machine: follow-up.
+- Shadow flag + lead-time distribution: follow-up.
+
+## Smoke
+
+(pending)
+
+## Branch head
+
+(pending)

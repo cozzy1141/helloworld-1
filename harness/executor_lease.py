@@ -88,6 +88,10 @@ LEASE_STOPPED = "stopped"
 LEASE_FAILED = "failed"
 LEASE_LOST = "lost"
 
+# warm pool 正规化（D）：warm/draining 作为真状态。
+LEASE_WARM = "warm"
+LEASE_DRAINING = "draining"
+
 LEASE_STATUSES = (
     LEASE_STARTING,
     LEASE_ACTIVE,

@@ -3583,6 +3583,13 @@ class RotationController:
                     skip_drain=bool(rec.get("skip_drain")),
                     # bootstrap 失败分因的输入（LeaseManager 写 error 时已脱敏）。
                     error=str(rec.get("error") or ""),
+                    entered_at=rec.get("entered_at"),
+                    entered_at_ts=rec.get("entered_at_ts", rec.get("entered_at")),
+                    reason_code=str(rec.get("reason_code") or rec.get("reason") or rec.get("status_reason") or ""),
+                    reason=str(rec.get("reason") or rec.get("reason_code") or ""),
+                    status_reason=str(rec.get("status_reason") or rec.get("reason_code") or ""),
+                    entry_reason=str(rec.get("entry_reason") or rec.get("reason_code") or ""),
+                    entered_reason=str(rec.get("entered_reason") or rec.get("reason_code") or ""),
                     region=rot.parse_lease_region(rec.get("endpoint")),
                 )
             )
