@@ -3,8 +3,9 @@
 #
 # Regression contract: before the wiring fix the shadow report hardcoded
 # applied=false and no persistent marker existed.  With the cutover switch
-# explicitly enabled (and the review date simulated for both the status CLI
-# and the fixture dash), the real dash /api/state must report applied=true with
+# explicitly enabled and a continuous shadow-ledger evidence window seeded
+# (no date gate exists to simulate), the real dash /api/state must report
+# applied=true with
 # a persistent 0600 marker.  Malformed evidence is rejected by the integrity
 # checker before it is interpreted.
 #
@@ -31,10 +32,17 @@ fi
 
 echo "== fixture =="
 dash_cutover_make_fixture || exit 3
-# Simulate reaching the review date for the fixture dash process only; the
-# date gate remains fail-closed by default and is still tested by cutover tests.
-export DASH_DB_READ_NOW_DATE=2026-12-28
 dash_cutover_start || exit 3
+# Wait for the first green snapshot, then seed the continuous evidence
+# window applied requires (>=30 frames/>=30min). Seeding before start
+# would be broken by the pre-Refresh UNKNOWN ledger frame.
+for _ in $(seq 1 60); do
+  dash_cutover_shadow || break
+  st="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status"))' "$work/shadow.json")"
+  [ "$st" = "match" ] && break
+  sleep 0.1
+done
+dash_cutover_seed_ledger || exit 3
 
 echo "== real /api/state shadow report =="
 # Refresh runs asynchronously after /healthz; wait (bounded) for the first
@@ -54,25 +62,19 @@ echo "shadow_integrity_rc=$integrity_rc"
 if [ "$integrity_rc" -ne 0 ]; then exit 2; fi
 
 echo "== cutover status negative gates (fail closed) =="
-for bad in not-a-date 9999-99-99 2026-02-30 2026-12-28x; do
-  out=$(DASH_DB_READ_NOW_DATE="$bad" BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
-    bash "$repo/scripts/dash-db-read-cutover-status.sh" 2>&1)
-  bad_rc=$?
-  echo "bad_date=$bad rc=$bad_rc $out"
-  if [ "$bad_rc" -ne 0 ] || printf '%s' "$out" | grep -q 'state=enabled'; then
-    echo "FAIL malformed DASH_DB_READ_NOW_DATE=$bad was not fail-closed"
+# No date gate: a fake date can neither arm the switch nor block it, and
+# without explicit enable the state stays default_off on any date.
+for fake in not-a-date 2026-12-27 2999-01-01; do
+  out=$(DASH_DB_READ_NOW_DATE="$fake" BRIDGE_DASH_DB_READ_ENABLE=0 BRIDGE_DASH_DB_READ_DISABLED=0 \
+    bash "$repo/scripts/dash-db-read-cutover-status.sh" --no-evidence 2>&1)
+  fake_rc=$?
+  echo "fake_date=$fake rc=$fake_rc $out"
+  if ! printf '%s' "$out" | grep -q 'state=default_off'; then
+    echo "FAIL DASH_DB_READ_NOW_DATE=$fake armed the switch without enable"
     exit 1
   fi
 done
-out=$(DASH_DB_READ_NOW_DATE=2026-12-27 BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
-  bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-enabled 2>&1)
-pre_rc=$?
-echo "pre_review_rc=$pre_rc $out"
-if [ "$pre_rc" -ne 1 ] || printf '%s' "$out" | grep -q 'state=enabled'; then
-  echo "FAIL pre-review date did not stay fail-closed"
-  exit 1
-fi
-out=$(DASH_DB_READ_NOW_DATE=2026-12-28 BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=1 \
+out=$(BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=1 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-enabled 2>&1)
 rollback_rc=$?
 echo "rollback_rc=$rollback_rc $out"
@@ -81,14 +83,14 @@ if [ "$rollback_rc" -ne 1 ] || ! printf '%s' "$out" | grep -q 'state=rollback_di
   exit 1
 fi
 
-echo "== cutover status precondition (review date simulated read-only) =="
-DASH_DB_READ_NOW_DATE=2026-12-28 BRIDGE_DASH_DB_READ_ENABLE=1 \
+echo "== cutover status precondition (enable arms on any date) =="
+BRIDGE_DASH_DB_READ_ENABLE=1 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" >"$work/status.txt" 2>&1
 status_rc=$?
 cat "$work/status.txt"
 echo "status_rc=$status_rc"
 if ! grep -q 'state=enabled' "$work/status.txt"; then
-  echo "FAIL cutover status did not reach state=enabled at the simulated review date"
+  echo "FAIL cutover status did not reach state=enabled with explicit enable"
   exit 1
 fi
 

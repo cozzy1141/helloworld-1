@@ -50,7 +50,7 @@ run_case() {
   shift 2
   local out rc
   out=$(PATH="$work/bin:$PATH" HOME="$work" BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
-    DASH_DB_READ_NOW_DATE=2026-12-28 \
+    \
     bash "$repo/scripts/dash-db-read-cutover-status.sh" \
       --evidence-dir "$work/state" --systemd-dir "$work/systemd" \
       --collect-log "$work/state/collect-dash.cron.log" --require-evidence "$@" 2>&1)
@@ -115,21 +115,21 @@ run_case empty 2 --evidence-dir "$work/empty" --collect-log "$work/empty/missing
 
 echo "== require-evidence with absent state dir is UNKNOWN, never rc=0 =="
 run_raw require_evidence_absent_state 2 'EVIDENCE_STATUS=UNKNOWN' \
-  BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 DASH_DB_READ_NOW_DATE=2026-12-28 \
+  BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-evidence
 
 echo "== require-evidence cannot bypass require-enabled =="
 run_raw require_enabled_not_bypassed 1 '' \
-  BRIDGE_DASH_DB_READ_ENABLE=0 BRIDGE_DASH_DB_READ_DISABLED=0 DASH_DB_READ_NOW_DATE=2026-12-28 \
+  BRIDGE_DASH_DB_READ_ENABLE=0 BRIDGE_DASH_DB_READ_DISABLED=0 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-evidence --require-enabled
 
 echo "== both require flags: enabled but evidence UNKNOWN stays non-zero =="
 run_raw require_both_evidence_unknown 2 'EVIDENCE_STATUS=UNKNOWN' \
-  BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 DASH_DB_READ_NOW_DATE=2026-12-28 \
+  BRIDGE_DASH_DB_READ_ENABLE=1 BRIDGE_DASH_DB_READ_DISABLED=0 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" --require-evidence --require-enabled
 
 echo "== switch-only form keeps the old contract =="
-out=$(HOME="$work" BRIDGE_DASH_DB_READ_ENABLE=1 DASH_DB_READ_NOW_DATE=2026-12-28 \
+out=$(HOME="$work" BRIDGE_DASH_DB_READ_ENABLE=1 \
   bash "$repo/scripts/dash-db-read-cutover-status.sh" --no-evidence --require-enabled 2>&1)
 rc=$?
 printf '%s\n' "$out"

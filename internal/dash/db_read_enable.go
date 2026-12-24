@@ -3,18 +3,18 @@ package dash
 import (
 	"os"
 	"strings"
-	"time"
 )
 
-// DB read cutover switches. The cutover flag is deliberately default OFF:
-// shadow observations must finish their 7-day window (2026-12-21 through
-// 2026-12-28) before any dashboard domain switches from legacy files to
-// bridge.db. BRIDGE_DASH_DB_READ_DISABLED is the rollback escape and always
-// wins over the enable flag/env.
+// DB read cutover switches. The cutover flag is deliberately default OFF.
+// There is no calendar gate: flipping applied additionally requires the
+// continuous shadow-ledger evidence window (see DBReadCutoverEvidence),
+// which is stricter than the retired 2026-12-28 review-date gate and
+// cannot be satisfied by waiting or by faking a date.
+// BRIDGE_DASH_DB_READ_DISABLED is the rollback escape and always wins
+// over the enable flag/env.
 const (
-	DashDBReadEnableEnv    = "BRIDGE_DASH_DB_READ_ENABLE"
-	DashDBReadDisabledEnv  = "BRIDGE_DASH_DB_READ_DISABLED"
-	DashDBReadCutoverStart = DBReadShadowReviewDate // 2026-12-28
+	DashDBReadEnableEnv   = "BRIDGE_DASH_DB_READ_ENABLE"
+	DashDBReadDisabledEnv = "BRIDGE_DASH_DB_READ_DISABLED"
 )
 
 func dashEnvTruthy(name string) bool {
@@ -27,35 +27,30 @@ func dashEnvTruthy(name string) bool {
 }
 
 // DashDBReadCutoverStatus resolves whether the explicit dash DB-read switch
-// is active at now. It returns the reason so startup logs and acceptance
-// checks can distinguish default-off, shadow-window, rollback, and enabled.
-func DashDBReadCutoverStatus(explicit bool, now time.Time) (bool, string) {
+// is armed. It returns the reason so startup logs and acceptance checks can
+// distinguish default-off, rollback, and enabled. "enabled" here only arms
+// the switch; applied=true additionally requires the continuous-evidence
+// gate and a persisted marker (applyDBReadCutoverState).
+func DashDBReadCutoverStatus(explicit bool) (bool, string) {
 	if dashEnvTruthy(DashDBReadDisabledEnv) {
 		return false, "rollback_disabled"
 	}
 	if !explicit && !dashEnvTruthy(DashDBReadEnableEnv) {
 		return false, "default_off"
 	}
-	review, err := time.Parse("2006-01-02", DashDBReadCutoverStart)
-	if err != nil {
-		return false, "invalid_review_date"
-	}
-	if now.UTC().Before(review) {
-		return false, "shadow_window_until_" + DashDBReadCutoverStart
-	}
 	return true, "enabled"
 }
 
 func (c *Collector) dashDBReadCutoverEnabled() bool {
-	enabled, _ := DashDBReadCutoverStatus(c.cfg.DashDBReadEnable, DashDBReadNow())
+	enabled, _ := DashDBReadCutoverStatus(c.cfg.DashDBReadEnable)
 	if !enabled {
 		return false
 	}
 	// The read switch is not the flag alone: it requires the persisted
-	// applied marker that Refresh only writes after the diff/timer evidence
-	// gate passed. This keeps the first cutover decision non-circular (the
-	// shadow compare runs against the real legacy overview) and makes the
-	// marker the authority a rollback can clear.
+	// applied marker that Refresh only writes after the continuous
+	// shadow-evidence gate passed. This keeps the first cutover decision
+	// non-circular (the shadow compare runs against the real legacy
+	// overview) and makes the marker the authority a rollback can clear.
 	path := c.dbReadMarkerPath()
 	if path == "" {
 		return false

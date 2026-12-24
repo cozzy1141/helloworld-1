@@ -3,6 +3,7 @@ package credbroker
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -188,13 +189,22 @@ func cloneRecordSlice(in []*keyRecord) []keyRecord {
 	return out
 }
 
+// mirrorKeysJSONLocked mirrors a DB mutation to keys.json. A mirror failure
+// must never be silent (E3): the DB write already succeeded, so flipping the
+// keys_json escape switch during a broken-mirror window would lose every
+// update since the failure began. Log each failure and the recovery, and
+// keep lastMirrorErr for /healthz (Server.handleHealthz) to surface.
 func (k *KeyStore) mirrorKeysJSONLocked() {
 	if !k.dualWriteKeys || k.path == "" {
 		return
 	}
 	if err := k.saveLocked(); err != nil {
 		k.lastMirrorErr = err.Error()
+		log.Printf("cred-keystore: keys.json mirror failed (DB write ok, escape copy stale): %v", err)
 		return
+	}
+	if k.lastMirrorErr != "" {
+		log.Printf("cred-keystore: keys.json mirror recovered")
 	}
 	k.lastMirrorErr = ""
 }

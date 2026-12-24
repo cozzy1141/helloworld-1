@@ -363,15 +363,42 @@ func metaHasNumber(m map[string]any, key string) bool {
 	return ok
 }
 
+// componentHealth reads the collector-stamped health fact from component
+// metadata. Rows written before health collection (state=active, no
+// health_state) are unknown, not online: configuration is not health. An
+// online fact older than the provider freshness window is stale-unknown at
+// read time too, so a dead collector cannot keep cards online forever.
+func componentHealth(r bridgedb.DashComponent, m map[string]any, nowS int64) string {
+	switch metaString(m, "health_state") {
+	case "online":
+		observed := metaInt64(m, "health_observed_at")
+		if observed <= 0 || nowS-observed > int64(providerStatusStaleAfter/time.Second) {
+			return "unknown"
+		}
+		return "online"
+	case "offline":
+		return "offline"
+	default:
+		return "unknown"
+	}
+}
+
 func backendFromComponent(r bridgedb.DashComponent) Backend {
+	return backendFromComponentAt(r, time.Now().Unix())
+}
+
+func backendFromComponentAt(r bridgedb.DashComponent, nowS int64) Backend {
 	m := metadataMap(r.MetadataJSON)
+	health := componentHealth(r, m, nowS)
 	b := Backend{
 		Name:        r.Name,
 		URL:         r.URL,
 		Local:       r.Kind == "local" || metaBool(m, "local"),
 		RuntimeKind: metaString(m, "runtime_kind"),
 		Provider:    metaString(m, "provider"),
-		OK:          r.State == "active",
+		OK:          health == "online",
+		Online:      health == "online",
+		State:       health,
 		Priority:    r.Priority,
 		MaxSessions: r.MaxSessions,
 		Sessions:    metaInt64(m, "sessions"),
@@ -383,13 +410,22 @@ func backendFromComponent(r bridgedb.DashComponent) Backend {
 		LatencyMS: metaInt64(m, "latency_ms"),
 		Active:    metaInt64(m, "active"),
 		Note:      metaString(m, "note"),
-		Fresh:     true,
+		// DB rows are not a fresh probe; only a current health fact is.
+		Fresh:         health != "unknown",
+		HealthPending: health == "unknown",
+		OnlineSource:  metaString(m, "health_source"),
 	}
 	if b.RuntimeKind == "" {
 		switch r.Kind {
 		case "resident", "leased":
 			b.RuntimeKind = r.Kind
 		}
+	}
+	if health != "online" {
+		b.OnlineSource = ""
+	}
+	if health == "unknown" {
+		b.StateText = "健康未知（DB 无 provider-status 健康事实）"
 	}
 	return b
 }

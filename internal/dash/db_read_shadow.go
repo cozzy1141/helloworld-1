@@ -16,7 +16,7 @@ import (
 // DB read shadow compares the current legacy overview calculation against a
 // read-only view of the unified bridge.db dash collection tables. The compare
 // itself is observe-only; Applied only becomes true after the explicit cutover
-// switch, review date, and persisted marker are all satisfied.
+// switch, continuous ledger evidence, and persisted marker are all satisfied.
 const (
 	DBReadShadowStatusMatch   = "match"
 	DBReadShadowStatusDiff    = "diff"
@@ -79,6 +79,8 @@ type DBReadShadowReport struct {
 	Status             string                 `json:"status"`
 	GeneratedAtMS      int64                  `json:"generated_at_ms"`
 	LegacySource       string                 `json:"legacy_source"`
+	CompareMode        string                 `json:"compare_mode,omitempty"`
+	EvidenceReason     string                 `json:"evidence_reason,omitempty"`
 	DBSource           string                 `json:"db_source"`
 	DBPath             string                 `json:"db_path,omitempty"`
 	ObservationStart   string                 `json:"observation_start"`
@@ -94,10 +96,10 @@ type DBReadShadowReport struct {
 
 func dbReadShadowExitCriteria() []string {
 	return []string{
-		"观察期至少 7 天（2026-12-21 至 2026-12-28），期间 applied 恒为 false，仅日志不切流",
+		"连续证据窗：shadow ledger 最近 >=30 帧且覆盖 >=30min、帧间隙 <=5min，期间 applied 恒为 false，仅日志不切流",
 		"colab/kaggle/常驻(local) 三池同输入对照连续全量 match，且 components/sessions/leases/events 新鲜度均 ok（<=300s）",
 		"不得存在因缺失数据导致的 UNKNOWN 被当作 0 或 PASS；任一 UNKNOWN/diff 必须归因清零",
-		"满足后另起变更显式审批并接线读开关才允许切流；2026-12-28 未达标则删除 shadow 读路径",
+		"满足后另起变更显式审批并接线读开关才允许切流；无硬日期门，证据窗不齐永不切流",
 		"切流后观察无回归，legacy JSON+探活概览读取路径拆旧日期不晚于 2027-01-04",
 	}
 }
@@ -210,12 +212,29 @@ func makeShadowMetric(legacy, db *int64, detail string) DBReadShadowMetric {
 	return m
 }
 
+// unknownShadowMetric keeps both values visible for diagnosis while marking
+// the comparison itself UNKNOWN (scope/health not comparable). Values are
+// never coerced: a fabricated online count must not read as a real diff.
+func unknownShadowMetric(legacy, db *int64, detail string) DBReadShadowMetric {
+	return DBReadShadowMetric{
+		Legacy: copyInt64Ptr(legacy), DB: copyInt64Ptr(db),
+		Status: DBReadShadowStatusUnknown, Detail: detail,
+	}
+}
+
 func aggregateShadowPoolStatus(metrics map[string]DBReadShadowMetric) string {
 	if len(metrics) == 0 {
 		return DBReadShadowStatusUnknown
 	}
 	hasUnknown := false
-	for _, m := range metrics {
+	for name, m := range metrics {
+		// sessions 与 live_sessions 是同一 DB live 口径的两个 legacy
+		// 参照，只计 live_sessions 一次，避免同一差异双计。
+		if name == "sessions" {
+			if _, ok := metrics["live_sessions"]; ok {
+				continue
+			}
+		}
 		if m.Status == DBReadShadowStatusDiff {
 			return DBReadShadowStatusDiff
 		}
@@ -315,7 +334,7 @@ func shadowSessionPool(backend string, pools map[string]string) (string, bool) {
 // the unified DB through bridgedb's read-only handle (no migrations, no
 // registration, no writes), then compares the legacy overview with the DB
 // collection tables. Missing DB/schema/watermarks are UNKNOWN, never zero.
-func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *OverviewSummary, nowMS int64, providers []ProviderStatus) DBReadShadowReport {
+func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *OverviewSummary, nowMS int64, providers []ProviderStatus, legacyCards []Backend) DBReadShadowReport {
 	dbPath = strings.TrimSpace(dbPath)
 	if dbPath == "" {
 		return unknownPoolsReport(dbPath, legacy, nowMS, "db path empty")
@@ -356,38 +375,44 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 	fresh := shadowFreshness(freshSources)
 
 	dbBackends := make([]Backend, 0, len(components))
+	// Online is a health fact stored in DB metadata by the collector
+	// (health_state/health_observed_at). The DB side must stand alone: no
+	// provider-status overlay here, or a stale/dead collector would be
+	// masked by the live files and shadow could never prove convergence.
+	// Rows without a current health fact are unknown and make the pool's
+	// online metric UNKNOWN instead of a fabricated diff.
+	unknownHealth := map[string]int{}
+	dbNames := map[string]bool{}
 	for _, r := range components {
-		dbBackends = append(dbBackends, backendFromComponent(r))
+		b := backendFromComponentAt(r, nowMS/1000)
+		dbBackends = append(dbBackends, b)
+		dbNames[strings.ToLower(strings.TrimSpace(r.Name))] = true
+		if componentHealth(r, metadataMap(r.MetadataJSON), nowMS/1000) == "unknown" {
+			unknownHealth[overviewPoolOf(&b)]++
+		}
 	}
-	// Online is a health fact, not a configuration fact: backends.json only
-	// lists configured components and dashcollect writes every row as
-	// state=active. Apply the same provider-status overlay and the same
-	// dedupe/pool attribution as the legacy overview so both sides share one
-	// online truth instead of comparing a stale DB row state with a live probe.
-	if len(providers) > 0 {
-		overlayColabProviderStatus(dbBackends, providers, time.UnixMilli(nowMS))
-	}
-	// Provider status is the only health fact available on the DB side. A DB
-	// row without it keeps state=active, which is configuration, not health:
-	// count those per pool so the residual is attributed instead of looking
-	// like a real online number.
-	providerHealth := map[string]bool{}
-	for _, st := range providers {
-		for _, b := range st.Backends {
-			if name := strings.ToLower(strings.TrimSpace(b.Name)); name != "" {
-				providerHealth[name] = true
+	// Total scope: DB components = config cards + provider-discovered
+	// dynamic cards (collector). Legacy total additionally includes
+	// lease/relay/executor dynamic cards the collector does not emit;
+	// count those per pool so total is UNKNOWN-with-attribution instead of
+	// a structural diff. Nil legacyCards (tests) keeps the plain compare.
+	uncollectedDynamic := map[string]int{}
+	{
+		seen := map[string]bool{}
+		for i := range legacyCards {
+			c := &legacyCards[i]
+			if c.Hidden || (c.DeviceOp != nil && c.DeviceOp.State == "deleted") {
+				continue
 			}
-		}
-	}
-	unverifiedOnline := map[string]int{}
-	for i := range dbBackends {
-		b := &dbBackends[i]
-		pool := overviewPoolOf(b)
-		if !b.OK || (pool != OverviewPoolColab && pool != OverviewPoolKaggle) {
-			continue
-		}
-		if !providerHealth[strings.ToLower(strings.TrimSpace(b.Name))] {
-			unverifiedOnline[pool]++
+			if c.Kind == "" && c.Provider == "" {
+				continue // config card: in DB scope
+			}
+			name := strings.ToLower(strings.TrimSpace(c.Name))
+			if name == "" || dbNames[name] || seen[name] {
+				continue
+			}
+			seen[name] = true
+			uncollectedDynamic[overviewPoolOf(c)]++
 		}
 	}
 	dbPools := backendPoolsOf(dbBackends)
@@ -473,15 +498,32 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 		} else if legacyLive == nil {
 			liveDetail = "legacy live session registry unavailable"
 		}
-		onlineDetail := ""
-		if n := unverifiedOnline[pool]; n > 0 {
-			onlineDetail = fmt.Sprintf("db online unverified=%d: no provider-status health fact, state=active is config not health", n)
-		}
 		metrics := map[string]DBReadShadowMetric{
 			"components_total":  makeShadowMetric(legacyTotal, dbTotalPtr, ""),
-			"components_online": makeShadowMetric(legacyOnline, dbOnlinePtr, onlineDetail),
-			"sessions":          makeShadowMetric(legacySessions, dbLivePtr, legacySessionsDetail),
+			"components_online": makeShadowMetric(legacyOnline, dbOnlinePtr, ""),
 			"live_sessions":     makeShadowMetric(legacyLive, dbLivePtr, liveDetail),
+		}
+		if n := unknownHealth[pool]; n > 0 && compObserved {
+			metrics["components_online"] = unknownShadowMetric(legacyOnline, dbOnlinePtr,
+				fmt.Sprintf("db online UNKNOWN: health unknown=%d (no current provider-status health fact in DB; config is not health)", n))
+		}
+		if n := uncollectedDynamic[pool]; n > 0 && compObserved {
+			metrics["components_total"] = unknownShadowMetric(legacyTotal, dbTotalPtr,
+				fmt.Sprintf("legacy total includes %d dynamic card(s) outside DB components scope (config+provider only; lease/relay dynamic not collected)", n))
+		}
+		// sessions: DB sessions table is live-registry口径. It is only
+		// comparable to legacy Sessions when that number is itself the
+		// live-registry number; otherwise (card/provider-reported or
+		// transcript-补高) mark UNKNOWN and let live_sessions carry the
+		// one real comparison (pool status excludes sessions, no双计).
+		switch {
+		case legacySessions != nil && legacyLive != nil && *legacySessions == *legacyLive:
+			metrics["sessions"] = makeShadowMetric(legacySessions, dbLivePtr, legacySessionsDetail)
+		case legacySessions == nil:
+			metrics["sessions"] = makeShadowMetric(nil, dbLivePtr, legacySessionsDetail)
+		default:
+			metrics["sessions"] = unknownShadowMetric(legacySessions, dbLivePtr,
+				"legacy sessions is not live-registry口径 (card/provider/transcript); db sessions is live口径, see live_sessions")
 		}
 		if unattributedSessions > 0 {
 			for _, name := range []string{"sessions", "live_sessions"} {

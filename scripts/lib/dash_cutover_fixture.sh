@@ -50,6 +50,8 @@ dash_cutover_start() {
     prev="$arg"
   done
   HOME="$home" BRIDGE_STATE_DIR="$work/state" BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-1}" \
+    BRIDGE_DASH_DB_READ_SHADOW_LEDGER="${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-$home/.local/state/bridge/dash-db-read-shadow.jsonl}" \
+    BRIDGE_DASH_DB_READ_MARKER="${BRIDGE_DASH_DB_READ_MARKER:-$home/.local/state/bridge/dash-db-read-applied.json}" \
     "$bin" dash -listen "127.0.0.1:$port" -interval "${DASH_CUTOVER_INTERVAL:-1}" -history 5 -procs 0 \
     -config "$fixture/backends.json" -leases "$fixture/leases.json" \
     -colab-lease "$fixture/colab-lease.json" -kaggle-lease "$fixture/kaggle-lease.json" \
@@ -87,6 +89,34 @@ dash_cutover_start() {
   done
   echo "dash_start_timeout" >&2
   return 1
+}
+
+# Seed a continuous green evidence window (40 frames, 1min apart, ending
+# ~1min ago) into the fixture ledger. applied=true requires this window;
+# there is no date gate to simulate. Optional $1: JSON list of named
+# residuals recorded on every frame (for residual-allowlist phases).
+dash_cutover_seed_ledger() {
+  local ledger="${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-$home/.local/state/bridge/dash-db-read-shadow.jsonl}"
+  mkdir -p "$(dirname "$ledger")"
+  python3 - "$ledger" "${1:-[]}" <<'PY'
+import json, sys, time
+path, residuals = sys.argv[1], json.loads(sys.argv[2])
+now = int(time.time() * 1000)
+pools = {p: ("diff" if any(r["pool"] == p for r in residuals) else "match")
+         for p in ("colab", "kaggle", "local")}
+status = "diff" if residuals else "match"
+with open(path, "w") as f:
+    for i in range(40):
+        ts = now - (40 - i) * 60000
+        f.write(json.dumps({
+            "ts": ts, "applied": False, "read_only": True, "status": status,
+            "pools": pools, "freshness": "ok", "generated_at_ms": ts,
+            "legacy_source": "legacy_json_probe",
+            "compare_mode": "legacy_vs_db", "residuals": residuals,
+        }) + "\n")
+print("seeded ledger frames=40 path=%s" % path)
+PY
+  chmod 600 "$ledger"
 }
 
 dash_cutover_stop() {

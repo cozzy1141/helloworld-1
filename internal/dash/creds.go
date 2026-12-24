@@ -121,7 +121,15 @@ func (c *Collector) credsUnifiedSink() *credevents.Sink {
 	return c.credsSink
 }
 
-// openCreds 打开密钥库。主密钥缺失/权限不对时返回错误而不是降级为明文。
+// openCreds 打开密钥库（旧直连写路径：未配置 broker socket 时）。主密钥
+// 缺失/权限不对时返回错误而不是降级为明文。
+//
+// 直连写必须走统一 DB 双写（cred_secrets 为真源 + keys.json 镜像），与
+// broker 同口径：纯 keys.json 写会让录入不入 cred_secrets、删除后 DB 行
+// 还在、broker 重启 DB 胜出导致条目复活（E3）。DB 不可用时写操作由
+// SecretStore 报错拒绝，不回退纯文件写。只读列表（credsViewList）仍直读
+// keys.json 镜像，逃生读不变。生产仍应配置 -creds-broker-socket 走 broker
+// 单写者：直连写绕过 broker 内存缓存，broker 需重启才看见直连变更。
 // Keystore audit rows dual-write to audit.jsonl (transition) and cred_events
 // in bridge.db; when BRIDGE_CRED_AUDIT_JSONL=off the JSONL copy is not even
 // created.
@@ -144,13 +152,18 @@ func (c *Collector) openCreds() (*credbroker.KeyStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sink := c.credsUnifiedSink(); sink != nil {
+	sink := c.credsUnifiedSink()
+	if sink != nil {
 		audit.SetSink(credevents.NewBrokerAuditSink(sink))
 		if jsonlOff {
 			audit.SetFileEnabled(false)
 		}
 	}
-	return credbroker.OpenKeyStore(c.credsStorePath(), master, audit)
+	if sink == nil {
+		return nil, fmt.Errorf("统一 DB 不可用，直连写拒绝（避免纯 keys.json 写导致删除复活）")
+	}
+	return credbroker.OpenKeyStoreWithOptions(c.credsStorePath(), master, audit,
+		credbroker.KeyStoreOptions{DB: credevents.NewBrokerSecretStore(sink), Source: "db"})
 }
 
 // openCredsQueryStore keeps missing separate from initialized empty audit

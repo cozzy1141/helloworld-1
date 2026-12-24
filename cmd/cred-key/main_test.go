@@ -267,3 +267,55 @@ func TestCLIMigrateStaged(t *testing.T) {
 		t.Fatalf("list after migrate = %q, %v", out, err)
 	}
 }
+
+// E3: with -db, import lands in cred_secrets (not only keys.json) and delete
+// removes the DB row, so a DB-mode broker restart cannot resurrect it.
+func TestCLIDBDualWriteDeleteNoResurrect(t *testing.T) {
+	e := newCLIEnv(t)
+	dbPath := filepath.Join(e.dir, "bridge.db")
+	const secret = "fake-cli-db-secret"
+	out, err := e.run([]byte(secret+"\n"), e.importArgs("git/e3", "git",
+		"-db", dbPath, "-username", "x-access-token", "-upstream", "https://github.com",
+		"-ops", "fetch", "-repos", "acme/demo")...)
+	if err != nil {
+		t.Fatalf("import -db: %v\n%s", err, out)
+	}
+	dbBytes := readDBAndWAL(t, dbPath)
+	if !bytes.Contains(dbBytes, []byte("git/e3")) {
+		t.Fatal("import did not land in bridge.db cred_secrets")
+	}
+	if bytes.Contains(dbBytes, []byte(secret)) {
+		t.Fatal("bridge.db contains plaintext secret")
+	}
+	// keys.json mirror still written (escape read).
+	if _, err := os.Stat(filepath.Join(e.store, "keys.json")); err != nil {
+		t.Fatalf("keys.json mirror missing: %v", err)
+	}
+	out, err = e.run(nil, "delete", "-store", e.store, "-key-file", e.keyFile, "-db", dbPath, "-name", "git/e3")
+	if err != nil {
+		t.Fatalf("delete -db: %v\n%s", err, out)
+	}
+	// A fresh DB-mode list (broker-restart view) must not show the entry.
+	out, err = e.run(nil, "list", "-store", e.store, "-key-file", e.keyFile, "-db", dbPath)
+	if err != nil {
+		t.Fatalf("list -db: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "git/e3") {
+		t.Fatalf("deleted entry resurrected in DB-mode list: %s", out)
+	}
+}
+
+func readDBAndWAL(t *testing.T, dbPath string) []byte {
+	t.Helper()
+	var all []byte
+	for _, p := range []string{dbPath, dbPath + "-wal"} {
+		raw, err := os.ReadFile(p)
+		if err == nil {
+			all = append(all, raw...)
+		}
+	}
+	if len(all) == 0 {
+		t.Fatalf("no bridge.db bytes at %s", dbPath)
+	}
+	return all
+}
