@@ -40,6 +40,7 @@ func cmdTasks(args []string) {
 	out := fs.String("out", "", "plan 输出文件（空/- 为 stdout）")
 	openOnly := fs.Bool("open", false, "plan 只导出未 done 任务")
 	shadowPath := fs.String("shadow", "", "shadow 账本 DB（tasks db shadow，必须在会话临时目录下）")
+	planPath := fs.String("plan", "", "shadow diff 左侧 PLAN/JSON 导出文件（tasks db shadow；不给则 authority 自证，can_exit 必 false）")
 	cutoverAt := fs.String("cutover-at", "", "shadow 切流时间 RFC3339（默认 now+1h，上限 now+24h）")
 	deleteAt := fs.String("delete-at", "", "shadow 删除时间 RFC3339（默认 now+2h，上限 now+24h）")
 	reconcileShadow := fs.Bool("reconcile", false, "shadow run 后对账修复观察侧")
@@ -66,7 +67,7 @@ func cmdTasks(args []string) {
 		db: *dbPath, lane: *lane, title: *title, owner: *owner, token: *token,
 		epoch: *epoch, ttl: *ttl, sla: *sla, to: *to, reason: *reason,
 		state: *state, out: *out, openOnly: *openOnly, jsonOut: *jsonOut, limit: *limit,
-		shadow: *shadowPath, cutoverAt: *cutoverAt, deleteAt: *deleteAt,
+		shadow: *shadowPath, plan: *planPath, cutoverAt: *cutoverAt, deleteAt: *deleteAt,
 		reconcile: *reconcileShadow, retractOrphans: *retractOrphans,
 		claimMode: *claimMode, claimCap: *claimCap, dedupKey: *dedupKey, claimShadow: *claimShadow,
 	}

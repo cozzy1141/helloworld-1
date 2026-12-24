@@ -133,7 +133,10 @@ type LaneReconcileResult struct {
 	Rows        []ReconcileRow  `json:"rows"`
 	Counts      map[string]int  `json:"counts"`
 	Schedule    *ScheduleResult `json:"schedule,omitempty"`
-	Errors      []string        `json:"errors,omitempty"`
+	// TasksReaped counts expired task claims the owner tick reclaimed
+	// before materializing tasks (additive; 0 when MaterializeTasks off).
+	TasksReaped int      `json:"tasks_reaped,omitempty"`
+	Errors      []string `json:"errors,omitempty"`
 }
 
 func (o *ReconcileOptions) normalize() {
@@ -314,7 +317,9 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		res.Errors = append(res.Errors, l.materializePipeline(ctx, opts, lanes)...)
 	}
 	if opts.MaterializeTasks {
-		res.Errors = append(res.Errors, l.materializeTasks(ctx, opts, lanes)...)
+		reaped, taskErrs := l.materializeTasks(ctx, opts, lanes)
+		res.TasksReaped = reaped
+		res.Errors = append(res.Errors, taskErrs...)
 	}
 	if opts.Schedule != nil {
 		sched := *opts.Schedule

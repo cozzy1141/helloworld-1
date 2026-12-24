@@ -15,21 +15,60 @@ import (
 // shadowOutput is the machine-readable result of one `tasks db shadow`
 // action.  It deliberately omits full observation rows and claim secrets.
 type shadowOutput struct {
-	Action               string                      `json:"action"`
-	Shadow               string                      `json:"shadow"`
-	Owner                string                      `json:"owner"`
-	AttemptsSource       string                      `json:"attempts_source"`
-	AuthorityTasks       int                         `json:"authority_tasks"`
-	AuthorityDigest      string                      `json:"authority_digest_before"`
-	AuthorityDigestAfter string                      `json:"authority_digest_after"`
-	AuthorityUnchanged   bool                        `json:"authority_unchanged"`
-	Plan                 *taskshadow.PlanMeta        `json:"plan,omitempty"`
-	Written              int                         `json:"written"`
-	Reconcile            *taskshadow.ReconcileResult `json:"reconcile,omitempty"`
-	Diff                 taskshadow.Report           `json:"diff"`
-	Exit                 taskshadow.ExitDecision     `json:"exit"`
-	ReceiptID            int64                       `json:"receipt_id,omitempty"`
-	Purged               bool                        `json:"purged,omitempty"`
+	Action               string `json:"action"`
+	Shadow               string `json:"shadow"`
+	Owner                string `json:"owner"`
+	AttemptsSource       string `json:"attempts_source"`
+	AuthorityTasks       int    `json:"authority_tasks"`
+	AuthorityDigest      string `json:"authority_digest_before"`
+	AuthorityDigestAfter string `json:"authority_digest_after"`
+	AuthorityUnchanged   bool   `json:"authority_unchanged"`
+	// PlanSource/PlanPath/PlanDigest pin the diff's left side: "plan_file"
+	// (true PLAN-vs-DB reconciliation) or "authority_self" (self-diff,
+	// can_exit always false). Additive fields.
+	PlanSource string                      `json:"plan_source"`
+	PlanPath   string                      `json:"plan_path,omitempty"`
+	PlanDigest string                      `json:"plan_digest,omitempty"`
+	Plan       *taskshadow.PlanMeta        `json:"plan,omitempty"`
+	Written    int                         `json:"written"`
+	Reconcile  *taskshadow.ReconcileResult `json:"reconcile,omitempty"`
+	Diff       taskshadow.Report           `json:"diff"`
+	Exit       taskshadow.ExitDecision     `json:"exit"`
+	ReceiptID  int64                       `json:"receipt_id,omitempty"`
+	Purged     bool                        `json:"purged,omitempty"`
+}
+
+// shadowPlanSide is the resolved left side of the shadow diff.
+type shadowPlanSide struct {
+	Left       []taskshadow.Record
+	Source     string
+	Path       string
+	Digest     string
+	ExtraBlock []string
+}
+
+// resolveShadowPlanSide picks the diff's left side. With -plan, the
+// PLAN/JSON export is loaded via taskshadow.LoadRecords (true
+// reconciliation; a missing/unparsable file is an error, never a silent
+// fallback). Without it, the left side is the authority projection itself
+// and the exit gate is blocked: a self-diff can never prove cutover.
+func resolveShadowPlanSide(planPath string, auth []taskshadow.Record) (shadowPlanSide, error) {
+	planPath = strings.TrimSpace(planPath)
+	if planPath == "" {
+		return shadowPlanSide{
+			Left: auth, Source: taskshadow.PlanSourceAuthoritySelf,
+			Digest:     taskshadow.DigestRecords(auth),
+			ExtraBlock: []string{taskshadow.PlanSourceAuthoritySelfBlocker},
+		}, nil
+	}
+	recs, err := taskshadow.LoadRecords(planPath)
+	if err != nil {
+		return shadowPlanSide{}, err
+	}
+	return shadowPlanSide{
+		Left: recs, Source: taskshadow.PlanSourcePlanFile, Path: planPath,
+		Digest: taskshadow.DigestRecords(recs),
+	}, nil
 }
 
 func parseShadowTime(raw string, def time.Time) (time.Time, error) {
@@ -133,10 +172,15 @@ func runTaskShadow(rest []string, f taskDBFlags) {
 	if err != nil {
 		taskExit(err)
 	}
+	side, err := resolveShadowPlanSide(f.plan, auth.Records)
+	if err != nil {
+		taskExit(err)
+	}
 	out := shadowOutput{
 		Action: action, Shadow: l.Path(), Owner: owner,
 		AttemptsSource: auth.AttemptsSource, AuthorityTasks: len(auth.Records),
 		AuthorityDigest: auth.Digest,
+		PlanSource:      side.Source, PlanPath: side.Path, PlanDigest: side.Digest,
 	}
 
 	if action == "run" {
@@ -171,12 +215,14 @@ func runTaskShadow(rest []string, f taskDBFlags) {
 	if err != nil {
 		taskExit(err)
 	}
-	out.Diff = taskshadow.Diff(auth.Records, obs)
+	out.Diff = taskshadow.Diff(side.Left, obs)
 	out.Exit = taskshadow.EvaluateExit(out.Diff, taskshadow.ExitOptions{
 		Now: now, CutoverAt: cutover, DeleteAt: deleteAt, Owner: owner,
+		ExtraBlock: side.ExtraBlock,
 	})
 	if action == "run" || action == "exit" {
-		id, err := l.RecordReceipt(ctx, out.Diff, out.Exit, auth.Digest)
+		id, err := l.RecordReceiptWithPlan(ctx, out.Diff, out.Exit, auth.Digest,
+			taskshadow.PlanSource{Source: side.Source, Path: side.Path, Digest: side.Digest})
 		if err != nil {
 			taskExit(err)
 		}
@@ -205,6 +251,8 @@ func runTaskShadow(rest []string, f taskDBFlags) {
 func writeShadowText(out shadowOutput) {
 	fmt.Fprintf(os.Stdout, "shadow action=%s path=%s owner=%s attempts_source=%s authority_tasks=%d\n",
 		out.Action, out.Shadow, out.Owner, out.AttemptsSource, out.AuthorityTasks)
+	fmt.Fprintf(os.Stdout, "shadow plan_source=%s plan_path=%s plan_digest=%s\n",
+		out.PlanSource, out.PlanPath, out.PlanDigest)
 	if out.Plan != nil {
 		fmt.Fprintf(os.Stdout, "shadow plan: created_at=%s cutover_at=%s delete_at=%s (<=24h)\n",
 			time.UnixMilli(out.Plan.CreatedAt).UTC().Format(time.RFC3339),
