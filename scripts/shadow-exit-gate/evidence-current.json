@@ -1,0 +1,5 @@
+{"now":"2026-12-25T03:05:00+08:00","items":{
+ "trunk":{"verdict":"FAIL","handle":"shadow-exit-1800-20261224.md#2 admin POST /v1/land不在beta/main","owner":"主会话裁决入口","next_deadline":"2026-12-25T12:00:00+08:00"},
+ "branch-delete":{"verdict":"UNKNOWN","handle":"8516真删130/130 PASS,常驻enforce env UNKNOWN"},
+ "channel-health":{"verdict":"UNKNOWN","handle":"router真拒绝PASS,生产真行UNKNOWN"},
+ "instabox":{"verdict":"UNKNOWN"},"routing":{"verdict":"UNKNOWN"},"dash-db":{"verdict":"UNKNOWN"}}}
