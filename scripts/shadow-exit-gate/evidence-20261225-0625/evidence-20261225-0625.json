@@ -1,0 +1,41 @@
+{
+ "items": {
+  "branch-delete": {
+   "handle": "8516 merged-only真删130/130+ls-remote复核已删现=0 PASS;常驻enforce env现网未回读 UNKNOWN",
+   "next_deadline": "2026-12-25T12:00:00+08:00",
+   "owner": "主会话(单路SSH回读GATE/TRUE env,需翻则同单翻转+canary)",
+   "verdict": "UNKNOWN"
+  },
+  "channel-health": {
+   "handle": "router真拒绝代码消费PASS;生产timer/state/最近15min decision真行无证据 UNKNOWN",
+   "next_deadline": "2026-12-25T12:00:00+08:00",
+   "owner": "主会话(单路SSH deploy-ensure+真行回读)",
+   "verdict": "UNKNOWN"
+  },
+  "dash-db": {
+   "handle": "dash transcripts接线已部署sha-1be0cdc挂载/env实证,status真行401未证;db_read_shadow applied=false diff未收敛 UNKNOWN",
+   "next_deadline": "2026-12-25T18:00:00+08:00",
+   "owner": "U1 dash侧聊(applied=true+diff收敛+per-pool对账)",
+   "verdict": "UNKNOWN"
+  },
+  "instabox": {
+   "handle": "canary前置包3aa309a2判定器6/6;调度shadow部署PASS(04:28判定包);provider合入/cred probe/真session UNKNOWN;二值判定器e93f99d2当前FAIL关闭非终局缺五项(05:37)",
+   "next_deadline": "2026-12-25T12:00:00+08:00",
+   "owner": "主会话(cred认领,截止12:00;逾期canary不启动)",
+   "verdict": "UNKNOWN"
+  },
+  "routing": {
+   "handle": "routing/channel/temp-key合beta部署,本地包12/12;生产sched dynamic_pools写入与DYN-APPLIED真行未证 UNKNOWN(02:56 R4对账)",
+   "next_deadline": "2026-12-25T18:00:00+08:00",
+   "owner": "主会话/§2.2侧聊(写dynamic_pools=[colab]+decision真行回读)",
+   "verdict": "UNKNOWN"
+  },
+  "trunk": {
+   "handle": "trunk admin-land已合beta 10f37c3b(02:52账实裁决,routingtrunk合包);启用真行未达成,无生产一班trunk合入实证,入口裁决未出",
+   "next_deadline": "2026-12-25T12:00:00+08:00",
+   "owner": "主会话裁决入口(admin-land接线或CLI为正式入口二选一)",
+   "verdict": "FAIL"
+  }
+ },
+ "now": "2026-12-25T06:25:00+08:00"
+}
