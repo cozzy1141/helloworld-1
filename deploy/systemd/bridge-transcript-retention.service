@@ -5,6 +5,17 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# Docs install via systemctl --user link; cron twin deploy/cron/bridge-transcript-retention.cron uses absolute /home/collin paths (choose one scheduler).
 # 转录保留治理（docs/transcript-retention.md）。默认 dry-run：只报
 # would-compress / delete-candidate 候选清单，零写入。
 # 启用压缩须人工审过至少一轮 dry-run 输出后，在此 ExecStart 尾部
