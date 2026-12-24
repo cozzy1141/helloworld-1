@@ -10,7 +10,7 @@
   - `fix/warm-pool-20261224` @ `1b08251f1436e64f5a2d9824377abd49c3621f01`（D-8574 结算）
 - A/C 未结算，不合。
 - 合并提交：`49e22af...`（public）+ `f7f668b87a33b992836b8930bcd80e2e3d8500e4`（warm，最终 merge 头）
-- 新 beta 头：`f7f668b87a33b992836b8930bcd80e2e3d8500e4`
+- 新 beta 头：`4fe4646c07825f3ea45544e640277bccebb26b41`
 
 ## 0. Gate0 / 仓绑定 / 取数
 
@@ -115,9 +115,9 @@ git merge-base --is-ancestor 1b08251f1436e64f5a2d9824377abd49c3621f01 HEAD  # rc
 
 - merge 分支因远端 ref_allow 限制未单独推送；已将 merge 结果合入 beta。
 - 命令：`cd /tmp/colab-merge-pool31-20261224 && git push origin HEAD:refs/heads/beta`
-- 结果原文：`65417de..f7f668b  HEAD -> beta`
+- 结果原文：`65417de..f7f668b  HEAD -> beta`（首轮）；`f7f668b..4fe4646  HEAD -> beta`（结算报告提交）
 - 退出码：`rc=0`
-- 回读：`git ls-remote origin refs/heads/beta` = `f7f668b87a33b992836b8930bcd80e2e3d8500e4`
+- 回读：`git ls-remote origin refs/heads/beta` = `4fe4646c07825f3ea45544e640277bccebb26b41`
 
 ## 7. 登记面
 
