@@ -210,13 +210,16 @@ type ModelSuggestion struct {
 // are recorded so the two can be reconciled. Shadow mode leaves the enforced
 // target untouched.
 type Decision struct {
-	TickID         string            `json:"tick_id"`
-	AtMS           int64             `json:"at_ms"`
-	Mode           string            `json:"mode"`
-	OldTarget      int               `json:"old_target"`
-	Desired        int               `json:"desired"`
-	Clamped        int               `json:"clamped"`
-	Applied        bool              `json:"applied"`
+	TickID    string `json:"tick_id"`
+	AtMS      int64  `json:"at_ms"`
+	Mode      string `json:"mode"`
+	OldTarget int    `json:"old_target"`
+	Desired   int    `json:"desired"`
+	Clamped   int    `json:"clamped"`
+	Applied   bool   `json:"applied"`
+	// AppliedTarget is the slot_desired really written to lanequeue
+	// (clamped minus the canary reserve); 0 in shadow or on apply failure.
+	AppliedTarget  int               `json:"applied_target,omitempty"`
 	Action         string            `json:"action"`
 	ReasonCodes    []string          `json:"reason_codes"`
 	Breaker        BreakerState      `json:"breaker"`

@@ -28,6 +28,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/backendname"
 	"github.com/stickland1101/bridge/internal/client"
+	"github.com/stickland1101/bridge/internal/execcap"
 	"github.com/stickland1101/bridge/internal/executor"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -52,6 +53,10 @@ type Options struct {
 	RemoteOnly bool
 	// AdapterPath 是远端 adapter 路径；非空时走 router 的 allowed-roots 检查。
 	AdapterPath string
+	// Require 是任务能力需求（os/arch/shell/path_style）：已知不匹配的
+	// 执行端被拒（如需 posix shell/路径的任务不落 Windows 端，反之亦然）；
+	// 全空时回落 BRIDGE_REQUIRE_* 环境变量。旧端不报=unknown 兼容放行。
+	Require execcap.Capability
 	// Routing 是分流策略（sched.json 的 routing 段）；nil 等价于零值
 	//（priority、无 Order，行为与改动前完全一致）。
 	Routing *sched.RoutingPolicy
@@ -351,8 +356,9 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 		}
 		rows = rt.All(ctx)
 	}
+	reqCap := execcap.ResolveRequirement(opts.Require)
 	req := router.Request{NeedSession: opts.NeedSession, Agent: opts.Agent, EstMB: opts.EstMB,
-		NeedRemote: opts.RemoteOnly, Routing: opts.Routing, AdapterPath: opts.AdapterPath}
+		NeedRemote: opts.RemoteOnly, Routing: opts.Routing, AdapterPath: opts.AdapterPath, Require: reqCap}
 	now := opts.now()
 	// 一次 Choose 每类 leased-runtime 只做一次池准入（ROOTFIX-L3FIX2）：
 	// backends.json 里可以有 7 行 colab kind，改动前每行都各算一次池准入、
@@ -434,6 +440,10 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 				}
 				continue
 			}
+		}
+		if ok, reason := execcap.Match(b.EffectiveCapability(h), reqCap); !ok {
+			reject(b.Name, reason, sched.WaitReasonAgentUnsupported)
+			continue
 		}
 		if opts.ObserveTarget != nil && !row.OK {
 			t := Target{Backend: b, Health: h}
@@ -1260,6 +1270,10 @@ func leasedPoolTarget(ctx context.Context, rt *router.Router, mgr *sched.Manager
 			opts.ObserveTarget(t)
 		}
 		if !pr.h.OK {
+			continue
+		}
+		if ok, reason := execcap.Match(b.EffectiveCapability(pr.h), req.Require); !ok {
+			rejects = append(rejects, pr.lease.Backend+": "+reason)
 			continue
 		}
 		if !rt.ResourceFits(pr.h, req) {

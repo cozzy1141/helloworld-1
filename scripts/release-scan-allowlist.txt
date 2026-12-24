@@ -1,0 +1,21 @@
+# Auto-generated baseline allowlist for bridge binary scan.
+/home/bridge/.config/colab-lab-executorrelay
+/home/bridge/.config/git/credentialsCRED-SPAWN-AUDIT
+/home/collin/.local/state/bridge/home/bridge/.local/state/bridgelanequeue:
+/work/bridge
+/work/bridge/work/newapiacp_set_modekaggle-probe]
+http://127.0.0.1:%d
+http://127.0.0.1:%d/v1/health
+http://127.0.0.1:%d/v1/tunnel/register;
+http://127.0.0.1:3080/apiprompt
+http://127.0.0.1:3080?.is_acp_adapter===!0bufio:
+http://127.0.0.1:3080]
+http://127.0.0.1:relay
+https://code.stickland.top/v1/credcred-lease:
+https://code.stickland.topBRIDGE_ENROLL_DOCKER_IMAGE
+https://code.stickland.topreconcile-lanes:
+https://gptload.stickland.top/v1agents:
+https://gptload.stickland.top{
+ws://relay:8780/v1/tunnel/register
+wss://code.stickland.toptoken
+wss://relay:8780/v1/tunnel/register

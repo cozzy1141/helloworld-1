@@ -11,7 +11,11 @@
 #
 # 未核实（迁移时未实测，按 GitHub 行为做近似，不要当成已证实）：
 #   - PR 事件检出源分支还是合并结果：CNB 文档描述 pull_request 为预合并结果，但本迁移未实测核实。
-#   - lock 精确语义：用 CNB pipeline lock + cancel-in-progress 近似 GitHub concurrency，未核实等价。
+#   - lock 语义（2026-12-24 核 CNB 官方 Grammar Manual）：wait=false 时 lock 被占不等待；
+#     cancel-in-progress=true 终止占锁或等待中的流水线（官方示例「PR 停掉上一条」只写此项，
+#     即新流水线终止旧的自己跑）；cancel-in-wait=true 只终止等待中的流水线。
+#     main docker 故用 wait=true + cancel-in-wait=true + cancel-in-progress=false：
+#     在跑的跑完、排队只留最新一班，避免被取消的那班镜像永久缺失且无重触发。
 #   - 从 CNB Runner 向 ghcr.io/stickland1101/* 推镜像是否可行：依赖 GHCR_PAT 与网络策略，未核实。
 
 # ---------------------------------------------------------------------------
@@ -27,6 +31,11 @@ main:
         - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
       # CNB 官方：runner.cpus 是 Pipeline 级字段；未配置时由节点默认分配（实测 8 核）。
       # P0：2 核提到 8 核（内存 = CPU x 2 GiB，即 16 GiB），减少多目标构建排队/编译耗时。
+      # 核时账（2026-12-24，数值待用户/主会话裁决，本包不擅自改）：单班约 7min x 8 核
+      # ≈ 0.93 核时，PR build-only 同量级另计；社区版免费 160 核时/月/顶级组织（四仓共享），
+      # 超额须绑腾讯云预算提升上限，否则禁止启动新流水线。当前发车频率下绑预算是前提；
+      # 降 cpus 8->2 省 75% 核时但墙钟变长，是否降核与绑预算二选一/并行待裁决。
+      # 发车检查须含：组织用量管理构建-CPU 已用/上限 + 本班预估核时。
       runner:
         cpus: 8
       # CNB 官方：非新建分支的 push 支持 ifModify（对比 before/after）。
@@ -50,8 +59,11 @@ main:
         key: docker-${CNB_EVENT}-${CNB_BRANCH}
         expires: 3600
         timeout: 3600
-        wait: false
-        cancel-in-progress: true
+        # 排队等锁（旧 wait=false+cancel 双开：同 key 并发必死一条且无重试，镜像永久缺失）。
+        wait: true
+        # 不杀在跑的：cancel-in-progress=true 会终止占锁流水线，与排队语义冲突，故关。
+        cancel-in-progress: false
+        # 排队只留最新：新班到达时终止更早的等待班，在跑班不受影响。
         cancel-in-wait: true
       stages:
         - name: build and push relay/control to GHCR (executor stage only)
@@ -607,6 +619,129 @@ $:
             echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
             oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/acp-remote:${SHORT7}" \
               acp-remote.tar.gz acp-remote.sha256
+  web_trigger_linux_release_build:
+    - name: linux-release-build-manual-web
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: require BRIDGE_RELEASE_PAT (fail-closed)
+          timeout: 5m
+          script: |
+            set -eu
+            if [ -z "${BRIDGE_RELEASE_PAT:-}" ]; then
+              echo "ERROR: BRIDGE_RELEASE_PAT is not set" >&2
+              exit 1
+            fi
+        - name: build linux/amd64 standalone binary
+          timeout: 30m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="sha-${SHORT7}"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -trimpath -ldflags "-s -w" -o bridge-linux-amd64 ./cmd/bridge
+            sha256sum bridge-linux-amd64
+        - name: scan binary (fail-closed)
+          timeout: 10m
+          script: |
+            set -eu
+            python3 scripts/scan_release_binary.py bridge-linux-amd64 --allowlist scripts/release-scan-allowlist.txt
+        - name: dry-run publish (no real upload in lane)
+          timeout: 10m
+          script: |
+            set -eu
+            DRY_RUN=1 bash scripts/release-public-asset.sh
+
+  # main docker 手动重触发（2026-12-24 结构修复）：push 触发丢失/被取消/额度拒启后，
+  # 额度恢复或问题排除后对 main 分支 api_trigger 本事件原样重跑双镜像构建推送；
+  # 只应在 main 分支触发（脚本按 CNB_COMMIT_SHORT 打 sha-<7位> 与 latest）。
+  # 定义复用上方 docker-images-main-push（同 imports/runner/services/stages 脚本），
+  # 仅去 ifModify、改名、lock key 写死为 main push 同锁。改 main docker 脚本须同步此处。
+  api_trigger_docker_main:
+    - name: docker-images-main-manual-api
+      imports:
+        - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+      # CNB 官方：runner.cpus 是 Pipeline 级字段；未配置时由节点默认分配（实测 8 核）。
+      # P0：2 核提到 8 核（内存 = CPU x 2 GiB，即 16 GiB），减少多目标构建排队/编译耗时。
+      # 核时账（2026-12-24，数值待用户/主会话裁决，本包不擅自改）：单班约 7min x 8 核
+      # ≈ 0.93 核时，PR build-only 同量级另计；社区版免费 160 核时/月/顶级组织（四仓共享），
+      # 超额须绑腾讯云预算提升上限，否则禁止启动新流水线。当前发车频率下绑预算是前提；
+      # 降 cpus 8->2 省 75% 核时但墙钟变长，是否降核与绑预算二选一/并行待裁决。
+      # 发车检查须含：组织用量管理构建-CPU 已用/上限 + 本班预估核时。
+      runner:
+        cpus: 8
+      # 手动重触发不设 ifModify：触发丢失/额度恢复后须能对同一 main 提交原样重跑。
+      services:
+        - docker
+      docker:
+        image: docker:27-cli
+      lock:
+        key: docker-push-main  # 与 main push 同锁排队，防并发推 latest/buildcache
+        expires: 3600
+        timeout: 3600
+        # 排队等锁（旧 wait=false+cancel 双开：同 key 并发必死一条且无重试，镜像永久缺失）。
+        wait: true
+        # 不杀在跑的：cancel-in-progress=true 会终止占锁流水线，与排队语义冲突，故关。
+        cancel-in-progress: false
+        # 排队只留最新：新班到达时终止更早的等待班，在跑班不受影响。
+        cancel-in-wait: true
+      stages:
+        - name: build and push relay/control to GHCR (executor stage only)
+          timeout: 90m
+          script: |
+            set -eu
+            ts() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+            echo "[$(ts)] stage=main-docker begin sha=${CNB_COMMIT_SHORT:-unknown}"
+            # CNB_COMMIT_SHORT 是 8 位；服务器拉取使用 7 位，必须截断。
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="$SHORT7"
+            echo "$GHCR_PAT" | docker login ghcr.io -u stickland1101 --password-stdin
+            FAILED_TARGETS=""
+            # executor 只作为 Dockerfile stage 供 control COPY acp-bun，不再单独构建/推送。
+            for target in control relay; do
+              echo "[$(ts)] target=${target} begin"
+              IMAGE="ghcr.io/stickland1101/bridge-${target}"
+              EXTRA_TAG=""
+              # control/relay 共享 Go 构建缓存：control 只读缓存，最后一个目标 relay 写缓存。
+              # 缓存固定在公开的 bridge-control 包（PR cache-from 无需登录；GHCR_PAT
+              # 已随该镜像推送证明可写），不依赖单独的 bridge:buildcache 包。
+              CACHE_TO=""
+              case "$target" in
+                relay) CACHE_TO="--cache-to type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache,mode=max" ;;
+              esac
+              if [ "${CNB_IS_TAG:-}" = "true" ]; then
+                VERSION=$(printf '%s' "$CNB_BRANCH" | sed 's/^v//')
+                EXTRA_TAG="--tag ${IMAGE}:${VERSION}"
+              fi
+              # `if` 条件里的命令不受 set -e 影响：单个 target 失败也继续构建其余目标。
+              if docker buildx build \
+                --progress=plain \
+                --provenance=false \
+                --file deploy/docker/Dockerfile \
+                --target "$target" \
+                --build-arg "VERSION=${VERSION}" \
+                --tag "${IMAGE}:latest" \
+                --tag "${IMAGE}:sha-${SHORT7}" \
+                ${EXTRA_TAG} \
+                --cache-from "type=registry,ref=ghcr.io/stickland1101/bridge-control:buildcache" \
+                ${CACHE_TO} \
+                --push \
+                . ; then
+                echo "[$(ts)] target=${target} end status=OK"
+              else
+                echo "[$(ts)] target=${target} end status=FAILED"
+                FAILED_TARGETS="${FAILED_TARGETS} ${target}"
+              fi
+            done
+            if [ -n "${FAILED_TARGETS}" ]; then
+              echo "[$(ts)] stage=main-docker end status=FAILED targets:${FAILED_TARGETS}"
+              exit 1
+            fi
+            echo "[$(ts)] stage=main-docker end status=OK"
+
 "fix/piacp-pin-align-20261206":
   push:
     - name: piacp-pin-align-gate-base

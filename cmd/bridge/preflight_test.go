@@ -49,7 +49,8 @@ func TestWarnWindowsAgentPrereqs(t *testing.T) {
 	}
 	var logs []string
 	warnWindowsAgentPrereqs(look, func(f string, a ...any) { logs = append(logs, fmt.Sprintf(f, a...)) })
-	if len(logs) != 1 || !strings.Contains(logs[0], "WINDOWS-AGENT-PREREQ missing pi") {
-		t.Fatalf("应只报 pi 缺失: %v", logs)
+	if len(logs) != 2 || !strings.Contains(logs[0], "WINDOWS-AGENT-PREREQ missing pi") ||
+		!strings.Contains(logs[1], "WINDOWS-AGENT-PREREQ missing python") {
+		t.Fatalf("应报 pi 与 python 缺失（wrapper 依赖）: %v", logs)
 	}
 }

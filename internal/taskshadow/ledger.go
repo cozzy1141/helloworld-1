@@ -17,6 +17,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const (
+	PlanSourcePlanFile             = "plan_file"
+	PlanSourceAuthoritySelf        = "authority_self"
+	PlanSourceAuthoritySelfBlocker = "plan_source=authority_self"
+)
+
 // Ledger is the observation side of the shadow: an isolated SQLite file with
 // an append-only observation journal, an append-only retraction journal and
 // exit receipts.  It never contains or writes the authority tables.
@@ -79,7 +85,10 @@ CREATE TABLE IF NOT EXISTS shadow_receipts (
 	state_mismatch INTEGER NOT NULL,
 	stale INTEGER NOT NULL,
 	unknown INTEGER NOT NULL,
-	authority_digest TEXT NOT NULL
+	authority_digest TEXT NOT NULL,
+	plan_source TEXT NOT NULL DEFAULT '',
+	plan_path TEXT NOT NULL DEFAULT '',
+	plan_digest TEXT NOT NULL DEFAULT ''
 );
 CREATE TRIGGER IF NOT EXISTS shadow_receipts_no_update BEFORE UPDATE ON shadow_receipts
 BEGIN SELECT RAISE(ABORT, 'shadow_receipts is append-only'); END;
@@ -519,17 +528,32 @@ type Receipt struct {
 	Stale           int    `json:"stale"`
 	Unknown         int    `json:"unknown"`
 	AuthorityDigest string `json:"authority_digest"`
+	PlanSource      string `json:"plan_source"`
+	PlanPath        string `json:"plan_path"`
+	PlanDigest      string `json:"plan_digest"`
 }
 
 // RecordReceipt appends one exit decision.  Blocked decisions are recorded
 // too: the audit trail must show why shadow could not exit.
 func (l *Ledger) RecordReceipt(ctx context.Context, rep Report, dec ExitDecision, authorityDigest string) (int64, error) {
+	return l.RecordReceiptWithPlan(ctx, rep, dec, authorityDigest, PlanSource{})
+}
+
+type PlanSource struct {
+	Source string
+	Path   string
+	Digest string
+}
+
+func (l *Ledger) RecordReceiptWithPlan(ctx context.Context, rep Report, dec ExitDecision, authorityDigest string, plan PlanSource) (int64, error) {
 	res, err := l.db.ExecContext(ctx, `INSERT INTO shadow_receipts(
 		decided_at,owner,cutover_at,delete_at,can_exit,reason,
-		plan_records,db_records,match,only_in_plan,only_in_db,state_mismatch,stale,unknown,authority_digest)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		plan_records,db_records,match,only_in_plan,only_in_db,state_mismatch,stale,unknown,authority_digest,
+		plan_source,plan_path,plan_digest)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		dec.DecidedAt, dec.Owner, dec.CutoverAt, dec.DeleteAt, boolInt(dec.CanExit), dec.Reason,
-		rep.PlanRecords, rep.DBRecords, rep.Match, rep.OnlyInPlan, rep.OnlyInDB, rep.StateMismatch, rep.Stale, rep.Unknown, authorityDigest)
+		rep.PlanRecords, rep.DBRecords, rep.Match, rep.OnlyInPlan, rep.OnlyInDB, rep.StateMismatch, rep.Stale, rep.Unknown, authorityDigest,
+		plan.Source, plan.Path, plan.Digest)
 	if err != nil {
 		return 0, fmt.Errorf("taskshadow: record exit receipt: %w", err)
 	}
@@ -548,10 +572,12 @@ func (l *Ledger) LatestReceipt(ctx context.Context) (Receipt, bool, error) {
 	var r Receipt
 	var canExit int
 	err := l.db.QueryRowContext(ctx, `SELECT receipt_id,decided_at,owner,cutover_at,delete_at,can_exit,reason,
-		plan_records,db_records,match,only_in_plan,only_in_db,state_mismatch,stale,unknown,authority_digest
+		plan_records,db_records,match,only_in_plan,only_in_db,state_mismatch,stale,unknown,authority_digest,
+		plan_source,plan_path,plan_digest
 		FROM shadow_receipts ORDER BY receipt_id DESC LIMIT 1`).Scan(
 		&r.ReceiptID, &r.DecidedAt, &r.Owner, &r.CutoverAt, &r.DeleteAt, &canExit, &r.Reason,
-		&r.PlanRecords, &r.DBRecords, &r.Match, &r.OnlyInPlan, &r.OnlyInDB, &r.StateMismatch, &r.Stale, &r.Unknown, &r.AuthorityDigest)
+		&r.PlanRecords, &r.DBRecords, &r.Match, &r.OnlyInPlan, &r.OnlyInDB, &r.StateMismatch, &r.Stale, &r.Unknown, &r.AuthorityDigest,
+		&r.PlanSource, &r.PlanPath, &r.PlanDigest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Receipt{}, false, nil
 	}

@@ -150,6 +150,24 @@ func (s *Store) SetSlotPolicy(ctx context.Context, p SlotPolicy) (SlotPolicy, er
 	return applied, nil
 }
 
+// ApplyDynconcTarget is the dynconc enforce-mode write: it sets the runtime
+// Desired (the Effective limit Engine.Tick enforces), the explicit measured
+// HardMax (0 = unlimited) and the watermark, preserving the nominal Target.
+// It goes through SetSlotPolicy so every applied change is audit-logged.
+// Lowering Desired never kills active work; Engine simply stops claiming.
+func (s *Store) ApplyDynconcTarget(ctx context.Context, desired, hardMax, watermark int) (SlotPolicy, error) {
+	cur, err := s.SlotPolicy(ctx)
+	if err != nil {
+		return SlotPolicy{}, err
+	}
+	cur.Desired = desired
+	cur.HardMax = hardMax
+	if watermark > 0 {
+		cur.Min = watermark
+	}
+	return s.SetSlotPolicy(ctx, cur)
+}
+
 // SlotPolicy reads the persisted slot policy, returning the guarded v2 default
 // when the queue has not stored one yet.
 func (s *Store) SlotPolicy(ctx context.Context) (SlotPolicy, error) {

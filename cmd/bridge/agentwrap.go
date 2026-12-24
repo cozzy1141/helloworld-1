@@ -15,13 +15,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/placement"
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -489,12 +489,16 @@ func runClaudeLocal(logf *logger, bin string, args []string, env []string) int {
 	}
 	procutil.AttachJob(cmd)
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
+	stop := platform.Notify(sigCh)
+	defer stop()
 	go func() {
 		for sig := range sigCh {
-			if s, ok := sig.(syscall.Signal); ok {
-				_ = procutil.SignalChild(cmd.Process.Pid, !interactive, s)
+			// Map the delivered os.Signal back to the platform enum; never
+			// assume POSIX signal numbers/names exist on this OS.
+			for _, ps := range []platform.Signal{platform.SignalTerm, platform.SignalInt, platform.SignalHup} {
+				if osSig, err := ps.OS(); err == nil && osSig == sig {
+					_ = platform.Current().Process().Signal(cmd.Process.Pid, ps, !interactive)
+				}
 			}
 		}
 	}()

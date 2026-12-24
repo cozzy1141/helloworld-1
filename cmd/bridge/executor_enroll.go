@@ -23,12 +23,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/platform"
 )
 
 type enrollRedeemResponse struct {
@@ -306,10 +306,10 @@ func enrollServeArgs(res enrollRedeemResponse) []string {
 	if len(res.Roots) > 0 {
 		roots = strings.Join(res.Roots, ",")
 	}
-	// Windows 的 child-home 必须在某个 root 下（默认 C:\work\.home）；
-	// Unix 保持既有 /work/.home，避免改变已部署 Linux 执行端的行为。
+	// Windows/macOS 的 child-home 必须在某个 root 下（C:\work\.home /
+	// ~/work/.home）；Linux 租约/容器保持既有 /work/.home 契约。
 	childHome := "/work/.home"
-	if runtime.GOOS == "windows" {
+	if platform.Current().Info().OS != platform.OSLinux {
 		childHome = defaultChildHomeFlag()
 		if len(res.Roots) > 0 {
 			childHome = filepath.Join(res.Roots[0], ".home")

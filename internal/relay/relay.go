@@ -30,6 +30,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/stickland1101/bridge/internal/auth"
+	"github.com/stickland1101/bridge/internal/blobcaswire"
 	"github.com/stickland1101/bridge/internal/metrics"
 	"github.com/stickland1101/bridge/internal/relayzstd"
 	"github.com/stickland1101/bridge/internal/tunnel"
@@ -100,6 +101,9 @@ type Config struct {
 	// 压缩收益，不改线）/on（与支持的执行端协商后压缩）。空值读环境变量
 	// BRIDGE_RELAY_ZSTD。landing != deploy != enable：合并代码不等于开启。
 	ZstdMode string
+	// BlobCAS 可选：ACP payload $blob have/want 接线（默认 nil=恒内联，
+	// 零线变）。由 BRIDGE_BLOB_CAS 门控构造后注入，见 blobcas.go。
+	BlobCAS *blobcaswire.Wire
 	// ZstdLevel 是 zstd 压缩级别；<=0 读 BRIDGE_RELAY_ZSTD_LEVEL 或默认 3。
 	ZstdLevel int
 	// ZstdPlainBelow 是首写明文阈值：某方向第一次写小于它就不加帧头、

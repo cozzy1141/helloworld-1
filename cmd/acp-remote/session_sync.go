@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/blobcaswire"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/sched"
 	"github.com/stickland1101/bridge/internal/sessionclient"
@@ -174,6 +175,14 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 		}
 		maxTool, maxSource := transcriptToolMax()
 		breaker, breakerSource := transcriptToolBreaker()
+		// blob-cas 转录接线（BRIDGE_BLOB_CAS 默认 off；shadow/on 无 root
+		// 时 FromEnv 报错——记日志并保持关闭，绝不静默抽到未知目录）。
+		if bw, berr := blobcaswire.FromEnv(nil); berr != nil {
+			r.logf("BLOB-CAS-CONFIG-ERR sid=%s err=%v (wiring stays off)", sid, berr)
+		} else if bw.Mode() != blobcaswire.Off || bw.Root() != "" {
+			puller.BlobCAS = bw
+			r.logf("BLOB-CAS-WIRE sid=%s mode=%s root=%s", sid, bw.Mode(), bw.Root())
+		}
 		puller.Truncate = &transcriptz.TruncateConfig{
 			MaxBytes: maxTool, MaxBytesSource: maxSource, ReviewAtBytes: int64(maxTool),
 			BreakerBytes: breaker, BreakerSource: breakerSource,

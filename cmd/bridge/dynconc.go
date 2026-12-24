@@ -14,6 +14,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dynconc"
+	"github.com/stickland1101/bridge/internal/lanequeue"
 )
 
 // cmdDynconc is the shadow dynamic-concurrency controller surface.
@@ -24,7 +25,10 @@ import (
 //	bridge dynconc serve   [-db PATH] [-interval 30s] [-once] [paths...]
 //	bridge dynconc demo    [-dir DIR] [-json]
 //
-// Every mode is observation-only: it never dispatches, grants or kills a lane.
+// Default policy is shadow (observation-only: never dispatches, grants or
+// kills a lane, never writes the queue). With policy applied=true a tick
+// really writes clamped-canary_reserve to the lanequeue slot policy that
+// Engine.Tick enforces; that is the dynamic-concurrency cutover switch.
 func cmdDynconc(args []string) {
 	if len(args) == 0 {
 		dynconcUsage()
@@ -58,7 +62,8 @@ func dynconcUsage() {
   bridge dynconc serve   [-db PATH] [-interval 30s] [-once] [paths...]
   bridge dynconc demo    [-dir DIR] [-json]
 
-shadow 模式：只记录 desired/clamped 与理由码，不派发、不杀 lane、不改队列槽位。
+默认 shadow：只记录 desired/clamped 与理由码，不派发、不杀 lane、不改队列槽位。
+policy -set applied=true 后 tick 真写 lanequeue slot_desired=clamped-canary(1)，派发侧按新限动作；-set applied=false 回 shadow，-set escape=true 恒回 13。
 基线 13；hard_max/user_max=0 表示不限，正数才是显式实测硬限。
 8 是低水位告警，不是地板；繁重且资源有余量时可以超过 13、18。
 `)
@@ -130,6 +135,36 @@ func dynconcCollector(db *bridgedb.Store, f *dynconcFlags) *dynconc.Collector {
 	}
 }
 
+// dynconcSlotApplier adapts the lanequeue store to dynconc's consumer seam.
+type dynconcSlotApplier struct{ store *lanequeue.Store }
+
+func (a dynconcSlotApplier) ApplySlotTarget(ctx context.Context, target, hardMax, watermark int, _ dynconc.Decision) error {
+	_, err := a.store.ApplyDynconcTarget(ctx, target, hardMax, watermark)
+	return err
+}
+
+// dynconcWireApplier opens the lanequeue store only when the persisted
+// policy is applied; in shadow the queue DB is never opened or written.
+// laneqPath empty means lanequeue.DefaultPath().
+func dynconcWireApplier(ctx context.Context, db *bridgedb.Store, col *dynconc.Collector, laneqPath string) (func(), error) {
+	pol, err := dynconc.LoadPolicy(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if !pol.Applied {
+		return func() {}, nil
+	}
+	if laneqPath == "" {
+		laneqPath = lanequeue.DefaultPath()
+	}
+	store, err := lanequeue.Open(lanequeue.Options{Path: laneqPath})
+	if err != nil {
+		return nil, fmt.Errorf("open lane queue %s for applied dynconc: %w", laneqPath, err)
+	}
+	col.Applier = dynconcSlotApplier{store: store}
+	return func() { _ = store.Close() }, nil
+}
+
 func dynconcTick(args []string) {
 	fs, f := newDynconcFlags("dynconc tick")
 	_ = fs.Parse(args)
@@ -139,7 +174,14 @@ func dynconcTick(args []string) {
 		os.Exit(1)
 	}
 	defer db.Close()
-	dec, obs, pol, err := dynconc.RunTick(context.Background(), db, dynconcCollector(db, f))
+	col := dynconcCollector(db, f)
+	closeApplier, err := dynconcWireApplier(context.Background(), db, col, f.laneq)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge dynconc tick: %v\n", err)
+		os.Exit(1)
+	}
+	defer closeApplier()
+	dec, obs, pol, err := dynconc.RunTick(context.Background(), db, col)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "bridge dynconc tick: %v\n", err)
 		os.Exit(1)
@@ -199,8 +241,8 @@ func dynconcStatus(args []string) {
 	if pol.HasUpper() {
 		capText = fmt.Sprint(pol.Upper())
 	}
-	fmt.Printf("dynconc: %s\npolicy revision=%d baseline=%d watermark=%d cap=%s escape=%v shadow=%v queue_truth=%s\n",
-		f.db, pol.Revision, pol.Baseline, pol.Watermark(), capText, pol.Escape, pol.Shadow, pol.QueueTruth)
+	fmt.Printf("dynconc: %s\npolicy revision=%d baseline=%d watermark=%d cap=%s escape=%v shadow=%v applied=%v queue_truth=%s\n",
+		f.db, pol.Revision, pol.Baseline, pol.Watermark(), capText, pol.Escape, pol.Shadow, pol.Applied, pol.QueueTruth)
 	fmt.Printf("state target=%d breaker=%s level=%d until=%s\n", st.Target, st.Breaker.State,
 		st.Breaker.Level, dynconcFmtMS(st.Breaker.UntilMS))
 	if len(ticks) == 0 {
@@ -274,8 +316,8 @@ func dynconcPolicy(args []string) {
 	if pol.HasUpper() {
 		capText = fmt.Sprint(pol.Upper())
 	}
-	fmt.Printf("dynconc policy saved revision=%d baseline=%d watermark=%d cap=%s escape=%v shadow=%v\n",
-		pol.Revision, pol.Baseline, pol.Watermark(), capText, pol.Escape, pol.Shadow)
+	fmt.Printf("dynconc policy saved revision=%d baseline=%d watermark=%d cap=%s escape=%v shadow=%v applied=%v\n",
+		pol.Revision, pol.Baseline, pol.Watermark(), capText, pol.Escape, pol.Shadow, pol.Applied)
 }
 
 func dynconcServe(args []string) {
@@ -291,18 +333,28 @@ func dynconcServe(args []string) {
 	defer stop()
 	col := dynconcCollector(db, f)
 	for {
-		dec, obs, pol, err := dynconc.RunTick(ctx, db, col)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "bridge dynconc serve: %v\n", err)
+		closeApplier, werr := dynconcWireApplier(ctx, db, col, f.laneq)
+		if werr != nil {
+			fmt.Fprintf(os.Stderr, "bridge dynconc serve: %v\n", werr)
 			if f.once {
 				os.Exit(1)
 			}
-		} else if f.jsonOut {
-			writeJSON(os.Stdout, map[string]any{"policy": pol, "observation": obs, "decision": dec})
 		} else {
-			fmt.Printf("%s shadow old=%d desired=%d clamped=%d reasons=%s\n",
-				time.UnixMilli(dec.AtMS).Format(time.RFC3339), dec.OldTarget, dec.Desired,
-				dec.Clamped, strings.Join(dec.ReasonCodes, ","))
+			dec, obs, pol, err := dynconc.RunTick(ctx, db, col)
+			closeApplier()
+			col.Applier = nil
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bridge dynconc serve: %v\n", err)
+				if f.once {
+					os.Exit(1)
+				}
+			} else if f.jsonOut {
+				writeJSON(os.Stdout, map[string]any{"policy": pol, "observation": obs, "decision": dec})
+			} else {
+				fmt.Printf("%s %s old=%d desired=%d clamped=%d applied=%v target=%d reasons=%s\n",
+					time.UnixMilli(dec.AtMS).Format(time.RFC3339), dec.Mode, dec.OldTarget, dec.Desired,
+					dec.Clamped, dec.Applied, dec.AppliedTarget, strings.Join(dec.ReasonCodes, ","))
+			}
 		}
 		if f.once {
 			return

@@ -127,3 +127,31 @@ func TestLane0428EnsureMCPTunnelMissingSecretLegacy(t *testing.T) {
 		t.Fatalf("未配置密钥保持旧行为：eff=%q err=%v", eff, err)
 	}
 }
+
+// Windows wrapper: Test-Path existence passed while python was absent from
+// the SYSTEM PATH and the .cmd exited at MCP initialize (unicom
+// mcp_tunnel failures=42). Verify must execute --self-check and fail
+// closed with the python hint; the .cmd launcher must try py -3 fallback.
+func TestWindowsMCPWrapperSelfCheckGate(t *testing.T) {
+	var installScript string
+	exec := func(_ context.Context, req client.ExecReq, _ func(client.Event)) (int, error) {
+		joined := strings.Join(req.Argv, " ")
+		if strings.Contains(joined, "WriteAllBytes") {
+			installScript = joined
+			return 0, nil
+		}
+		if strings.Contains(joined, "--self-check") {
+			return 9009, nil // python/py not found, as on unicom-win
+		}
+		return 0, nil
+	}
+	err := installVerifiedWindowsMCPWrapper(context.Background(), exec, `C:\work\.bridge\bin\codeg-mcp.cmd`, false)
+	if err == nil || !strings.Contains(err.Error(), "--self-check") || !strings.Contains(err.Error(), "python") {
+		t.Fatalf("self-check 失败应 fail-closed 并提示 python：%v", err)
+	}
+	for _, want := range []string{"py -3 -u", "exit /b %ERRORLEVEL%", "9009"} {
+		if !strings.Contains(installScript, want) {
+			t.Fatalf(".cmd launcher 缺 %q：%s", want, installScript)
+		}
+	}
+}

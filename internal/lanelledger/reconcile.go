@@ -663,16 +663,16 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		return "gateway_504_429", fmt.Sprintf("upstream gateway interruption stop=%q error=%q status=%d", tail.StopReason, tail.StopError, tail.StopStatus), "", "gateway_504_429"
 	}
 	if tailOK && tail.RepeatedToolCalls >= 3 && !terminal {
-		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), StateStalled, "repetition"
+		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), stalledWantState(state, stopped, opts), "repetition"
 	}
 	if tailOK && tail.Silent && !terminal {
-		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), StateStalled, "silent_length"
+		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), stalledWantState(state, stopped, opts), "silent_length"
 	}
 	if !terminal && stopped >= opts.ZombieAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), StateStalled, "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), stalledWantState(state, stopped, opts), "stall_zombie"
 	}
 	if !terminal && stopped >= opts.StallAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), StateStalled, "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), stalledWantState(state, stopped, opts), "stall_zombie"
 	}
 	if (state == StateSettled || state == StateMerged) && l.SettledAt > 0 && !isDeliveredState(state) {
 		over := nowMS - l.SettledAt
@@ -687,6 +687,27 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		return "terminal", "terminal state", "", ""
 	}
 	return "unknown", "no decisive evidence", "", ""
+}
+
+// stalledWantState maps a "quiet/stopped" classification to the state the
+// reconciler may actually request. blocked->stalled is deliberately illegal
+// (blocked is an explicit failure/operator state, stronger than stalled, and
+// resumable via blocked->running); requesting it every pass appended one
+// illegal_transition row per blocked lane per pass (207 lanes, 1.5M rows in
+// production). So a blocked lane is never demoted to stalled: before the
+// zombie threshold it stays blocked with no transition requested (stop-retry,
+// disposition still persisted by class), and at/after the zombie threshold it
+// goes straight to the terminal abandoned state (blocked->abandoned is legal),
+// matching the stall_zombie disposition=abandon. Legalizing blocked->stalled
+// instead would only park those lanes in a non-terminal state forever.
+func stalledWantState(state string, stopped int64, opts ReconcileOptions) string {
+	if state != StateBlocked {
+		return StateStalled
+	}
+	if stopped >= opts.ZombieAfter.Milliseconds() {
+		return StateAbandoned
+	}
+	return ""
 }
 
 func leaseMigrationTerminal(l Lane) bool {
@@ -776,6 +797,13 @@ func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string
 		return false, nil
 	}
 	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		// The sink rejects tickets without prompt/prompt_ref; enqueueing
+		// one only burns attempts behind a queued-looking row. Fail
+		// visible instead (marker + one event), and let a later pass
+		// enqueue once a prompt_ref appears.
+		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, reason, nowMS)
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_no_ext", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
@@ -845,6 +873,35 @@ func (l *Ledger) lanePromptRef(ctx context.Context, lane Lane) string {
 		return ""
 	}
 	return strings.TrimSpace(ref)
+}
+
+// noteSpawnRequeueBlockedNoPromptRef records, exactly once per lane, that a
+// spawn successor could not be enqueued because prompt_ref resolved empty at
+// every level. The evidence marker dedups the event across reconcile passes;
+// it does not block a later enqueue once a prompt_ref appears.
+func (l *Ledger) noteSpawnRequeueBlockedNoPromptRef(ctx context.Context, lane Lane, reason string, nowMS int64) error {
+	if evidenceString(lane.Evidence, "spawn_requeue_blocked_no_prompt_ref") != "" {
+		return nil
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"spawn_requeue_blocked_no_prompt_ref":       reason,
+			"spawn_requeue_blocked_no_prompt_ref_at_ms": nowMS,
+		})
+		return nil
+	}); err != nil {
+		return err
+	}
+	_, err := l.AppendLaneEvent(ctx, LaneEvent{
+		LaneID: lane.LaneID, Kind: "requeue_blocked", FromState: lane.State, ToState: lane.State,
+		Source: "reconciler", ExternalID: lane.ExternalID,
+		Reason: "spawn successor not enqueued: prompt_ref empty at metadata/evidence/ticket levels",
+		Payload: map[string]any{
+			"class": "spawn_no_ext", "detail": reason, "blocked_at_ms": nowMS,
+		},
+		CreatedAt: nowMS,
+	})
+	return err
 }
 
 // transcriptPromptOnly reports whether a transcript contains no agent
@@ -948,6 +1005,12 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 	}
 	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
 	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		// Same fail-visible rule as requeueSpawnNoExt: never enqueue a
+		// successor the sink must reject. The spawn_cancelled_requeue
+		// marker stays unset, so recovery remains possible.
+		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, reason, nowMS)
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,

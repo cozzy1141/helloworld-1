@@ -33,6 +33,7 @@ Windows 云桌面                        控制面
 | 系统 | Windows 10 1809+ / Windows Server 2019+，x64（公开仓 v0.1.0 只发布 amd64 资产；ARM64 需自建或镜像 arm64 资产） |
 | PowerShell | 5.1（系统自带），**管理员**运行；脚本为纯 ASCII，避免 5.1 把无 BOM UTF-8 当 ANSI |
 | Node | Node.js 18+，**机器级安装**（`C:\Program Files\nodejs`），计划任务以 SYSTEM 运行，用户级 PATH 不可见 |
+| Python | Python 3.10+ **机器级安装**（`python` 或 `py` launcher 在 SYSTEM PATH）；codeg-mcp wrapper（`.cmd`）跑内嵌 Python 客户端，缺失则 wrapper 在 MCP initialize 前 exit、整机 lane 全灭 `mcp_tunnel_failed`（unicom failures=42 根因）。安装后验：`C:\work\.bridge\bin\codeg-mcp.cmd --self-check` 退出码 0；serve 启动日志 `WINDOWS-AGENT-PREREQ missing python` 即未满足。**unicom 停用至真机验收 PASS 后再启用** |
 | agent CLI | `pi` / `claude` 等能在 SYSTEM PATH 中找到；npm 的 `.cmd` shim 由 serve 自动经 `cmd.exe` 解析 |
 | 工作目录 | 默认 `C:\work`（可用 `-Roots` 改）；需要可写、有足够空间 |
 | 网络 | 出站 TCP 443 到 relay 域名；DNS 正常；无需入站规则 |

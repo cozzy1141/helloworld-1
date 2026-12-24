@@ -11,12 +11,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/agentenv"
 	"github.com/stickland1101/bridge/internal/credgate"
-	"github.com/stickland1101/bridge/internal/procutil"
+	"github.com/stickland1101/bridge/internal/platform"
 )
 
 // execReq 是一次性任务请求。
@@ -208,7 +207,7 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = procutil.SignalGroup(p.pid, syscall.SIGKILL)
+			_ = platform.Current().Process().Signal(p.pid, platform.SignalKill, true)
 		case <-exited:
 		}
 	}()

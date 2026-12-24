@@ -371,6 +371,15 @@ func normalizeFailureClass(s string) string {
 	case "blocked":
 		return "blocked"
 	default:
+		// Spawn failure_class vocabulary (§3) and raw spawn signals land on
+		// the single mapping point in failureclass.go. Unrecognized legacy
+		// codes (e.g. migration_exhausted) still pass through unchanged.
+		if IsSpawnFailureClass(s) {
+			return s
+		}
+		if c := ClassifySpawnSignal(s); c != FailureUnknown {
+			return c
+		}
 		return s
 	}
 }

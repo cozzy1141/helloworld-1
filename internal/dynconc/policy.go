@@ -70,8 +70,12 @@ type Policy struct {
 
 	// Escape returns to the fixed 13 setpoint and ignores metrics.
 	Escape bool `json:"escape"`
-	// Shadow records decisions without applying them.
-	Shadow bool `json:"shadow"`
+	// Shadow records decisions without applying them. Applied is the
+	// enforce switch: when true each tick really writes the target to the
+	// lanequeue slot policy the dispatcher enforces. They are inverses;
+	// Normalize keeps them consistent and the default is shadow.
+	Shadow  bool `json:"shadow"`
+	Applied bool `json:"applied"`
 }
 
 // DefaultPolicy is the v1 controller policy: 13 baseline, 8 as a low-water
@@ -198,6 +202,13 @@ func (p Policy) Normalize() Policy {
 	if p.Revision <= 0 {
 		p.Revision = 1
 	}
+	// Applied/Shadow are inverses. An explicit Applied wins; a zero-value
+	// policy (both false) is shadow, never silently enforce.
+	if p.Applied {
+		p.Shadow = false
+	} else {
+		p.Shadow = true
+	}
 	return p
 }
 
@@ -246,11 +257,23 @@ func ParsePolicyJSON(raw []byte) (Policy, error) {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return Policy{}, fmt.Errorf("dynconc: decode policy: %w", err)
 	}
-	p = p.Normalize()
-	if !p.Shadow {
-		return Policy{}, fmt.Errorf("dynconc: enforce mode is not implemented; shadow must remain true")
+	var probe struct {
+		Shadow  *bool `json:"shadow"`
+		Applied *bool `json:"applied"`
 	}
-	return p, nil
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return Policy{}, fmt.Errorf("dynconc: decode policy: %w", err)
+	}
+	if probe.Shadow != nil && probe.Applied != nil && *probe.Shadow == *probe.Applied {
+		return Policy{}, fmt.Errorf("dynconc: shadow=%v and applied=%v conflict", *probe.Shadow, *probe.Applied)
+	}
+	if probe.Shadow != nil && !*probe.Shadow {
+		p.Applied = true
+	}
+	if probe.Applied != nil {
+		p.Applied = *probe.Applied
+	}
+	return p.Normalize(), nil
 }
 
 // ApplySettings updates dotted key=value settings ("escape=true",
@@ -376,10 +399,16 @@ func (p *Policy) set(key, val string) error {
 		if err != nil {
 			return fmt.Errorf("dynconc: shadow=%q is not a bool", val)
 		}
-		if !b {
-			return fmt.Errorf("dynconc: enforce mode is not implemented; shadow must remain true")
+		p.Shadow = b
+		p.Applied = !b
+		return nil
+	case "applied":
+		b, err := strconv.ParseBool(val)
+		if err != nil {
+			return fmt.Errorf("dynconc: applied=%q is not a bool", val)
 		}
-		p.Shadow = true
+		p.Applied = b
+		p.Shadow = !b
 		return nil
 	default:
 		return fmt.Errorf("dynconc: unknown policy key %q", key)
