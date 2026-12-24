@@ -607,6 +607,41 @@ $:
             echo "$CNB_TOKEN" | oras login "$CNB_OCI_REGISTRY" -u "$CNB_TOKEN_USER_NAME" --password-stdin
             oras push "${CNB_OCI_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}/acp-remote:${SHORT7}" \
               acp-remote.tar.gz acp-remote.sha256
+  web_trigger_linux_release_build:
+    - name: linux-release-build-manual-web
+      docker:
+        image: golang:1.27
+        volumes:
+          - /go/pkg/mod:copy-on-write
+          - /root/.cache/go-build:copy-on-write
+      stages:
+        - name: require BRIDGE_RELEASE_PAT (fail-closed)
+          timeout: 5m
+          script: |
+            set -eu
+            if [ -z "${BRIDGE_RELEASE_PAT:-}" ]; then
+              echo "ERROR: BRIDGE_RELEASE_PAT is not set" >&2
+              exit 1
+            fi
+        - name: build linux/amd64 standalone binary
+          timeout: 30m
+          script: |
+            set -eu
+            SHORT7=$(printf '%s' "$CNB_COMMIT_SHORT" | cut -c1-7)
+            VERSION="sha-${SHORT7}"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build -trimpath -ldflags "-s -w" -o bridge-linux-amd64 ./cmd/bridge
+            sha256sum bridge-linux-amd64
+        - name: scan binary (fail-closed)
+          timeout: 10m
+          script: |
+            set -eu
+            python3 scripts/scan_release_binary.py bridge-linux-amd64 --allowlist scripts/release-scan-allowlist.txt
+        - name: dry-run publish (no real upload in lane)
+          timeout: 10m
+          script: |
+            set -eu
+            DRY_RUN=1 bash scripts/release-public-asset.sh
 "fix/piacp-pin-align-20261206":
   push:
     - name: piacp-pin-align-gate-base
