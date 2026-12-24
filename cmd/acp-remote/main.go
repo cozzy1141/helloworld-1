@@ -1939,16 +1939,32 @@ func effectiveWait(waitMax, queueDeadline time.Duration) time.Duration {
 // 与 exec 共用同一个跨进程 FIFO 票据队列。只有队首能跑预检，
 // 避免多个等待者每 2s 一起抢刚释放的槽位；执行端 max_sessions 仍是最终闸门。
 func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts preflight.Options, agent string, estMB int64, trace string, targets []preflight.Target, rejected string, waitMax time.Duration) (time.Time, []preflight.Target, string) {
+	// 空载快速换候选（KAGGLE-ALIAS-503 B）：入队前分类拒绝段，空载
+	// 逐条跳过记机器行；全空载立即 supply_exhausted，不进 FIFO、
+	// 不占 10m 预算、不触发 failure cooldown。
+	plan := planCandidateWait(rejected, len(targets) > 0)
+	for _, row := range plan.SkipRows {
+		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, row)
+	}
+	if plan.SupplyExhausted {
+		return time.Time{}, nil, supplyExhaustedRejected(rejected)
+	}
 	if len(targets) > 0 || waitMax <= 0 {
 		return time.Time{}, targets, rejected
+	}
+	emptyNames := plan.EmptyNames
+	seenSkip := map[string]bool{}
+	for _, row := range plan.SkipRows {
+		seenSkip[row] = true
 	}
 	queueStarted := time.Now()
 	queue := taskqueue.Open("")
 	waitFor := effectiveWait(waitMax, f.queueDeadline)
-	// 快速失败：候选全为 saturated/空载/cooldown 等确定不可用类时不占满
-	// 10m 排队预算（queue_exhausted 63 次真杀路）；60s 内无候选转 ready
-	// 即终局，successor 由上层带退避重派。env BRIDGE_DISPATCH_FASTFAIL 可调，0 关闭。
-	if ff := fastFailWait(rejected); ff > 0 && ff < waitFor {
+	// 真失败 cooldown 只等到期一次（≤30s）；饱和保留 60s fastfail。
+	// 未知类拒绝保留既有预算。env BRIDGE_DISPATCH_FASTFAIL=0 关闭。
+	if plan.WaitKnown && plan.Wait > 0 && plan.Wait < waitFor {
+		waitFor = plan.Wait
+	} else if ff := fastFailWait(rejected); ff > 0 && ff < waitFor {
 		waitFor = ff
 	}
 	recheck := dispatchRecheck()
@@ -2008,8 +2024,32 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 			rt.Invalidate(b.Name)
 		}
 		targets, rejected = remoteTargets(rt, ctx, f.backend, opts, f.fallback, trace)
-		if len(targets) > 0 && queued {
-			_ = queue.Leave(trace)
+		replan := planCandidateWait(rejected, len(targets) > 0)
+		for _, row := range replan.SkipRows {
+			if !seenSkip[row] {
+				seenSkip[row] = true
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, row)
+			}
+		}
+		if len(targets) > 0 {
+			// 半开恢复：曾空载端点新注册回池，先 1 路 canary。
+			if filtered, canary := filterHalfOpenCanary(emptyNames, targets); canary {
+				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s half_open_canary endpoint=%s failure_class=%s\n",
+					trace, filtered[0].Backend.Name, sched.FailureClassEmptyBackend)
+				targets = filtered
+			}
+			if queued {
+				_ = queue.Leave(trace)
+			}
+			break
+		}
+		for name := range replan.EmptyNames {
+			emptyNames[name] = true
+		}
+		if replan.SupplyExhausted {
+			// 排队期间候选全转空载：立即显形，不滚动等 cooldown。
+			rejected = supplyExhaustedRejected(rejected)
+			break
 		}
 	}
 	if queued && len(targets) == 0 {

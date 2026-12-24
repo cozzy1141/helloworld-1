@@ -168,6 +168,20 @@ func onlyMatches(only []string, name string) bool {
 	return false
 }
 
+// onlyMatchesBackend 是 onlyMatches 的别名感知版：Only 里写被折叠的
+// 别名名也算命中该端点候选。
+func onlyMatchesBackend(only []string, b client.Backend) bool {
+	if len(only) == 0 {
+		return true
+	}
+	for _, n := range only {
+		if BackendMatchesName(b, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // routingCandidate 是过了健康/准入门、待排序的一台执行端。
 type routingCandidate struct {
 	b     client.Backend
@@ -240,6 +254,10 @@ type Router struct {
 	// client.New 新建一条 Transport：探测是无连接池的短请求，频繁新建
 	// 会不断创建/丢弃空闲连接，既增加 TIME_WAIT 也让探测更慢。
 	clients map[string]*client.Client
+	// emptyLogged 记已打过 empty_backend_skip 机器行的空载后端，
+	// 同一空载期只打一行（dash 高频采集不刷屏）；探活成功即清，
+	// 下次转空载再打。Reload/ResetFailures 随失败状态一起清。
+	emptyLogged map[string]bool
 }
 
 // resolveTokenFile 解析 token_file 的实际路径。
@@ -302,11 +320,18 @@ func LoadConfig(path string) (Config, error) {
 }
 
 // Load 从文件加载配置；支持 token_env 间接引用，避免密钥落盘。
+//
+// 同 endpoint 别名在 Router 构造时折叠（F 集成 2026-12-24）：
+// Config().Backends 按端点计，台数/饱和/拒绝段口径统一；
+// LoadConfig 保持磁盘原样，设置页仍显示未清理的别名条目，
+// 删别名走部署认领单的配置清理。ordered() 再折叠一次为幂等兜底
+// （零值/手工构造 Router 的 cfg 未经 Load 时仍按端点枚举）。
 func Load(path string) (*Router, error) {
 	cfg, err := LoadConfig(path)
 	if err != nil {
 		return nil, err
 	}
+	cfg.Backends = foldAliases(cfg.Backends)
 	return &Router{cfg: cfg, cache: map[string]cached{}, debounce: map[string]*healthState{}}, nil
 }
 
@@ -319,6 +344,7 @@ func normalizeConfig(cfg *Config, path string) {
 	for _, c := range backendname.Conflicts(names) {
 		Logf("BACKEND-NAME-CONFLICT canonical=%s names=%v action=keep-all exit=2027-01-04", c.Canonical, c.Names)
 	}
+	logAliasFolds(cfg.Backends)
 	for i := range cfg.Backends {
 		b := &cfg.Backends[i]
 		if b.Token == "" && b.TokenEnv != "" {
@@ -397,6 +423,7 @@ func (r *Router) Reload(path string) error {
 	r.failures = map[string]failureState{}
 	r.debounce = map[string]*healthState{}
 	r.clients = map[string]*client.Client{}
+	r.emptyLogged = map[string]bool{}
 	return nil
 }
 
@@ -404,7 +431,9 @@ func (r *Router) Reload(path string) error {
 func (r *Router) ordered() []client.Backend {
 	bs := append([]client.Backend(nil), r.cfg.Backends...)
 	sort.SliceStable(bs, func(i, j int) bool { return bs[i].Priority > bs[j].Priority })
-	return bs
+	// 同 endpoint 别名折叠为一候选：台数/饱和/拒绝段按端点计，
+	// 不按 backends.json 条目计（见 alias.go）。
+	return foldAliases(bs)
 }
 
 // channelHealthGate is one read-only snapshot of channel-health config/state
@@ -617,6 +646,11 @@ func (r *Router) probeDebounced(ctx context.Context, b client.Backend, attempts 
 		if h.OK {
 			return h, true
 		}
+		if sched.IsEmptyBackendReason(h.ErrText) {
+			// 空载是确定状态，去抖重探只会白等间隔；立即返回，
+			// 机器行由 healthy() 的空载分支打（empty_backend_skip）。
+			return h, false
+		}
 		Logf("health probe %s failed (attempt %d/%d): %s", b.Name, i+1, attempts, h.ErrText)
 	}
 	return h, false
@@ -666,7 +700,28 @@ func (r *Router) healthy(ctx context.Context, b client.Backend) (client.Health, 
 		}
 		r.cache[b.Name] = cached{h: h, at: time.Now()}
 		delete(r.failures, b.Name)
+		delete(r.emptyLogged, b.Name)
 		return h, true
+	}
+	// relay 空载（503 无 body、无执行端注册）是供给状态不是候选故障
+	// （F 集成 2026-12-24，分类单点 sched.IsEmptyBackendReason）：
+	// 不进失败计数、不触发 cooldown、不标去抖 unhealthy（执行端一
+	// 注册下轮探活即恢复，不等恢复去抖）；选择层据此跳过换候选。
+	// 机器行每空载期一行，waited_ms=0 表示入队前跳过未烧排队预算。
+	if sched.IsEmptyBackendReason(h.ErrText) {
+		delete(r.cache, b.Name)
+		if st := r.debouncedStateLocked(b.Name); st.unhealthy {
+			st.unhealthy = false
+			st.okStreak = 0
+		}
+		if r.emptyLogged == nil {
+			r.emptyLogged = map[string]bool{}
+		}
+		if !r.emptyLogged[b.Name] {
+			r.emptyLogged[b.Name] = true
+			Logf("empty_backend_skip endpoint=%s failure_class=empty_backend error_code=empty_backend waited_ms=0", b.Name)
+		}
+		return h, false
 	}
 	// 断联即时感知：失败不缓存，下一次探测必定重来。
 	// 这样执行端掉线后，最多一个探测周期就会被判空载并回落本地，
@@ -709,6 +764,7 @@ func (r *Router) ResetFailures(name string) {
 	r.mu.Lock()
 	delete(r.failures, name)
 	delete(r.debounce, name)
+	delete(r.emptyLogged, name)
 	r.mu.Unlock()
 }
 
@@ -962,16 +1018,16 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		if balance && b.Local && !rp.IncludeLocalEnabled() {
 			continue // balance 模式下本地默认不参与，只做兜底
 		}
-		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 &&
+		if len(rp.Order) > 0 && orderIndexFor(rp, b) < 0 &&
 			(!dynamic || (len(rp.DynamicPoolsNormalized()) > 0 &&
 				!rp.DynamicPoolApplied(sched.DynamicSource(b.Kind, ""), b.Local))) {
-			continue // Order 白名单：全池动态豁免；单池 applied 只有池成员豁免
+			continue // Order 白名单（别名感知 orderIndexFor）：全池动态豁免；单池 applied 只有池成员豁免
 		}
 		if !sched.CanaryAllows(b.Canary) {
 			Logf("router: backend %s skipped: canary=%q not passed", b.Name, b.Canary)
 			continue // canary 未 PASS 的执行端不进入候选集（不是打分降权）
 		}
-		if !onlyMatches(req.Only, b.Name) {
+		if !onlyMatchesBackend(req.Only, b) {
 			continue // 显式钉住的后端：其余后端连探活都不做
 		}
 		eligible = append(eligible, b)
@@ -1009,7 +1065,7 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		sort.SliceStable(out, func(i, j int) bool { return out[i].key > out[j].key })
 	case len(rp.Order) > 0:
 		sort.SliceStable(out, func(i, j int) bool {
-			ti, tj := RoutingTier(rp.Order, out[i].b.Name), RoutingTier(rp.Order, out[j].b.Name)
+			ti, tj := routingTierFor(rp.Order, out[i].b), routingTierFor(rp.Order, out[j].b)
 			if ti != tj {
 				return ti < tj
 			}
@@ -1053,7 +1109,7 @@ func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, re
 			Source:          sched.DynamicSource(x.b.Kind, x.h.RuntimeKind),
 			Local:           x.b.Local,
 			Priority:        x.b.Priority,
-			OrderIndex:      rp.OrderIndex(x.b.Name),
+			OrderIndex:      orderIndexFor(rp, x.b),
 			CPUCores:        x.h.CPU,
 			MemTotalMB:      x.h.MemTotalMB,
 			MemAvailMB:      x.h.MemAvailMB,
@@ -1115,7 +1171,7 @@ func (r *Router) dynamicOrder(out []routingCandidate, rp sched.RoutingPolicy, re
 // oldShadowOrder 复现旧 CandidatesFor 的排序（含 order 白名单过滤），只用于
 // 动态模式的 shadow 日志，不参与真实决策。
 // legacyOrderCandidates 按旧固定序规则排序（不做白名单过滤）：balance 按
-// key、order 分层（未列出排最后层）、EstMB 时层内按 score。
+// key、order 分层（未列出排最后层，别名感知 routingTierFor）、EstMB 时层内按 score。
 func legacyOrderCandidates(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool) []routingCandidate {
 	kept := append([]routingCandidate(nil), out...)
 	switch {
@@ -1123,7 +1179,7 @@ func legacyOrderCandidates(out []routingCandidate, rp sched.RoutingPolicy, hasEs
 		sort.SliceStable(kept, func(i, j int) bool { return kept[i].key > kept[j].key })
 	case len(rp.Order) > 0:
 		sort.SliceStable(kept, func(i, j int) bool {
-			ti, tj := RoutingTier(rp.Order, kept[i].b.Name), RoutingTier(rp.Order, kept[j].b.Name)
+			ti, tj := routingTierFor(rp.Order, kept[i].b), routingTierFor(rp.Order, kept[j].b)
 			if ti != tj {
 				return ti < tj
 			}
@@ -1141,7 +1197,7 @@ func legacyOrderCandidates(out []routingCandidate, rp sched.RoutingPolicy, hasEs
 func oldShadowOrder(out []routingCandidate, rp sched.RoutingPolicy, hasEst bool) []string {
 	kept := make([]routingCandidate, 0, len(out))
 	for _, x := range out {
-		if len(rp.Order) > 0 && rp.OrderIndex(x.b.Name) < 0 {
+		if len(rp.Order) > 0 && orderIndexFor(rp, x.b) < 0 {
 			continue
 		}
 		kept = append(kept, x)
@@ -1498,15 +1554,15 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		if !req.NeedSession && !b.Exec {
 			continue
 		}
-		if len(rp.Order) > 0 && rp.OrderIndex(b.Name) < 0 &&
+		if len(rp.Order) > 0 && orderIndexFor(rp, b) < 0 &&
 			(!dynamic || (len(rp.DynamicPoolsNormalized()) > 0 &&
 				!rp.DynamicPoolApplied(sched.DynamicSource(b.Kind, ""), b.Local))) {
-			continue // Order 白名单：全池动态豁免；单池 applied 只有池成员豁免
+			continue // Order 白名单（别名感知 orderIndexFor）：全池动态豁免；单池 applied 只有池成员豁免
 		}
 		if !sched.CanaryAllows(b.Canary) {
 			continue // canary 未 PASS 的执行端也不进入排队
 		}
-		if !onlyMatches(req.Only, b.Name) {
+		if !onlyMatchesBackend(req.Only, b) {
 			continue // 与 CandidatesFor 一致：显式钉住时不探测其它后端
 		}
 		eligible = append(eligible, b)

@@ -138,6 +138,10 @@ type Plan struct {
 	// 两者只在 Wait() 里设置，Choose() 保持零值。
 	Waited   time.Duration
 	TimedOut bool
+	// SupplyExhausted 表示无可用目标且全部拒绝段都是 empty_backend
+	// （relay 空载、无执行端注册，确定不可用）：Wait 立即终局显形
+	// supply_exhausted，不烧排队 timeout（旧形态 queue_exhausted 600s）。
+	SupplyExhausted bool
 	// PinReason 是 PIN-1 pin 的附加原因（候选过滤/硬门/代次/超时都会写入），
 	// 与 Rejected 并存：Rejected 仍是每后端主因，PinReason 专门携带 pin 诊断，
 	// 超时失败时由 Wait 追加 pin_timeout 说明。
@@ -176,6 +180,14 @@ func (p Plan) RejectedText() string {
 	if len(p.Rejected) == 0 {
 		return ""
 	}
+	if p.SupplyExhausted {
+		return "supply_exhausted failure_class=empty_backend error_code=supply_exhausted; " +
+			p.rejectedText()
+	}
+	return p.rejectedText()
+}
+
+func (p Plan) rejectedText() string {
 	names := make([]string, 0, len(p.Rejected))
 	for name := range p.Rejected {
 		names = append(names, name)
@@ -206,6 +218,9 @@ func (p Plan) RejectedTextWithCodes() string {
 			part += " [code=" + code + "]"
 		}
 		parts = append(parts, part)
+	}
+	if p.SupplyExhausted {
+		parts = append([]string{"supply_exhausted failure_class=empty_backend error_code=supply_exhausted"}, parts...)
 	}
 	return strings.Join(parts, "; ")
 }
@@ -346,7 +361,7 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 
 	for _, row := range rows {
 		b, h := row.Backend, row.Health
-		if want != "" && !backendname.Equal(b.Name, want) && !dynamic {
+		if want != "" && !router.BackendMatchesName(b, want) && !dynamic {
 			continue
 		}
 		if autoMode && b.Local {
@@ -443,6 +458,12 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			if kind == "" {
 				// resident：relay 探活（backend url 即 relay 后端端口）的失败
 				// 只报归一化结论，不裸露拨号细节；无租约门控。
+				if sched.IsEmptyBackendReason(h.ErrText) {
+					reject(b.Name, residentHealthReason(h)+
+						" failure_class=empty_backend error_code=empty_backend waited_ms=0",
+						sched.WaitReasonEmptyBackend)
+					continue
+				}
 				reject(b.Name, residentHealthReason(h), sched.WaitReasonBackendUnhealthy)
 				continue
 			}
@@ -450,7 +471,15 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			if reason == "" {
 				reason = "health check failed"
 			}
-			reject(b.Name, reason, sched.WaitReasonBackendUnhealthy)
+			code := sched.WaitReasonBackendUnhealthy
+			if sched.IsEmptyBackendReason(reason) {
+				// relay 空载（无执行端注册）：确定不可用，入队前跳过
+				// 换候选，不与真失败共用 backend_unhealthy/cooldown。
+				// 拒绝段带机器分类与 waited_ms=0（未烧排队预算）。
+				code = sched.WaitReasonEmptyBackend
+				reason += " failure_class=empty_backend error_code=empty_backend waited_ms=0"
+			}
+			reject(b.Name, reason, code)
 			continue
 		}
 		if rt.Saturated(h, opts.NeedSession) {
@@ -702,6 +731,18 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 	if len(plan.Ordered) > 0 {
 		plan.Target = plan.Ordered[0]
 	}
+	// 全候选空载（每段拒绝都是 empty_backend）：供给耗尽而非排队
+	// 等容量，Wait 据此立即终局，不烧 timeout。任一段是饱和/冷却/
+	// 真失败则仍按等待语义（容量可能释放）。
+	if !plan.OK() && len(plan.Rejected) > 0 && len(plan.RejectedCode) == len(plan.Rejected) {
+		plan.SupplyExhausted = true
+		for _, code := range plan.RejectedCode {
+			if code != sched.WaitReasonEmptyBackend {
+				plan.SupplyExhausted = false
+				break
+			}
+		}
+	}
 	return plan, nil
 }
 
@@ -806,6 +847,11 @@ func Wait(ctx context.Context, rt *router.Router, mgr *sched.Manager,
 		}
 		plan.Waited = time.Since(start)
 		if plan.OK() {
+			return plan, nil
+		}
+		if plan.SupplyExhausted {
+			// 全空载确定不可用：快速显形 supply_exhausted，
+			// 不等满 timeout（TimedOut 保持 false 与排队超时区分）。
 			return plan, nil
 		}
 		if timeout <= 0 || plan.Waited >= timeout {
