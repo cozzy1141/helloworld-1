@@ -136,6 +136,9 @@ type ProviderBackendStatus struct {
 	Size       string           `json:"size,omitempty"`
 	InstanceID string           `json:"instance_id,omitempty"`
 	Priority   int              `json:"priority,omitempty"`
+	// Error 是发布方上报的失败原因（2026-12-24 H1 实测：onboard 1s 死
+	// 且无 error 字段，死因不可观测）。可选扩展，缺失=未知，不得填 0/空冒充。
+	Error string `json:"error,omitempty"`
 }
 
 // ProviderEvent 是契约里 events[] 的一项（生命周期事件）。
@@ -144,6 +147,8 @@ type ProviderEvent struct {
 	Event   string `json:"event"`
 	Backend string `json:"backend,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+	// Error 是该事件的失败原因（可选扩展，见 ProviderBackendStatus.Error）。
+	Error string `json:"error,omitempty"`
 }
 
 // ProviderStatus 是契约里的整份 status JSON（每 provider 一份）。
@@ -153,6 +158,8 @@ type ProviderStatus struct {
 	UpdatedAt int64                   `json:"updated_at,omitempty"`
 	Backends  []ProviderBackendStatus `json:"backends"`
 	Events    []ProviderEvent         `json:"events,omitempty"`
+	// Error 是 provider 级失败原因（如 rotation 无账号），可选扩展。
+	Error string `json:"error,omitempty"`
 
 	// Path 是源文件路径，仅供池区展示与排查，不属于契约字段。
 	Path string `json:"path,omitempty"`
