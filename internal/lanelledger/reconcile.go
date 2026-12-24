@@ -2,10 +2,12 @@ package lanelledger
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -542,7 +544,16 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	if lane.HeartbeatLive && prevBytes < size {
 		prevBytes = size - 1 // Scan already consumed the growth; keep the live evidence
 	}
-	class, reason, wantState, failure := classifyLaneWithPrev(lane, tail, tailOK, trPath != "", prevBytes, size, stopped, nowMS, opts)
+	// A terminal abandoned lane whose transcript never produced agent
+	// output (prompt-only, e.g. cancelled after queue exhaustion) is a
+	// spawn that never ran, even though it has an external id and a
+	// transcript. The bounded scan is the evidence; operator cancels
+	// with agent output stay terminal.
+	promptOnly := false
+	if trPath != "" && CanonicalState(lane.State) == StateAbandoned && spawnCancellationEvidence(lane) {
+		promptOnly = transcriptPromptOnly(trPath)
+	}
+	class, reason, wantState, failure := classifyLaneFull(lane, tail, tailOK, trPath != "", promptOnly, prevBytes, size, stopped, nowMS, opts)
 	row.Class, row.Reason = class, reason
 	if failure != "" {
 		row.State = firstNonEmpty(wantState, row.State)
@@ -607,6 +618,10 @@ func classifyLane(l Lane, tail lanequeue.TailEvidence, tailOK bool, size, stoppe
 }
 
 func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript bool, prevBytes, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
+	return classifyLaneFull(l, tail, tailOK, hasTranscript, false, prevBytes, size, stopped, nowMS, opts)
+}
+
+func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript, promptOnly bool, prevBytes, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
 	state := CanonicalState(l.State)
 	terminal := isTerminalLaneState(state)
 	latest := firstNonZero(l.DispatchedAt, l.QueuedAt, l.CreatedAt)
@@ -622,6 +637,13 @@ func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTransc
 	}
 	if !terminal && size >= oversize {
 		return "oversize", fmt.Sprintf("transcript bytes %d >= %d", size, oversize), "", "oversize"
+	}
+	if terminal && state == StateAbandoned && hasTranscript && promptOnly && spawnCancellationEvidence(l) {
+		// Decisive over first-observation transcript growth: the session
+		// was cancelled before producing any agent output (8554-8563
+		// queue-exhaustion shape), so a successor must be requeued via
+		// the spawn-cancelled path instead of reporting live/terminal.
+		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
 	}
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
@@ -753,13 +775,15 @@ func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string
 	if queued > 0 {
 		return false, nil
 	}
+	promptRef := l.lanePromptRef(ctx, lane)
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_no_ext", "class": "spawn_no_ext", "detail": reason,
-		"lane_id": lane.LaneID,
+		"lane_id": lane.LaneID, "prompt_ref": promptRef,
 	})
 	_, _, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
 		DispatchID: fmt.Sprintf("spawn-requeue:%s:%d", lane.LaneID, nowMS),
 		LaneID:     lane.LaneID, AgentType: "lane", WorkingDir: lane.Folder,
+		PromptRef:   promptRef,
 		PayloadJSON: string(payload), MaxAttempts: 5,
 	})
 	if err != nil {
@@ -788,6 +812,12 @@ func spawnCancellationSummary(l Lane) string {
 		"spawn_cancelled", "spawn cancelled", "spawn_no_ext",
 		"cancelled before spawn", "cancel before spawn", "spawn 取消", "spawn取消",
 		"派发 capability 仓库探测失败",
+		// Queue-exhaustion / prompt-only cancellation (8554-8563): the
+		// session existed but never produced agent output. Generic
+		// "cancelled" deliberately does not match, so operator cancels
+		// stay terminal unless the transcript is also prompt-only.
+		"queue_exhausted", "queue exhausted", "排队耗尽",
+		"prompt-only", "prompt_only", "prompt only",
 	}
 	for _, n := range needles {
 		if strings.Contains(text, n) {
@@ -795,6 +825,103 @@ func spawnCancellationSummary(l Lane) string {
 		}
 	}
 	return ""
+}
+
+// lanePromptRef resolves the prompt reference a successor ticket must carry
+// (the dispatch sink rejects tickets without prompt/prompt_ref). Lane has no
+// PromptRef field: SyncQueue mirrors the ticket's prompt_ref into lane
+// metadata, and the original lane_queue ticket is the fallback source.
+func (l *Ledger) lanePromptRef(ctx context.Context, lane Lane) string {
+	if ref := strings.TrimSpace(laneMetadataString(lane, "prompt_ref")); ref != "" {
+		return ref
+	}
+	if ref := strings.TrimSpace(evidenceString(lane.Evidence, "prompt_ref")); ref != "" {
+		return ref
+	}
+	var ref string
+	if err := l.store.SQL().QueryRowContext(ctx,
+		`SELECT prompt_ref FROM lane_queue WHERE lane_id=? AND prompt_ref<>''
+		 ORDER BY enqueued_at DESC, ticket_id DESC LIMIT 1`, lane.LaneID).Scan(&ref); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(ref)
+}
+
+// transcriptPromptOnly reports whether a transcript contains no agent
+// output at all: no agent text/thought chunk and no tool call. The scan is
+// bounded; an oversize or unreadable transcript is UNKNOWN and returns
+// false so it can never trigger a requeue on missing evidence.
+func transcriptPromptOnly(path string) bool {
+	const maxScanBytes = 8 << 20
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var r io.Reader = f
+	if strings.HasSuffix(path, ".gz") {
+		zr, err := gzip.NewReader(f)
+		if err != nil {
+			return false
+		}
+		defer zr.Close()
+		r = zr
+	}
+	sc := bufio.NewScanner(io.LimitReader(r, maxScanBytes+1))
+	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	var scanned int64
+	lines := 0
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		scanned += int64(len(line)) + 1
+		if scanned > maxScanBytes {
+			return false
+		}
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		lines++
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		for _, kind := range transcriptKinds(obj) {
+			switch kind {
+			case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+				return false
+			}
+		}
+	}
+	if sc.Err() != nil {
+		return false
+	}
+	return lines > 0
+}
+
+// transcriptKinds collects the discriminator values a transcript record may
+// carry, mirroring lanequeue's normalizedKind shapes.
+func transcriptKinds(obj map[string]any) []string {
+	var kinds []string
+	add := func(m map[string]any, keys ...string) {
+		for _, k := range keys {
+			if s := strings.TrimSpace(stringField(m, k)); s != "" {
+				kinds = append(kinds, s)
+			}
+		}
+	}
+	add(obj, "k", "kind", "type", "sessionUpdate")
+	if p, ok := obj["p"].(map[string]any); ok {
+		add(p, "sessionUpdate", "kind", "type")
+	}
+	if u, ok := obj["update"].(map[string]any); ok {
+		add(u, "sessionUpdate", "kind", "type")
+	}
+	if params, ok := obj["params"].(map[string]any); ok {
+		if u, ok := params["update"].(map[string]any); ok {
+			add(u, "sessionUpdate", "kind", "type")
+		}
+	}
+	return kinds
 }
 
 // spawnCancelledRequeueDisabled is the real-open escape hatch: setting
@@ -820,13 +947,15 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 		return false, nil
 	}
 	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
+	promptRef := l.lanePromptRef(ctx, lane)
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
-		"lane_id": lane.LaneID,
+		"lane_id": lane.LaneID, "prompt_ref": promptRef,
 	})
 	ticket, dedup, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
 		DispatchID: dispatchID, LaneID: lane.LaneID, AgentType: "lane",
-		WorkingDir: lane.Folder, PayloadJSON: string(payload), MaxAttempts: 5,
+		WorkingDir: lane.Folder, PromptRef: promptRef,
+		PayloadJSON: string(payload), MaxAttempts: 5,
 	})
 	if err != nil {
 		return false, err

@@ -143,7 +143,7 @@ func TestCloseFINAwareResetClassification(t *testing.T) {
 			if !tc.closeFIN {
 				// 旧端同一窗口内再来 10 次，仍按 remote-rst 限频，不撑爆日志。
 				for i := 0; i < 10; i++ {
-					f.rs.noteStreamDrop("remote-rst")
+					f.rs.noteStreamDrop("remote-rst", "agent", 0)
 					f.rs.streamDrop("agent", nil, "remote-rst", nil)
 				}
 				if got := f.rs.StreamDropStats().LogSuppressed; got != 10 {
