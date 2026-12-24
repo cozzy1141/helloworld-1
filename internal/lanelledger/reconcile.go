@@ -92,6 +92,10 @@ type ReconcileOptions struct {
 	// reconcile-lanes/--watch never writes (no竞写 with the owner).
 	// Env BRIDGE_SPAWN_CANARY_PROBE=off remains the kill switch.
 	MaterializeSpawnCanary bool
+	// spawnCancelledStreak is the trailing consecutive spawn-cancelled
+	// count computed once per pass (see trailingSpawnCancelledStreak);
+	// >=3 raises requeue backoff one tier.
+	spawnCancelledStreak int
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -323,6 +327,7 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		return res, err
 	}
 	index := indexTranscripts(opts.TranscriptRoot)
+	opts.spawnCancelledStreak = l.trailingSpawnCancelledStreak(lanes, index, opts)
 	var cache *gitHeadCache
 	if opts.VerifyRemote {
 		cache = loadGitHeadCache(opts.GitCachePath, opts.GitCacheTTL)
@@ -593,7 +598,8 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	// transcript. The bounded scan is the evidence; operator cancels
 	// with agent output stay terminal.
 	promptOnly, promptOnlyChecked := false, false
-	if trPath != "" && CanonicalState(lane.State) == StateAbandoned && spawnCancellationEvidence(lane) {
+	if trPath != "" && CanonicalState(lane.State) == StateAbandoned &&
+		(spawnCancellationEvidence(lane) || spawnCancelledText(lane)) {
 		promptOnly, promptOnlyChecked = transcriptPromptOnlyChecked(trPath)
 	}
 	class, reason, wantState, failure := classifyLaneFull(lane, tail, tailOK, trPath != "", promptOnly, prevBytes, size, stopped, nowMS, opts)
@@ -638,7 +644,7 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 		var requeued bool
 		var qerr error
 		if isTerminalLaneState(lane.State) {
-			requeued, qerr = l.requeueSpawnCancelled(ctx, lane, reason, nowMS)
+			requeued, qerr = l.requeueSpawnCancelled(ctx, lane, reason, nowMS, opts.spawnCancelledStreak)
 		} else {
 			requeued, qerr = l.requeueSpawnNoExt(ctx, lane, reason, nowMS)
 		}
@@ -696,12 +702,20 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 	if !terminal && size >= oversize {
 		return "oversize", fmt.Sprintf("transcript bytes %d >= %d", size, oversize), "", "oversize"
 	}
-	if terminal && state == StateAbandoned && hasTranscript && promptOnly && spawnCancellationEvidence(l) {
+	if terminal && state == StateAbandoned && hasTranscript && promptOnly &&
+		(spawnCancellationEvidence(l) || spawnCancelledText(l)) {
 		// Decisive over first-observation transcript growth: the session
 		// was cancelled before producing any agent output (8554-8563
-		// queue-exhaustion shape), so a successor must be requeued via
-		// the spawn-cancelled path instead of reporting live/terminal.
-		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
+		// queue-exhaustion shape, and the bare-cancelled ACP shape where
+		// the bounded prompt-only scan is the only evidence), so a
+		// successor must be requeued via the spawn-cancelled path
+		// instead of reporting live/terminal. Bare cancelled without a
+		// prompt-only transcript never reaches here.
+		summary := spawnCancellationSummary(l)
+		if summary == "" {
+			summary = "cancelled prompt-only"
+		}
+		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(summary, 200)), "", "spawn_no_ext"
 	}
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
@@ -857,7 +871,54 @@ func spawnCancellationEvidence(l Lane) bool {
 	return spawnCancellationSummary(l) != ""
 }
 
+// spawnCancellationCodes is the structured error_code allowlist for a
+// spawn that died before/at ACP dispatch (immediate cancelled, no agent
+// output). Matching is exact (after -/space -> _ normalisation) against
+// structured fields only, so a code merely mentioned in free text (an
+// operator note) does not trigger a requeue; the substring table below
+// remains the fallback for the historical free-text shapes.
+var spawnCancellationCodes = map[string]bool{
+	"coldstart_timeout": true, "spawn_budget_exhausted": true,
+	"agent_probe_failed": true, "checkout_not_ready": true,
+	"capability_unavailable": true, "spawn_candidate_unavailable": true,
+	"no_available_backend": true, "all_backends_unavailable": true,
+	"deferred_bind_failed": true, "adapter_start_failed": true,
+	"connect_failed": true, "backend_unavailable": true,
+	// Existing needle codes in structured form.
+	"dispatch_repo_probe_failed": true, "repo_probe_failed": true,
+	"spawn_cancelled": true, "spawn_no_ext": true,
+	"queue_exhausted": true, "prompt_only": true,
+}
+
+func normalizeSpawnCode(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.ReplaceAll(s, "-", "_")
+	return strings.ReplaceAll(s, " ", "_")
+}
+
+// spawnCancelledText reports a bare cancelled marker. It is never
+// sufficient alone: it only arms the prompt-only transcript scan, and
+// the bounded no-agent-output verdict decides.
+func spawnCancelledText(l Lane) bool {
+	text := strings.ToLower(strings.Join([]string{
+		l.FailureClass, l.LastError,
+		evidenceString(l.Evidence, "task_error"),
+		evidenceString(l.Evidence, "settle_reason"),
+	}, " "))
+	return strings.Contains(text, "cancelled") || strings.Contains(text, "canceled") ||
+		strings.Contains(text, "取消")
+}
+
 func spawnCancellationSummary(l Lane) string {
+	for _, code := range []string{
+		evidenceString(l.Evidence, "task_error_code"),
+		evidenceString(l.Evidence, "error_code"),
+		l.FailureClass,
+	} {
+		if n := normalizeSpawnCode(code); spawnCancellationCodes[n] {
+			return n
+		}
+	}
 	text := strings.ToLower(strings.Join([]string{
 		l.FailureClass, l.LastError,
 		evidenceString(l.Evidence, "task_error_code"),
@@ -1280,27 +1341,184 @@ func spawnCancelledRequeueDisabled() bool {
 	}
 }
 
-// requeueSpawnCancelled re-dispatches a terminal cancelled spawn exactly once.
-// The deterministic dispatch_id makes the enqueue idempotent across crashes,
-// and the lane evidence marker prevents a still-terminal old lane from being
-// requeued again after the downstream dispatcher consumes the ticket.
-func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason string, nowMS int64) (bool, error) {
+// spawnCancelledMaxGeneration caps successor generations, aligned with
+// the ticket MaxAttempts (lanequeue.DefaultMaxAttempts = 5).
+const spawnCancelledMaxGeneration = lanequeue.DefaultMaxAttempts
+
+// spawnCancelledBackoffMS is the per-generation requeue delay tiers:
+// g1 30s, g2 60s, g3+ 180s (cap). A trailing streak >=3 raises one tier.
+func spawnCancelledBackoffMS(generation, streak int) int64 {
+	tiers := []int64{30_000, 60_000, 180_000}
+	idx := generation - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if streak >= 3 {
+		idx++
+	}
+	if idx > len(tiers)-1 {
+		idx = len(tiers) - 1
+	}
+	return tiers[idx]
+}
+
+// parseSpawnRequeueGeneration extracts g<n> from a
+// spawn-cancelled-requeue dispatch_id; legacy ids without a suffix are
+// generation 1, non-requeue ids are 0.
+func parseSpawnRequeueGeneration(dispatchID string) int {
+	if !strings.HasPrefix(dispatchID, "spawn-cancelled-requeue:") {
+		return 0
+	}
+	if i := strings.LastIndex(dispatchID, ":g"); i >= 0 {
+		n := 0
+		for _, c := range dispatchID[i+2:] {
+			if c < '0' || c > '9' {
+				return 1
+			}
+			n = n*10 + int(c-'0')
+		}
+		if n > 0 {
+			return n
+		}
+	}
+	return 1
+}
+
+// trailingSpawnCancelledStreak counts the newest-first consecutive
+// abandoned spawn-cancelled sessions (same trailing口径 as the spawn
+// canary's ConsecutiveSpawnCancelled). A bare-cancelled session counts
+// only with a bounded prompt-only transcript verdict; a session with
+// agent output breaks the streak.
+func (l *Ledger) trailingSpawnCancelledStreak(lanes []Lane, index map[string]string, opts ReconcileOptions) int {
+	ordered := make([]Lane, 0, len(lanes))
+	for _, lane := range lanes {
+		if firstNonZero(lane.DispatchedAt, lane.QueuedAt, lane.CreatedAt) > 0 {
+			ordered = append(ordered, lane)
+		}
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		ai := firstNonZero(ordered[i].DispatchedAt, ordered[i].QueuedAt, ordered[i].CreatedAt)
+		aj := firstNonZero(ordered[j].DispatchedAt, ordered[j].QueuedAt, ordered[j].CreatedAt)
+		if ai != aj {
+			return ai < aj
+		}
+		return ordered[i].LaneID < ordered[j].LaneID
+	})
+	streak := 0
+	for i := len(ordered) - 1; i >= 0; i-- {
+		lane := ordered[i]
+		if CanonicalState(lane.State) != StateAbandoned {
+			break
+		}
+		if spawnCancellationEvidence(lane) {
+			streak++
+			continue
+		}
+		if spawnCancelledText(lane) {
+			if tr := l.laneTranscriptPath(opts.TranscriptRoot, index, lane); tr != "" {
+				if po, checked := transcriptPromptOnlyChecked(tr); checked && po {
+					streak++
+					continue
+				}
+			}
+		}
+		break
+	}
+	return streak
+}
+
+// requeueSpawnCancelled re-dispatches a terminal cancelled spawn with a
+// generation-tagged dispatch_id (spawn-cancelled-requeue:<lane>:g<n>)
+// and a NotBefore backoff, so an immediate-cancel loop cannot amplify
+// at reconcile cadence. Idempotency: while the current generation's
+// ticket is queued/granted/dispatched (or missing/consumed) nothing is
+// enqueued; only a successor ticket that itself terminally
+// cancelled/failed advances to the next generation, capped at
+// MaxAttempts. Past the cap a visible evidence+event row is written
+// once and requeue stops.
+func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason string, nowMS int64, streak int) (bool, error) {
 	if spawnCancelledRequeueDisabled() {
 		return false, nil
 	}
-	if evidenceString(lane.Evidence, "spawn_cancelled_requeue") != "" {
+	if evidenceString(lane.Evidence, "spawn_cancelled_requeue_exhausted") != "" {
 		return false, nil
 	}
-	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
+	generation := 0
+	if marker := evidenceString(lane.Evidence, "spawn_cancelled_requeue"); marker != "" {
+		prior := int(evidenceInt64(lane.Evidence, "spawn_cancelled_requeue_generation"))
+		if prior <= 0 {
+			prior = parseSpawnRequeueGeneration(marker)
+		}
+		var state, lastError string
+		err := l.store.SQL().QueryRowContext(ctx,
+			`SELECT state, COALESCE(last_error,'') FROM lane_queue WHERE dispatch_id=?`, marker).
+			Scan(&state, &lastError)
+		if err == sql.ErrNoRows {
+			return false, nil // recorded successor consumed elsewhere; never duplicate
+		}
+		if err != nil {
+			return false, err
+		}
+		switch strings.ToLower(strings.TrimSpace(state)) {
+		case "cancelled", "failed", "abandoned", "dead", "expired":
+			if strings.Contains(strings.ToLower(lastError), "operator") {
+				return false, nil
+			}
+			generation = prior + 1
+		default:
+			return false, nil
+		}
+	} else if g := parseSpawnRequeueGeneration(lane.DispatchID); g > 0 {
+		// This session is itself a requeue successor: continue its chain.
+		generation = g + 1
+	} else if g := evidenceInt64(lane.Evidence, "spawn_cancelled_attempt_generation"); g > 0 {
+		generation = int(g) + 1
+	} else {
+		generation = 1
+	}
+	if generation > spawnCancelledMaxGeneration {
+		visible := fmt.Sprintf("generation %d exceeds max_attempts %d; spawn-cancelled requeue stopped",
+			generation, spawnCancelledMaxGeneration)
+		if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+			x.Evidence = mergeMap(x.Evidence, map[string]any{
+				"spawn_cancelled_requeue_exhausted":       visible,
+				"spawn_cancelled_requeue_exhausted_at_ms": nowMS,
+				"spawn_cancelled_streak":                  streak,
+			})
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		if _, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "spawn_cancelled_requeue_exhausted",
+			FromState: lane.State, ToState: lane.State, Source: "reconciler",
+			ExternalID: lane.ExternalID, Reason: visible,
+			Payload: map[string]any{
+				"class": "spawn_no_ext", "generation": generation,
+				"max_attempts": spawnCancelledMaxGeneration, "streak": streak,
+			},
+			CreatedAt: nowMS,
+		}); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	backoffMS := spawnCancelledBackoffMS(generation, streak)
+	notBeforeMS := nowMS + backoffMS
+	dispatchID := fmt.Sprintf("spawn-cancelled-requeue:%s:g%d", lane.LaneID, generation)
 	promptRef := l.lanePromptRef(ctx, lane)
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
+		"generation": generation, "streak": streak,
+		"backoff_ms": backoffMS, "not_before_ms": notBeforeMS,
+		"error_code": spawnCancellationSummary(lane),
 	})
 	ticket, dedup, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
 		DispatchID: dispatchID, LaneID: lane.LaneID, AgentType: "lane",
 		WorkingDir: lane.Folder, PromptRef: promptRef,
-		PayloadJSON: string(payload), MaxAttempts: 5,
+		PayloadJSON: string(payload), MaxAttempts: spawnCancelledMaxGeneration,
+		NotBeforeMS: notBeforeMS,
 	})
 	if err != nil {
 		return false, err
@@ -1308,7 +1526,11 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
 		x.Evidence = mergeMap(x.Evidence, map[string]any{
 			"spawn_cancelled_requeue": dispatchID, "spawn_cancelled_requeue_ticket_id": ticket.TicketID,
-			"spawn_cancelled_requeue_at_ms": nowMS,
+			"spawn_cancelled_requeue_at_ms":      nowMS,
+			"spawn_cancelled_requeue_generation": generation,
+			"spawn_cancelled_streak":             streak,
+			"spawn_cancelled_backoff_ms":         backoffMS,
+			"spawn_cancelled_not_before_ms":      notBeforeMS,
 		})
 		return nil
 	}); err != nil {
@@ -1317,14 +1539,33 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 	if _, err := l.AppendLaneEvent(ctx, LaneEvent{
 		LaneID: lane.LaneID, Kind: "requeue", FromState: lane.State, ToState: lane.State,
 		Source: "reconciler", ExternalID: lane.ExternalID,
-		Reason: "spawn cancelled before external id -> requeued",
+		Reason: "spawn cancelled before agent output -> requeued",
 		Payload: map[string]any{
 			"class": "spawn_no_ext", "dispatch_id": dispatchID, "ticket_id": ticket.TicketID,
-			"dedup": dedup, "requeued_at_ms": nowMS,
+			"dedup": dedup, "requeued_at_ms": nowMS, "generation": generation,
+			"streak": streak, "backoff_ms": backoffMS, "not_before_ms": notBeforeMS,
 		},
 		CreatedAt: nowMS,
 	}); err != nil {
 		return false, err
+	}
+	if streak >= 3 {
+		// Consecutive-cancelled disposition: backoff raised one tier,
+		// recorded as its own visible event row.
+		if _, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "spawn_cancelled_streak",
+			FromState: lane.State, ToState: lane.State, Source: "reconciler",
+			ExternalID: lane.ExternalID,
+			Reason:     fmt.Sprintf("trailing spawn-cancelled streak %d >=3; requeue backoff raised one tier to %dms", streak, backoffMS),
+			Payload: map[string]any{
+				"class": "spawn_no_ext", "dispatch_id": dispatchID,
+				"generation": generation, "streak": streak,
+				"backoff_ms": backoffMS, "not_before_ms": notBeforeMS,
+			},
+			CreatedAt: nowMS,
+		}); err != nil {
+			return false, err
+		}
 	}
 	return !dedup, nil
 }
