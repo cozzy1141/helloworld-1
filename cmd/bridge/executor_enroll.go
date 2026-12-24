@@ -273,7 +273,7 @@ func bridgeConfigDir() string {
 func startEnrolledServe(res enrollRedeemResponse, tokenFile string, force bool) error {
 	cfgDir := bridgeConfigDir()
 	envPath := filepath.Join(cfgDir, res.Name+".env")
-	env := "BRIDGE_TOKEN_FILE=" + tokenFile + "\nBRIDGE_TOKEN=" + res.Token + "\n"
+	env := "BRIDGE_TOKEN_FILE=" + tokenFile + "\nBRIDGE_TOKEN=" + res.Token + "\nBRIDGE_RELAY_ZSTD=on\n"
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		return err
 	}
@@ -415,7 +415,7 @@ func startEnrollDocker(res enrollRedeemResponse, envPath string, force bool) err
 		if err != nil || exe == "" {
 			exe = "/usr/local/bin/bridge"
 		}
-		env := append(os.Environ(), "BRIDGE_TOKEN_FILE="+res.TokenFile, "BRIDGE_TOKEN="+res.Token)
+		env := append(os.Environ(), "BRIDGE_TOKEN_FILE="+res.TokenFile, "BRIDGE_TOKEN="+res.Token, "BRIDGE_RELAY_ZSTD=on")
 		return syscall.Exec(exe, append([]string{exe}, enrollServeArgs(res)...), env)
 	}
 	image := envOr("BRIDGE_ENROLL_DOCKER_IMAGE", "bridge-executor:latest")

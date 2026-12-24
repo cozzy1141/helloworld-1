@@ -18,6 +18,8 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+
+	"github.com/stickland1101/bridge/internal/relayzstd"
 )
 
 // Version 由构建参数注入。
@@ -60,10 +62,12 @@ func versionLine() string {
 
 // versionFull 在兼容行之外附带 commit，供人工/工件排障使用。
 func versionFull() string {
+	// relayzstd=<codec version> 是 dist/bootstrap 的能力回读断言面：
+	// 缺此字段的旧 binary 无 zstd serve 能力，bootstrap 须 fail-close。
 	if c := buildCommit(); c != "" {
-		return fmt.Sprintf("bridge %s commit %s", Version, c)
+		return fmt.Sprintf("bridge %s commit %s relayzstd=%d", Version, c, relayzstd.Version)
 	}
-	return versionLine()
+	return fmt.Sprintf("%s relayzstd=%d", versionLine(), relayzstd.Version)
 }
 
 func main() {
