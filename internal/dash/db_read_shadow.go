@@ -397,6 +397,29 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 	// count those per pool so total is UNKNOWN-with-attribution instead of
 	// a structural diff. Nil legacyCards (tests) keeps the plain compare.
 	uncollectedDynamic := map[string]int{}
+	// Opposite direction (§2.1 2026-12-25 colab legacy9/db10): DB rows with
+	// no legacy card (provider dynamic rows legacy dedups away, or stale
+	// native-writer rows not pruned). Attribute by name in the total diff
+	// detail so RESIDUAL_ALLOW can name it with evidence, not a bare delta.
+	dbOnlyNames := map[string][]string{}
+	{
+		legacyNames := map[string]bool{}
+		for i := range legacyCards {
+			legacyNames[strings.ToLower(strings.TrimSpace(legacyCards[i].Name))] = true
+		}
+		for i := range dbBackends {
+			b := &dbBackends[i]
+			name := strings.ToLower(strings.TrimSpace(b.Name))
+			if name == "" || legacyNames[name] {
+				continue
+			}
+			pool := overviewPoolOf(b)
+			dbOnlyNames[pool] = append(dbOnlyNames[pool], b.Name)
+		}
+		for pool := range dbOnlyNames {
+			sort.Strings(dbOnlyNames[pool])
+		}
+	}
 	{
 		seen := map[string]bool{}
 		for i := range legacyCards {
@@ -506,6 +529,11 @@ func buildDBReadShadowReport(ctx context.Context, dbPath string, legacy *Overvie
 		if n := unknownHealth[pool]; n > 0 && compObserved {
 			metrics["components_online"] = unknownShadowMetric(legacyOnline, dbOnlinePtr,
 				fmt.Sprintf("db online UNKNOWN: health unknown=%d (no current provider-status health fact in DB; config is not health)", n))
+		}
+		if m := metrics["components_total"]; m.Status == DBReadShadowStatusDiff && compObserved && len(dbOnlyNames[pool]) > 0 {
+			m.Detail = fmt.Sprintf("db-only component row(s) not in legacy cards: %s (provider dynamic or stale unpruned row; legacy=%d db=%d)",
+				strings.Join(dbOnlyNames[pool], ","), *legacyTotal, *dbTotalPtr)
+			metrics["components_total"] = m
 		}
 		if n := uncollectedDynamic[pool]; n > 0 && compObserved {
 			metrics["components_total"] = unknownShadowMetric(legacyTotal, dbTotalPtr,
