@@ -1,0 +1,35 @@
+{
+ "plan_section9_items": [
+  "Kaggle控制器重启后未自启(1448) - 见executor-executor.md",
+  "colab-lab okx_sweep/heartbeat死租约WS404(1448) - 见executor-executor.md",
+  "colab-lab gitcred死租约WS404循环(1448) - 见executor-executor.md"
+ ],
+ "cnb": {
+  "median_min": 7.5,
+  "core_h_per_build": 1.0,
+  "remaining_core_h": 15.22,
+  "builds_remaining": 15,
+  "cpus2_core_h_per_build": 0.25,
+  "cpus2_saving_pct": 75.0,
+  "cpus2_wall_min": null,
+  "evidence": "quota 144.78/160 @2026-12-24 22:15 (train-85); samples PR75-81 6-9min (cnb-build-opt-01); cpus=8 (cnb-fix patch note)",
+  "quota_stale_h": "~5h at 2026-12-25 03:03, recheck before dispatch decision"
+ },
+ "section9_verdicts": [
+  {
+   "item": "Kaggle控制器重启后未自启(1448) - 见executor-executor.md",
+   "verdict": "UNKNOWN_NEEDS_LIVE",
+   "next": "live row required (SSH/dispatch forbidden this slice): kaggle autostart restart drill / WS404 4h zero count"
+  },
+  {
+   "item": "colab-lab okx_sweep/heartbeat死租约WS404(1448) - 见executor-executor.md",
+   "verdict": "UNKNOWN_NEEDS_LIVE",
+   "next": "live row required (SSH/dispatch forbidden this slice): kaggle autostart restart drill / WS404 4h zero count"
+  },
+  {
+   "item": "colab-lab gitcred死租约WS404循环(1448) - 见executor-executor.md",
+   "verdict": "UNKNOWN_NEEDS_LIVE",
+   "next": "live row required (SSH/dispatch forbidden this slice): kaggle autostart restart drill / WS404 4h zero count"
+  }
+ ]
+}
