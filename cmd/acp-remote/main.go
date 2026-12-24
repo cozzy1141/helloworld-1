@@ -4221,7 +4221,7 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
 			r.cfg.trace, localCwd, remoteCwd, sizeBytes, max)
 	}
-	tarBytes, transferred, szErr := r.pushWorkspaceWithMode(sctx, c, trigger, localCwd, remoteCwd, max)
+	tarBytes, transferred, szErr := r.pushWorkspaceWithModeManifest(sctx, c, trigger, localCwd, remoteCwd, max, local)
 	if szErr != nil {
 		szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", localCwd, remoteCwd, szErr)
 	} else if transferred {
