@@ -117,6 +117,11 @@ type BackendStatus struct {
 	// （§1.2 启用真行探针）：false 显式落盘，旧 relay 缺字段=UNKNOWN。
 	AgentRegistered bool `json:"agent_registered"`
 	ZstdNegotiated  bool `json:"zstd_negotiated"`
+	// AgentVersion/ZstdVersion/ZstdDowngrade 与 relay.BackendStatus
+	// 同名同义：执行端 binary 版本、协商 codec 版本、明文降级原因码。
+	AgentVersion  string `json:"agent_version"`
+	ZstdVersion   int    `json:"zstd_version"`
+	ZstdDowngrade string `json:"zstd_downgrade"`
 }
 
 // StreamDropStats 是 relay 进程上报的 STREAM-DROP 累计口径。
@@ -202,11 +207,14 @@ type GroupStatus struct {
 	Agents  int    `json:"agents"`
 	// AgentsZstd 是本 group 已协商 stream-level zstd 的 agent 数
 	// （relay.AgentsZstd 透传；0=实测零，缺字段=旧 relay UNKNOWN）。
-	AgentsZstd int      `json:"agents_zstd"`
-	Members    []string `json:"members,omitempty"`  // 策略里的执行端名
-	Backends   []string `json:"backends,omitempty"` // 当前允许注册的后端名
-	Error      string   `json:"error,omitempty"`
-	Updated    int64    `json:"updated,omitempty"`
+	AgentsZstd int `json:"agents_zstd"`
+	// AgentsPlaintext 是 mode=on 却明文降级的 agent 数（旧 binary），
+	// 与 agents_zstd 合看；mode 非 on 恒 0。
+	AgentsPlaintext int      `json:"agents_plaintext"`
+	Members         []string `json:"members,omitempty"`  // 策略里的执行端名
+	Backends        []string `json:"backends,omitempty"` // 当前允许注册的后端名
+	Error           string   `json:"error,omitempty"`
+	Updated         int64    `json:"updated,omitempty"`
 	// BackendStates 是后端端口级状态；Reject/RejectName/RejectAt 是最近一次
 	// REGISTER 被拒的 group 级记录（握手期失败时拿不到后端名）。
 	BackendStates []BackendStatus `json:"backend_states,omitempty"`

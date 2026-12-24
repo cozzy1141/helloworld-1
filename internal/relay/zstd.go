@@ -12,6 +12,7 @@ package relay
 // only after shadow data and a single-lease canary; see the lane settlement.
 
 import (
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -66,7 +67,10 @@ func codecConfig(cfg Config) relayzstd.Config {
 	if plainBelow <= 0 {
 		plainBelow = envIntAllowZero("BRIDGE_RELAY_ZSTD_PLAIN_BELOW", relayzstd.DefaultPlainBelow)
 	}
-	return relayzstd.Config{Level: level, PlainBelow: plainBelow, MaxFrame: tunnel.MaxPayload}
+	// 窗口封顶：env 可调小/调大，但 relayzstd 内部钳到 [1KiB, MaxWindow]，
+	// 误配不能把每流窗口放大到无界。
+	window := envPositiveInt("BRIDGE_RELAY_ZSTD_WINDOW", relayzstd.DefaultWindow)
+	return relayzstd.Config{Level: level, PlainBelow: plainBelow, MaxFrame: tunnel.MaxPayload, Window: window}
 }
 
 func resolveZstdMode(cfg Config) ZstdMode {
@@ -159,6 +163,34 @@ func (w *wireCounters) snapshot() WireStats {
 
 // WireStats returns the current per-face counter snapshot.
 func (s *Server) WireStats() WireStats { return s.wire.snapshot() }
+
+// countingReader/countingWriter 把 control 面字节增量计入 wire 计数，
+// 使 WireStats 在连接存活期即为真值（整连接结束才 Add 会滞后/读 0）。
+type countingReader struct {
+	r io.Reader
+	n *atomic.Uint64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n.Add(uint64(n))
+	}
+	return n, err
+}
+
+type countingWriter struct {
+	w io.Writer
+	n *atomic.Uint64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	if n > 0 {
+		c.n.Add(uint64(n))
+	}
+	return n, err
+}
 
 // closeWriteConn half-closes when the wrapper supports it. All codec/counting
 // wrappers do; a plain net.Conn simply has no clean half-close.
