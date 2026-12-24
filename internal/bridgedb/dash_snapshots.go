@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -87,9 +88,32 @@ func (s *Store) writeDashSnapshotTx(ctx context.Context, tx *sql.Tx, snap DashSn
 	if len(raw) > MaxDashSnapshotPayloadBytes {
 		return fmt.Errorf("%w: dash_snapshot payload %d bytes exceeds %d", ErrInvalid, len(raw), MaxDashSnapshotPayloadBytes)
 	}
-	sum := sha256.Sum256(raw)
+	// Change-only write (storage-db-backup 20261224): rev is the content
+	// fingerprint with observed_at_ms excluded, so a collect round whose
+	// domain watermarks are unchanged heartbeats the latest row in place
+	// (collected_at/created_at/payload advance, zero new rows) instead of
+	// appending 8640 rows/day. supplyread freshness keys on
+	// MAX(collected_at), which the heartbeat keeps current, so its stale
+	// semantics are unchanged. Legacy rows carry rev=sha(full payload) and
+	// never match a fingerprint, so the first collect after deploy inserts
+	// one row and then stabilizes.
+	// Revision is a per-collect counter (setSourceObservationTx bumps it
+	// unconditionally), not content identity, so it is excluded too;
+	// present+rows+domain fingerprint carry the waterline.
+	fingerprintPayload := payload
+	fingerprintPayload.ObservedAtMS = 0
+	fingerprintPayload.Components.Revision = 0
+	fingerprintPayload.Leases.Revision = 0
+	fingerprintPayload.Sessions.Revision = 0
+	fingerprintPayload.Events.Revision = 0
+	fingerprintPayload.Telemetry.Revision = 0
+	fingerprintPayload.Supply.Revision = 0
+	fingerprintRaw, err := json.Marshal(fingerprintPayload)
+	if err != nil {
+		return fmt.Errorf("bridgedb: marshal dash_snapshot fingerprint: %w", err)
+	}
+	sum := sha256.Sum256(fingerprintRaw)
 	rev := hex.EncodeToString(sum[:])
-	snapshotID := StableID("dash_snapshot", fmt.Sprintf("%s:%d", dashSnapshotSource, observedAtMS))
 	instanceID := strings.TrimSpace(s.instanceID)
 	if instanceID == "" {
 		instanceID = "bridge"
@@ -98,6 +122,24 @@ func (s *Store) writeDashSnapshotTx(ctx context.Context, tx *sql.Tx, snap DashSn
 	if createdAtMS <= 0 {
 		createdAtMS = observedAtMS
 	}
+	var latestID, latestRev string
+	err = tx.QueryRowContext(ctx, `SELECT snapshot_id, rev FROM dash_snapshots
+		WHERE source=?
+		ORDER BY collected_at DESC, created_at DESC, snapshot_id DESC
+		LIMIT 1`, dashSnapshotSource).Scan(&latestID, &latestRev)
+	switch {
+	case err == nil && latestRev == rev:
+		if _, err := tx.ExecContext(ctx, `UPDATE dash_snapshots
+			SET collected_at=?, instance_id=?, payload_json=?, created_at=?
+			WHERE snapshot_id=?`,
+			observedAtMS, instanceID, string(raw), createdAtMS, latestID); err != nil {
+			return fmt.Errorf("bridgedb: heartbeat dash_snapshot: %w", err)
+		}
+		return nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("bridgedb: read latest dash_snapshot: %w", err)
+	}
+	snapshotID := StableID("dash_snapshot", fmt.Sprintf("%s:%d", dashSnapshotSource, observedAtMS))
 	_, err = tx.ExecContext(ctx, `INSERT INTO dash_snapshots
 		(snapshot_id,collected_at,source,instance_id,rev,payload_json,created_at)
 		VALUES (?,?,?,?,?,?,?)
