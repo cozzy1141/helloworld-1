@@ -70,6 +70,7 @@ const (
 	EnvWorkspacePushMode   = "BRIDGE_WORKSPACE_PUSH_MODE"
 	EnvPushShadow          = "BRIDGE_PUSH_SHADOW"
 	EnvWorkspacePushIncr   = "BRIDGE_WORKSPACE_PUSH_INCREMENTAL"
+	EnvWorkspacePushCAS    = "BRIDGE_WORKSPACE_PUSH_CAS"
 	EnvSessionGitDedupZstd = "BRIDGE_SESSION_GIT_SNAPSHOT_DEDUP_ZSTD"
 	EnvRemoteAgentDir      = "BRIDGE_REMOTE_AGENT_DIR"
 	EnvRemoteSessionDir    = "BRIDGE_REMOTE_SESSION_DIR"

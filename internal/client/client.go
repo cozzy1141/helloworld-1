@@ -1059,6 +1059,37 @@ func pushSpoolDir() string {
 // fd，fstat/seek 语义照常），GetBody 用 io.NewSectionReader 基于该 fd 的 pread
 // 生成独立偏移的读取器，重定向重放与首次发送互不干扰。
 func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, maxBytes int64) (int64, error) {
+	return c.pushTarStream(ctx, localDir, remoteDir, maxBytes, func(w io.Writer, stats *archive.SkipStats) error {
+		return archive.TarGz(w, localDir, archive.Options{
+			MaxFileSize: 256 << 20,
+			SkipStats:   stats,
+			Logf:        log.Printf,
+			Context:     ctx,
+		})
+	})
+}
+
+// PushFilesStream 是 CAS 增量的一期传输形态：与 PushDirStream 同一 spool/
+// 协议，只把 paths 列出的变更文件打进 tar.gz（archive.TarGzSubset）。
+// paths 为空时不造包、不上网，直接返回 0（调用方应已按 want=0 跳过）。
+func (c *Client) PushFilesStream(ctx context.Context, localDir, remoteDir string, paths []string, maxBytes int64) (int64, error) {
+	if len(paths) == 0 {
+		return 0, nil
+	}
+	return c.pushTarStream(ctx, localDir, remoteDir, maxBytes, func(w io.Writer, stats *archive.SkipStats) error {
+		return archive.TarGzSubset(w, localDir, paths, archive.Options{
+			MaxFileSize: 256 << 20,
+			SkipStats:   stats,
+			Logf:        log.Printf,
+			Context:     ctx,
+		})
+	})
+}
+
+// pushTarStream 是 PushDirStream/PushFilesStream 共用的 spool 上传层：
+// tarFn 把 tar.gz 写进限额 writer，其余语义（立即 unlink、超限中止、
+// GetBody 重放）与 PushDirStream 注释一致。
+func (c *Client) pushTarStream(ctx context.Context, localDir, remoteDir string, maxBytes int64, tarFn func(w io.Writer, stats *archive.SkipStats) error) (int64, error) {
 	spool, err := os.CreateTemp(pushSpoolDir(), "bridge-push-*.tar.gz")
 	if err != nil {
 		return 0, fmt.Errorf("创建推送暂存文件失败（可用 BRIDGE_SYNC_SPOOL_DIR 指定可写目录）: %w", err)
@@ -1082,12 +1113,7 @@ func (c *Client) PushDirStream(ctx context.Context, localDir, remoteDir string, 
 
 	lw := &limitWriter{w: spool, max: maxBytes}
 	stats := &archive.SkipStats{}
-	err = archive.TarGz(lw, localDir, archive.Options{
-		MaxFileSize: 256 << 20,
-		SkipStats:   stats,
-		Logf:        log.Printf,
-		Context:     ctx,
-	})
+	err = tarFn(lw, stats)
 	if stats.Any() {
 		log.Printf("push: %s skipped %s", localDir, stats)
 	}

@@ -1720,7 +1720,7 @@ func (r *acpRunner) forcePushWorkspace(ctx context.Context, c *client.Client) er
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	_, transferred, err := r.pushWorkspaceWithMode(sctx, c, "migration", r.cfg.localCwd, r.cfg.remoteCwd, max)
+	_, transferred, err := r.pushWorkspaceWithModeManifest(sctx, c, "migration", r.cfg.localCwd, r.cfg.remoteCwd, max, local)
 	if err != nil {
 		return err
 	}
