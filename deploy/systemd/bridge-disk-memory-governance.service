@@ -5,6 +5,17 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# Delivered as files only; cron twin deploy/cron/bridge-disk-memory-governance.cron uses absolute /home/collin paths (choose one scheduler).
 # 默认 dry-run：只输出 disk/mem level 与 trigger，不写文件。
 # 确认状态线与候选后，在 ExecStart 尾部加 --apply 才会执行固定两个
 # 低风险保留脚本（transcript gzip、provider-status 历史清理）。

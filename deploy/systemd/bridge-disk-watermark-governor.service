@@ -5,6 +5,17 @@ After=local-fs.target
 
 [Service]
 Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# Cron twin deploy/cron/bridge-disk-watermark-governor.cron runs as collin with absolute paths; retention-converge.sh disables this timer in both scopes, hence the pin.
 # 磁盘水位告警：<9.5 GiB 记录 delegated 状态（不再调用旧 archive/tmp --apply
 # 子模块；回收由统一 disk-retention 负责），带冷却默认 3600s；<8.5 GiB 向
 # lane-inbox 写 blocked 告警事件并更新 status JSON（inbox 写失败回退

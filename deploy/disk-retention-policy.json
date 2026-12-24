@@ -165,6 +165,22 @@
     "migration_gate": "SETTLED-SESSIONS-MIGRATED",
     "metric": "apparent-bytes-fixed-count-3 (was count 6; hardlink apparent overcount mitigated by 3-slot cap; delete-one-add-one verified)"
   },
+  "executor_telemetry": {
+    "root": "~/.local/state/colab-lab",
+    "active_file": "executor-telemetry.jsonl",
+    "segment_patterns": [
+      "^executor-telemetry\\.[0-9]+\\.jsonl(\\.gz)?$",
+      "^executor-telemetry\\.jsonl\\.[0-9]+(\\.gz)?$",
+      "^executor-telemetry\\.jsonl-[0-9]{8}([-.][0-9]+)?(\\.gz)?$"
+    ],
+    "keep_segments": 5,
+    "max_total_bytes": 62914560,
+    "settle_minutes": 10,
+    "metric": "active segment bytes + rotated segment apparent bytes in root (non-recursive, exact segment-name patterns only); oldest settled rotated segments are deleted first until both keep_segments and max_total_bytes hold; 0 means unlimited for either limit",
+    "in_flight": "the active executor-telemetry.jsonl is never a deletion candidate (the colab-lab writer appends to it); a rotated segment younger than settle_minutes by mtime is in-flight (writer/rotator may still hold it) and is kept+reported; symlinks and non-regular files are never candidates; ordering is by mtime because rotation.go indices grow with age while logrotate indices shrink with age, so index order is not a safe common order; uncertain is kept",
+    "safety": "segment_patterns cover both namings with evidence or plausible out-of-repo origin: executor-telemetry.<n>.jsonl from internal/telemetry/rotation.go (rename-only, never deletes old segments; do not revive it as the deleter) and logrotate-style executor-telemetry.jsonl.<n> / dateext executor-telemetry.jsonl-YYYYMMDD from the out-of-repo 2026-12-21 cap whose exact naming is UNKNOWN; deploy/disk-retention.py is the only destructive writer and re-verifies basename pattern + inode at apply; byte cap may trim into the keep_segments window down to the newest settled segment, but never deletes the active segment, an unsettled segment, or the newest settled segment - residual over-cap is reported in summary.executor_telemetry.over_cap_bytes_after_plan",
+    "retention_window_note": "at the measured 2026-12-20 peak growth of ~468MiB/day, the 60MiB cap retains only ~3h of telemetry; that is the accepted cost of matching the incumbent out-of-repo 10MBx5 cap - raise max_total_bytes (and keep_segments) here if a longer diagnostic window is needed, the planner needs no code change"
+  },
   "session_git": {
     "root": "~/.local/state/bridge/session-git",
     "keep_per_session": 8,
@@ -267,6 +283,21 @@
         "value": 67108864,
         "source": "audit writer growth observed on control plane",
         "review_trigger": "audit consumer needs a longer window"
+      },
+      "executor_telemetry.keep_segments": {
+        "value": 5,
+        "source": "incumbent out-of-repo cap measured 2026-12-21: 10MB segments x5 rotated kept (60MB total incl. active); mechanism not in repo, alive-or-not UNKNOWN, silently lost on host migration - this class moves the cap into the single retention owner",
+        "review_trigger": "segment size changes from ~10MB, consumer needs a longer window, or the out-of-repo mechanism is found still running (double-trim is safe but must be retired)"
+      },
+      "executor_telemetry.max_total_bytes": {
+        "value": 62914560,
+        "source": "2026-12-20 production: executor-telemetry.jsonl reached 773MiB growing ~468MiB/day with no rotation; 2026-12-21 out-of-repo cap held it at 60MB (10MBx5); 60MiB at peak growth retains ~3h - accepted cost, configurable in policy without code change",
+        "review_trigger": "telemetry growth rate changes materially, a diagnostic incident needs >3h of history, or disk watermark pressure makes 60MiB unaffordable"
+      },
+      "executor_telemetry.settle_minutes": {
+        "value": 10,
+        "source": "same settle window as audit_log.settle_minutes; a just-rotated segment may still be held by the writer/rotator",
+        "review_trigger": "a settled segment is ever selected while still open (must be zero by construction) or rotation cadence drops below 10min at peak growth"
       },
       "db_baks.keep_per_family": {
         "value": 1,

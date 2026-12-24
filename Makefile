@@ -21,7 +21,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	docker-smoke docker-smoke-lane docker-smoke-control-cred \
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	test-session-backups-retention test-session-archive-retention test-disk-watermark-governor test-image-retention \
-	test-disk-retention test-disk-retention-cron test-disk-retention-wiring \
+	test-disk-retention test-disk-retention-cron test-disk-retention-wiring test-disk-unit-scope \
 	test-disk-retention-apply-gate test-retention-apply-r2 test-retention-enable-r2 \
 	disk-retention-cron-install disk-retention-cron-check \
 	disk-retention-cron-apply-install disk-retention-cron-apply-check \
@@ -131,6 +131,8 @@ test-disk-watermark-governor:
 # 统一分级保留策略：policy JSON 单一真相源、dry-run 清单、归档校验后删原、备份、session-git 已合判定、cap/lock/escape。
 test-disk-retention:
 	python3 deploy/test_disk_retention.py
+	python3 deploy/test_disk_retention_v3.py
+	python3 deploy/test_disk_retention_telemetry.py
 	python3 deploy/test_session_git_prune_acceptance.py
 	python3 deploy/test_disk_retention_r2_safety.py
 
@@ -161,6 +163,10 @@ test-retention-enable-r2:
 # 冷启接线：从 systemd/cron 定义取出真实入口并各跑一轮（隔离状态，dry-run）。
 test-disk-retention-wiring:
 	python3 deploy/test_disk_retention_wiring.py
+
+# disk/retention systemd unit scope 钉：User=/HOME= 防 system 误装 %h=/root。
+test-disk-unit-scope:
+	python3 deploy/test_disk_unit_scope.py
 
 # deploy agent：单测 + 冷启接线验收（真 ExecStart/Environment 消费者加载；无 docker 租约时冒烟如实 UNKNOWN）。
 test-deploy-agent:
