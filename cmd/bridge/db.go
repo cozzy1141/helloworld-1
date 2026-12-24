@@ -58,6 +58,10 @@ func cmdDB(args []string) {
 	credSinceMS := fs.Int64("since-ms", 0, "cred-events/cred-denials/cred-traffic: 起始 epoch ms（0=不限/默认窗口见子命令）")
 	credUntilMS := fs.Int64("until-ms", 0, "cred-events/cred-denials/cred-traffic: 结束 epoch ms（0=不限）")
 	credLimit := fs.Int("limit", 0, "cred-events/cred-denials/cred-traffic: 行数/桶上限（默认 200/20，clamp 2000/100）")
+	credSLO := fs.Bool("slo", false, "cred-traffic: bytes/归因 SLO 判定（PASS exit 0 / FAIL exit 1 / UNKNOWN exit 2；未给窗口时默认近 60m）")
+	credSLOMaxBytes := fs.Int64("slo-max-bytes", credevents.DefaultTrafficSLOMaxBytes, "cred-traffic -slo: broker bytes 预算（bytes_in+bytes_out，按 -slo-window-minutes 缩放；默认现行流量门 1MB/60m）")
+	credSLOWindowMin := fs.Int64("slo-window-minutes", credevents.DefaultTrafficSLOWindowMS/60000, "cred-traffic -slo: 预算窗口分钟数")
+	credSLOMinAttr := fs.Float64("slo-min-attribution-pct", credevents.DefaultTrafficSLOMinAttributionPct, "cred-traffic -slo: lane/repo 调整后归因完整率下限 %（0=不设下限）")
 	relayReconcile := fs.Bool("reconcile", false, "relay-bytes: 与 -relay-status 的当前值对账（不一致时 exit 1）")
 	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events/prune-events: 最大保留天数（0=默认 90 天 cred / 30 天 info events）")
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
@@ -83,7 +87,7 @@ func cmdDB(args []string) {
 	hbFrames := fs.Int("hb-frames", 0, "executor-heartbeat: 每个执行端收到 N 帧后退出（0=长驻）")
 	hbDuration := fs.Duration("hb-duration", 0, "executor-heartbeat: 运行时长后退出（0=长驻）")
 
-	flagArgs, rest := splitFlags(args, "json", "dry-run", "no-prune", "apply")
+	flagArgs, rest := splitFlags(args, "json", "dry-run", "no-prune", "apply", "slo")
 	fs.Parse(flagArgs)
 	sub := "help"
 	if len(rest) > 0 {
@@ -182,7 +186,12 @@ func cmdDB(args []string) {
 	case "cred-denials":
 		dbCredDenials(*dbPath, *credLane, *credRepo, *credRef, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "cred-traffic":
-		dbCredTraffic(*dbPath, *credLane, *credRepo, *credEntry, *credOp, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
+		if code := dbCredTraffic(*dbPath, *credLane, *credRepo, *credEntry, *credOp, *credSinceMS, *credUntilMS, *credLimit, *jsonOut, credTrafficSLOOptions{
+			enabled: *credSLO, maxBytes: *credSLOMaxBytes,
+			windowMinutes: *credSLOWindowMin, minAttributionPct: *credSLOMinAttr,
+		}); code != 0 {
+			os.Exit(code)
+		}
 	case "relay-bytes":
 		if code := dbRelayBytes(*dbPath, *statusPath, *credSinceMS, *relayReconcile, *jsonOut); code != 0 {
 			os.Exit(code)
@@ -271,7 +280,11 @@ cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|
 cred-denials           [-db PATH] [-lane X] [-repo X] [-ref X] [-entry X] [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读拒绝分布聚合 by code/reason/entry/lane/repo/ref（缺失 DB=空态）
 cred-traffic           [-db PATH] [-lane X] [-repo X] [-entry X] [-op fetch|push] [-since-ms N] [-until-ms N] [-limit N] [-json]
+                       [-slo [-slo-max-bytes N] [-slo-window-minutes N] [-slo-min-attribution-pct P]]
                        只读 git fetch/push 字节聚合 by repo/lane（traffic.git 行；缺失 DB=空态）
+                       -slo 加 bytes/归因 SLO 判定：默认门 1MB/60m broker bytes + 95% 调整后归因下限，
+                       PASS exit 0 / FAIL exit 1 / UNKNOWN（无行/缺失 DB）exit 2，未给窗口默认近 60m；
+                       判定只覆盖 broker git 面，direct-fetch/api/ai bytes 不在账内（输出标注盲区）
 relay-bytes            [-db PATH] [-relay-status PATH] [-since-ms N] [-reconcile] [-json]
                        只读 per-pool/per-face relay wire 字节（metrics_samples 当前行）；-reconcile 与状态文件对账，UNKNOWN/缺失不判 PASS
 prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
@@ -743,20 +756,101 @@ func dbCredDenials(dbPath, lane, repo, ref, entry string, sinceMS, untilMS int64
 	}
 }
 
-func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64, limit int, jsonOut bool) {
+// credTrafficSLOOptions carries the -slo* flags. Disabled (the default)
+// keeps cred-traffic output and exit code exactly as before; enabled adds
+// the EvaluateTrafficSLO verdict and maps it to the process exit code.
+type credTrafficSLOOptions struct {
+	enabled           bool
+	maxBytes          int64
+	windowMinutes     int64
+	minAttributionPct float64
+}
+
+func (o credTrafficSLOOptions) policy() credevents.TrafficSLOPolicy {
+	return credevents.TrafficSLOPolicy{
+		MaxBytes:              o.maxBytes,
+		WindowMS:              o.windowMinutes * 60000,
+		MinLaneAttributionPct: o.minAttributionPct,
+		MinRepoAttributionPct: o.minAttributionPct,
+	}
+}
+
+// credTrafficSLOExitCode: PASS=0, FAIL=1, UNKNOWN=2. UNKNOWN (no rows,
+// missing DB, unknown window) is nonzero so a gate script can never read
+// missing data as a pass, and distinct from FAIL so it can tell "over the
+// line" from "no evidence".
+func credTrafficSLOExitCode(v credevents.SLOVerdict) int {
+	switch v {
+	case credevents.SLOPass:
+		return 0
+	case credevents.SLOFail:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func printCredTrafficSLO(res credevents.TrafficSLOResult) {
+	pct := func(v float64) string {
+		if v < 0 {
+			return "unknown"
+		}
+		return fmt.Sprintf("%.1f%%", v)
+	}
+	fmt.Printf("slo verdict=%s bytes_total=%d bytes_limit=%d window_ms=%d requests=%d lane_attribution=%s repo_attribution=%s\n",
+		res.Verdict, res.BytesTotal, res.BytesLimit, res.WindowMS, res.Requests,
+		pct(res.LaneAttributionPct), pct(res.RepoAttributionPct))
+	for _, r := range res.Reasons {
+		fmt.Printf("slo reason: %s\n", r)
+	}
+	for _, b := range res.BlindSpots {
+		fmt.Printf("slo blind_spot: %s\n", b)
+	}
+}
+
+// dbCredTraffic prints the traffic.git rollup and returns the process exit
+// code: 0 without -slo (unchanged legacy behavior), otherwise the SLO
+// verdict mapping above. Query/validation errors exit 1 via dbImportErr.
+func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64, limit int, jsonOut bool, slo credTrafficSLOOptions) int {
 	op = strings.ToLower(strings.TrimSpace(op))
 	if op != "" && op != "fetch" && op != "push" {
 		dbImportErr("cred-traffic", fmt.Errorf("op must be fetch|push"), jsonOut)
 	}
+	if slo.enabled {
+		if slo.maxBytes <= 0 || slo.windowMinutes <= 0 ||
+			slo.minAttributionPct < 0 || slo.minAttributionPct > 100 {
+			dbImportErr("cred-traffic", fmt.Errorf("-slo-max-bytes/-slo-window-minutes must be > 0 and -slo-min-attribution-pct within [0,100]"), jsonOut)
+		}
+		// Rate judgement needs explicit bounds: default to the trailing
+		// policy window ending now (or at the given until).
+		if untilMS <= 0 {
+			untilMS = time.Now().UnixMilli()
+		}
+		if sinceMS <= 0 {
+			sinceMS = untilMS - slo.windowMinutes*60000
+		}
+	}
 	st, missing := dbCredQueryStore("cred-traffic", dbPath, jsonOut)
 	if missing {
-		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "traffic": credevents.EmptyTrafficStats(sinceMS, untilMS)}
+		traffic := credevents.EmptyTrafficStats(sinceMS, untilMS)
+		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "traffic": traffic}
+		var res credevents.TrafficSLOResult
+		if slo.enabled {
+			res = credevents.EvaluateTrafficSLO(traffic, slo.policy())
+			result["slo"] = res
+		}
 		if jsonOut {
 			writeJSON(os.Stdout, result)
 		} else {
 			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\nattribution lane=0/0 (0.0%%) repo=0/0 (0.0%%)\n", dbPath)
+			if slo.enabled {
+				printCredTrafficSLO(res)
+			}
 		}
-		return
+		if slo.enabled {
+			return credTrafficSLOExitCode(res.Verdict)
+		}
+		return 0
 	}
 	defer st.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -768,9 +862,20 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 	if err != nil {
 		dbImportErr("cred-traffic", err, jsonOut)
 	}
+	var res credevents.TrafficSLOResult
+	if slo.enabled {
+		res = credevents.EvaluateTrafficSLO(traffic, slo.policy())
+	}
 	if jsonOut {
-		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "traffic": traffic})
-		return
+		result := map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "traffic": traffic}
+		if slo.enabled {
+			result["slo"] = res
+		}
+		writeJSON(os.Stdout, result)
+		if slo.enabled {
+			return credTrafficSLOExitCode(res.Verdict)
+		}
+		return 0
 	}
 	fmt.Printf("db: %s since=%d until=%d\nrequests=%d bytes_in=%d bytes_out=%d\n",
 		st.Path(), traffic.SinceMS, traffic.UntilMS, traffic.Requests, traffic.BytesIn, traffic.BytesOut)
@@ -787,6 +892,11 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 			fmt.Printf("%s %s requests=%d bytes_in=%d bytes_out=%d\n", dim.name, b.Key, b.Requests, b.BytesIn, b.BytesOut)
 		}
 	}
+	if slo.enabled {
+		printCredTrafficSLO(res)
+		return credTrafficSLOExitCode(res.Verdict)
+	}
+	return 0
 }
 
 func dbPruneCredEvents(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut bool) {

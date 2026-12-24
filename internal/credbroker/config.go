@@ -265,6 +265,16 @@ type Config struct {
 	// broker relay byte-for-byte. Requires the encrypted keystore and the
 	// dedicated entry git/bridge-cred-direct.
 	DirectFetch bool `json:"direct_fetch,omitempty"`
+	// DirectFetchEnforce arms the relay-side fetch refusal gate: while on,
+	// broker-relayed fetch (info/refs?service=git-upload-pack and
+	// git-upload-pack) for a repository mapped to the direct-fetch
+	// installation is refused with code direct-fetch-required before any
+	// upstream hop, so packfiles only travel direct. Off by default and
+	// independent of DirectFetch: enabling the exchange alone never flips
+	// live relay behaviour, and enforcement can be rolled back on its own
+	// (set false, restart) without touching the exchange. Requires
+	// DirectFetch; push is never refused by this switch.
+	DirectFetchEnforce bool `json:"direct_fetch_enforce,omitempty"`
 	// DirectFetchAPIBase overrides the GitHub API base for the exchange. It is
 	// empty in production (https://api.github.com); only a loopback/private
 	// test fixture should set it.
@@ -372,6 +382,12 @@ func (c *Config) Validate() error {
 		// Direct fetch resolves the GitHub App private key from the encrypted
 		// keystore entry; without the keystore there is no key to sign with.
 		return fmt.Errorf("cred-broker: direct_fetch requires keystore")
+	}
+	if c.DirectFetchEnforce && !c.DirectFetch {
+		// Fail closed on a half-configured broker: refusing broker fetch
+		// while the direct-fetch exchange is off would strand every fetch
+		// for the mapped repositories with no alternative path.
+		return fmt.Errorf("cred-broker: direct_fetch_enforce requires direct_fetch")
 	}
 	if c.DirectFetchAPIBase != "" {
 		u, err := url.Parse(c.DirectFetchAPIBase)

@@ -89,7 +89,69 @@ func NewBundlePush(store *Store, audit *AuditLog, entries map[string]Entry, maxB
 
 // ServeHTTP handles POST /v1/bundle/<entry>/<owner>/<repo>.git.
 func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	entryName, entry, repo, d := b.route(r)
+	cw := &countingResponseWriter{ResponseWriter: w}
+	var cr *countingReadCloser
+	if r.Body != nil {
+		cr = &countingReadCloser{ReadCloser: r.Body}
+		r.Body = cr
+	}
+	w = cw
+
+	// Every bundle exchange leaves exactly one traffic.git row, mirroring
+	// the smart-HTTP relay: the uploaded bundle is pack bytes crossing the
+	// broker, and cred-traffic aggregates only traffic.git rows, so without
+	// this row the delegated-push bypass is invisible to byte attribution.
+	// BytesIn is the request body actually consumed (the bundle on the
+	// success path; denials before saveBundle consume nothing, exactly as
+	// on the relay), BytesOut the response body written back to the lane.
+	// The use.bundle authorization row stays byte-free, so nothing is
+	// counted twice. Detail names endpoint=bundle to tell these rows apart
+	// from relay rows for the same repo/lane.
+	var cap *Capability
+	var entryName, repo, ref string
+	defer func() {
+		ev := eventFor(cap)
+		ev.Event = "traffic.git"
+		ev.Entry = entryName
+		ev.Op = OpPush
+		if repo != "" {
+			ev.Repo = repo
+		}
+		ev.Ref = ref
+		ev.Detail = fmt.Sprintf("repo=%s endpoint=bundle status=%d", ev.Repo, cw.status)
+		if cw.denial != nil {
+			if ev.Entry == "" {
+				ev.Entry = cw.denial.Entry
+			}
+			ev.Code = string(cw.denial.Code)
+			if ev.Ref == "" {
+				ev.Ref = cw.denial.Scope
+			}
+		}
+		ev.Decision = "allow"
+		ev.Result = "ok"
+		switch {
+		case cw.denial != nil:
+			ev.Decision = "deny"
+			ev.Result = "denied"
+		case cw.status >= 500:
+			ev.Result = "error"
+		case cw.status >= 400:
+			ev.Decision = "deny"
+			ev.Result = "denied"
+		case cw.status == 0:
+			ev.Result = "error"
+		}
+		if cr != nil {
+			ev.BytesIn = cr.n
+		}
+		ev.BytesOut = cw.n
+		_ = b.audit.Write(ev)
+	}()
+
+	var entry Entry
+	var d *Denial
+	entryName, entry, repo, d = b.route(r)
 	if d != nil {
 		b.deny(w, nil, d, r)
 		return
@@ -99,7 +161,7 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Hint: "bundle push requires POST"}, r)
 		return
 	}
-	ref := strings.TrimSpace(r.Header.Get(bundleHeaderRef))
+	ref = strings.TrimSpace(r.Header.Get(bundleHeaderRef))
 	if ref == "" {
 		b.deny(w, nil, &Denial{Code: CodeBadRequest, Entry: entryName, Op: OpPush,
 			Hint: bundleHeaderRef + " is required"}, r)
@@ -118,7 +180,7 @@ func (b *BundlePush) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// One authorize call covers token, entry, operation, repo, ref pattern,
 	// protected refs, expiry and revocation: the same gate the smart-HTTP plane
 	// uses, so the two planes can never disagree about what a token may do.
-	cap, d := b.store.AuthorizePush(tokenFromRequest(r), entryName, repo, ref, isDelete)
+	cap, d = b.store.AuthorizePush(tokenFromRequest(r), entryName, repo, ref, isDelete)
 	if d != nil {
 		b.deny(w, cap, d, r)
 		return
@@ -724,6 +786,9 @@ func (b *BundlePush) auditAllow(cap *Capability, entry, repo, ref string, size i
 }
 
 func (b *BundlePush) deny(w http.ResponseWriter, cap *Capability, d *Denial, r *http.Request) {
+	if cw, ok := w.(*countingResponseWriter); ok {
+		cw.denial = d
+	}
 	ev := eventFor(cap)
 	ev.Event = "deny"
 	ev.Entry = d.Entry

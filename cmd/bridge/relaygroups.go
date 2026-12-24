@@ -337,26 +337,29 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 	agents := g.rs.Agents()
 	names := g.rs.BackendNames()
 	st := relayctl.GroupStatus{
-		ID:       g.id,
-		Listen:   g.listen,
-		Enabled:  enabled,
-		Agents:   len(agents),
-		Members:  names,
-		Backends: names,
-		Error:    errText,
-		Updated:  time.Now().Unix(),
+		ID:         g.id,
+		Listen:     g.listen,
+		Enabled:    enabled,
+		Agents:     len(agents),
+		AgentsZstd: g.rs.AgentsZstd(),
+		Members:    names,
+		Backends:   names,
+		Error:      errText,
+		Updated:    time.Now().Unix(),
 	}
 	// 后端端口级状态：绑端口失败与 REGISTER 被拒原因也落盘，
 	// 面板才能分清“端口被占用”与“没有执行端挂载”。
 	for _, bs := range g.rs.BackendStatuses() {
 		st.BackendStates = append(st.BackendStates, relayctl.BackendStatus{
-			Name:     bs.Name,
-			Addr:     bs.Addr,
-			Listen:   bs.Listen,
-			Error:    bs.Error,
-			FailedAt: bs.FailedAt,
-			Reject:   bs.Reject,
-			RejectAt: bs.RejectAt,
+			Name:            bs.Name,
+			Addr:            bs.Addr,
+			Listen:          bs.Listen,
+			Error:           bs.Error,
+			FailedAt:        bs.FailedAt,
+			Reject:          bs.Reject,
+			RejectAt:        bs.RejectAt,
+			AgentRegistered: bs.AgentRegistered,
+			ZstdNegotiated:  bs.ZstdNegotiated,
 		})
 	}
 	if r, ok := g.rs.LastReject(); ok {

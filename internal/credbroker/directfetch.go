@@ -71,6 +71,11 @@ type DirectFetchConfig struct {
 	Now        func() time.Time
 	CacheGuard time.Duration
 	RepoIDs    map[string]int64
+	// Enforce arms the relay-side fetch refusal gate
+	// (config.direct_fetch_enforce) with this exchange's repository table.
+	// Off by default: enabling the exchange alone leaves broker-relayed
+	// fetch untouched until the operator flips enforcement separately.
+	Enforce bool
 }
 
 type directFetchToken struct {
