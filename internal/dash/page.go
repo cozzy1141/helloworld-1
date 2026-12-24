@@ -1400,7 +1400,7 @@ body.modal-open .content{overflow:hidden}
           <div class="panel-head"><div><h2>后端</h2><p>列表只读；顶层负载门是 preflight 硬门 <span id="rtMaxLoadHint" class="mono"></span></p></div></div>
           <div class="panel-body">
             <div class="log-tools">
-              <label>负载门 max_load_per_cpu <input id="rtMaxLoad" class="input" type="number" min="0.1" step="0.1" value="1" /></label>
+              <label>负载门 max_load_per_cpu <input id="rtMaxLoad" class="input" type="number" min="0" step="0.1" value="0" /></label>
               <button class="btn primary" id="rtMaxLoadSave" type="button">保存负载门</button>
             </div>
             <div class="notice">preflight 的硬门槛：执行端 Load1 &gt; CPU × 该值即拒收（与内存/槽位无关）。2026-11-24 实测：2 核临时执行端、缺省 1.0 时线就是 Load1 &gt; 2.0，负载在 2.0 上下抖动时新会话一会儿能上一会儿被拒。注意 sched.json 里 remote 与临时执行端两段的 max_load_per_cpu 是另一套（只供 sched manager 用），改那里不影响 preflight；均衡打分也绕不过这道门。</div>
@@ -1426,7 +1426,7 @@ body.modal-open .content{overflow:hidden}
             <div class="sched-group"><h3>远程执行端（sched manager 准入）</h3>
               <div class="notice" id="scRemoteHint"></div>
               <div class="sched-grid">
-                <label>max_load_per_cpu <input id="scRemoteMaxLoad" class="input" type="number" min="0.1" step="0.1"></label>
+                <label>max_load_per_cpu <input id="scRemoteMaxLoad" class="input" type="number" min="0" step="0.1"></label>
                 <label>mem_reserve_mb <input id="scRemoteMemReserve" class="input" type="number" min="0" step="1"></label>
                 <label>safety <input id="scRemoteSafety" class="input" type="number" min="1" step="0.1"></label>
                 <label>queue_wait_s <input id="scRemoteQueueWait" class="input" type="number" min="0" step="1"></label>
@@ -1436,7 +1436,7 @@ body.modal-open .content{overflow:hidden}
             <div class="sched-group"><h3>临时执行端策略段（独立的更保守准入）</h3>
               <div class="notice" id="scLeasedHint"></div>
               <div class="sched-grid">
-                <label>max_load_per_cpu <input id="scLeasedMaxLoad" class="input" type="number" min="0.1" step="0.1"></label>
+                <label>max_load_per_cpu <input id="scLeasedMaxLoad" class="input" type="number" min="0" step="0.1"></label>
                 <label>enabled <span class="sched-inline"><input id="scLeasedEnabled" type="checkbox"> 启用</span></label>
                 <label>require_lease <span class="sched-inline"><input id="scLeasedRequireLease" type="checkbox"> 必须有效租约</span></label>
                 <label>drain_before_s <input id="scLeasedDrain" class="input" type="number" min="0" step="1"></label>
@@ -4169,7 +4169,7 @@ body.modal-open .content{overflow:hidden}
       var saveBtn=$('#rtSave'); if(saveBtn) saveBtn.hidden=!ME.is_admin;
       var sub=$('#settingssub'); if(sub) sub.textContent=(mode==='balance'?'负载均衡':'执行器优先')+' · '+((rt.order||[]).join(' → ')||'默认顺序');
       SETTINGS_BACKENDS=j.backends||[];
-      var ml=$('#rtMaxLoad'); if(ml) ml.value=(j.max_load_per_cpu||1);
+      var ml=$('#rtMaxLoad'); if(ml) ml.value=(j.max_load_per_cpu||0);
       var hint=$('#rtMaxLoadHint'); if(hint) hint.textContent='当前生效 '+((j.gates||[])[0]||{}).value+' （CPU×阈值）';
       // 三道负载门逐条展示：值来自磁盘，不再拿本实例内存里的旧值冒充。
       var gb=$('#stGates');
@@ -4235,7 +4235,7 @@ body.modal-open .content{overflow:hidden}
     if(e.target.closest('#rtMaxLoadSave')){
       if(!ME.is_admin) return;
       var v=parseFloat(($('#rtMaxLoad')&&$('#rtMaxLoad').value)||'');
-      if(isNaN(v)||v<=0){toast('max_load_per_cpu 必须 > 0','danger');return}
+      if(isNaN(v)||v<0){toast('max_load_per_cpu 不能为负（0=不设上限）','danger');return}
       try{
         var rr=await postDash('api/settings',{op:'save_backends',backends:SETTINGS_BACKENDS,max_load_per_cpu:v,expected:SETTINGS_VERSIONS});
         var jj=await rr.json();
@@ -4249,8 +4249,8 @@ body.modal-open .content{overflow:hidden}
       var payload;
       try{ payload=schedPayload(); }
       catch(pe){ toast('调度 JSON 字段格式错误：'+(pe.message||pe),'danger'); return; }
-      if(!(payload.remote.max_load_per_cpu>0)||!(payload.colab.max_load_per_cpu>0)){
-        toast('remote 与临时执行端 max_load_per_cpu 必须 > 0','danger'); return;
+      if(payload.remote.max_load_per_cpu<0||payload.colab.max_load_per_cpu<0){
+        toast('remote 与临时执行端 max_load_per_cpu 不能为负（0=不设上限）','danger'); return;
       }
       try{
         var sr2=await postDash('api/settings',{op:'save_sched',sched:payload,expected:SETTINGS_VERSIONS});
