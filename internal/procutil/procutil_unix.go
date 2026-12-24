@@ -7,16 +7,6 @@ import (
 	"syscall"
 )
 
-func childSysProcAttr(interactive bool) *syscall.SysProcAttr {
-	if interactive {
-		return &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	}
-	return &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGKILL,
-	}
-}
-
 func applyChildSysProcAttr(cmd *exec.Cmd, interactive bool) {
 	cmd.SysProcAttr = childSysProcAttr(interactive)
 }

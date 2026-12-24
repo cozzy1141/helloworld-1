@@ -211,6 +211,19 @@ class WSClient:
 
 
 def main():
+    if "--self-check" in sys.argv[1:]:
+        # Install-time smoke: proves the interpreter + script actually run
+        # on this executor (existence checks passed while python was absent
+        # on unicom-win and every lane died at MCP initialize).
+        sys.stdout.write("bridge-ws-mcp-client self-check ok\n")
+        sys.stdout.flush()
+        return
+    if os.name == "nt":
+        # CRT text mode would translate CRLF and treat Ctrl-Z as EOF on
+        # fds 0/1, corrupting MCP framing; force binary.
+        import msvcrt
+        msvcrt.setmode(0, os.O_BINARY)
+        msvcrt.setmode(1, os.O_BINARY)
     url = read_url()
     secret = read_secret()
     meta = {

@@ -32,6 +32,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/stickland1101/bridge/internal/execcap"
 )
 
 // Kind 取值。
@@ -137,6 +139,10 @@ type Policy struct {
 	Priority      int      `json:"priority,omitempty"`
 	MaxConcurrent int      `json:"max_concurrent,omitempty"`
 	Agents        []string `json:"agents,omitempty"`
+	// Capabilities 是执行端能力注册声明（os/arch/shell/path_style）：
+	// apply 写入 backends.json，派发匹配时作 health 自报缺失的兜底；
+	// 全空=unknown，兼容放行（见 execcap）。
+	Capabilities execcap.Capability `json:"capabilities,omitempty"`
 	// Tier 是执行端档位（T1..T4），供广义成本派发（P3-H2，影子模式）折算
 	// tier_weight。可选字段：缺失/未知一律按 1.0 处理（向后兼容旧文件）。
 	Tier string `json:"tier,omitempty"`
@@ -546,6 +552,16 @@ func (p *Policy) normalize() {
 	p.Provider = strings.ToLower(strings.TrimSpace(p.Provider))
 	p.Bootstrap.Profile = strings.ToLower(strings.TrimSpace(p.Bootstrap.Profile))
 	p.Bootstrap.PiVersion = strings.TrimSpace(p.Bootstrap.PiVersion)
+	p.Capabilities = p.Capabilities.Normalize()
+	if p.Capabilities.EnvType == "" && !p.Capabilities.Empty() {
+		// env_type 是注册事实：kind 已声明租约/常驻形态时据此补齐，
+		// 显式声明（如 container）优先，不覆盖。
+		if p.IsLeasedRuntime() {
+			p.Capabilities.EnvType = "leased"
+		} else {
+			p.Capabilities.EnvType = "resident"
+		}
+	}
 	p.Region = strings.TrimSpace(p.Region)
 	p.Size = strings.TrimSpace(p.Size)
 	p.Bootstrap.ArtifactsManifest = strings.TrimSpace(p.Bootstrap.ArtifactsManifest)
@@ -739,6 +755,9 @@ func (p Policy) validate(checkSecret bool) error {
 	}
 	if p.Provider != "" && !providerRe.MatchString(strings.ToLower(p.Provider)) {
 		return fmt.Errorf("provider %q 非法：只允许小写字母开头、字母/数字/-/_，最长 32", p.Provider)
+	}
+	if err := p.Capabilities.Validate(); err != nil {
+		return err
 	}
 	switch p.Bootstrap.Profile {
 	case "", BootstrapVMSystemd, BootstrapKernelBlocking, BootstrapDocker, BootstrapWindows:

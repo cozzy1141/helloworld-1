@@ -4,9 +4,9 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/procutil"
 )
 
@@ -132,25 +132,29 @@ func terminateGroup(pgid int) {
 	if groupIsActive(pgid) {
 		grace = 5 * time.Second
 	}
-	_ = procutil.SignalGroup(pgid, syscall.SIGTERM)
+	_ = platform.Current().Process().Signal(pgid, platform.SignalTerm, true)
 	go func() {
 		time.Sleep(grace)
 		if groupAlive(pgid) {
-			_ = procutil.SignalGroup(pgid, syscall.SIGKILL)
+			_ = platform.Current().Process().Signal(pgid, platform.SignalKill, true)
 		}
 	}()
 }
 
-func signalByName(name string) syscall.Signal {
+// signalByName resolves a wire signal name to the platform enum. HUP is
+// Unix-only: on Windows Process().Signal returns ErrUnsupportedSignal
+// instead of silently terminating the process (the old syscall.SIGHUP
+// constant mapped to TerminateProcess there).
+func signalByName(name string) (platform.Signal, bool) {
 	switch name {
 	case "TERM", "SIGTERM":
-		return syscall.SIGTERM
+		return platform.SignalTerm, true
 	case "INT", "SIGINT":
-		return syscall.SIGINT
+		return platform.SignalInt, true
 	case "KILL", "SIGKILL":
-		return syscall.SIGKILL
+		return platform.SignalKill, true
 	case "HUP", "SIGHUP":
-		return syscall.SIGHUP
+		return platform.SignalHup, true
 	}
-	return 0
+	return 0, false
 }

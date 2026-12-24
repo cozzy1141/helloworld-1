@@ -10,6 +10,7 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/sysprobe"
@@ -179,11 +180,16 @@ type killReq struct {
 	Signal string `json:"signal"`
 }
 
-var killSignals = map[string]syscall.Signal{
-	"TERM": syscall.SIGTERM,
-	"KILL": syscall.SIGKILL,
-	"INT":  syscall.SIGINT,
-	"HUP":  syscall.SIGHUP,
+var killSignals = map[string]platform.Signal{
+	"TERM": platform.SignalTerm,
+	"KILL": platform.SignalKill,
+	"INT":  platform.SignalInt,
+	"HUP":  platform.SignalHup, // Windows: ErrUnsupportedSignal -> 400, never a kill
+}
+
+// STOP/CONT have no platform enum yet; sigStop/sigCont are build-tag
+// isolated (paths_unix.go / paths_windows.go, -1 = unsupported).
+var killStopCont = map[string]syscall.Signal{
 	"STOP": sigStop,
 	"CONT": sigCont,
 }
@@ -216,7 +222,8 @@ func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
 		req.Signal = "TERM"
 	}
 	sig, ok := killSignals[req.Signal]
-	if !ok || sig < 0 {
+	stopCont, isStopCont := killStopCont[req.Signal]
+	if (!ok && !isStopCont) || (isStopCont && stopCont < 0) {
 		http.Error(w, "unsupported signal", http.StatusBadRequest)
 		return
 	}
@@ -224,7 +231,14 @@ func (s *Server) handleKill(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := procutil.SignalPID(req.PID, sig); err != nil {
+	var killErr error
+	if isStopCont {
+		killErr = procutil.SignalPID(req.PID, stopCont)
+	} else {
+		killErr = platform.Current().Process().Signal(req.PID, sig, false)
+	}
+	if killErr != nil {
+		err := killErr
 		http.Error(w, "kill failed: "+err.Error(), http.StatusBadRequest)
 		return
 	}

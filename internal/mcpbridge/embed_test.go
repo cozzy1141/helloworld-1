@@ -43,6 +43,7 @@ func TestClientScriptMarkers(t *testing.T) {
 // 也没有 pip。内嵌脚本一旦引入第三方依赖，在执行端上会直接 ImportError。
 func TestClientScriptStdlibOnly(t *testing.T) {
 	allowed := map[string]bool{
+		"msvcrt": true, // Windows stdlib only; imported under os.name == "nt" for binary stdio
 		"base64": true, "hashlib": true, "json": true, "os": true,
 		"socket": true, "ssl": true, "struct": true, "sys": true,
 		"threading": true, "time": true, "urllib.parse": true,
