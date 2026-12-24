@@ -173,6 +173,8 @@ func main() {
 		cmdAdmin(os.Args[2:])
 	case "cred":
 		cmdCred(os.Args[2:])
+	case "blobcas":
+		cmdBlobCAS(os.Args[2:])
 	case "version":
 		if len(os.Args) > 2 && (os.Args[2] == "-full" || os.Args[2] == "--full") {
 			fmt.Println(versionFull())
