@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +25,25 @@ import (
 // 旧 relay 不认识这个字段，应答里就没有，隧道自动以 v1 兼容模式运行。
 func Dial(ctx context.Context, registerURL, name, token string, opt tunnel.Options) (*tunnel.Mux, error) {
 	return DialWithLease(ctx, registerURL, name, token, "", opt)
+}
+
+// ErrZstdNotNegotiated：执行端 env BRIDGE_RELAY_ZSTD=on 但 REGISTER ack
+// 未确认支持的 zstd 版本（relay 未开/旧 relay/能力缺失）。fail-close 报错
+// 退出，禁止静默明文透传（frames=0 曾因此长期无声）。
+var ErrZstdNotNegotiated = errors.New("relay zstd not negotiated")
+
+func requireZstdNegotiated(envMode, ack string) error {
+	if ParseZstdMode(envMode) != ZstdOn {
+		return nil
+	}
+	for _, f := range strings.Fields(ack) {
+		if v, ok := strings.CutPrefix(f, "zstd="); ok {
+			if n, err := strconv.Atoi(v); err == nil && relayzstd.SupportedVersion(n) {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: BRIDGE_RELAY_ZSTD=on but ack %q lacks supported zstd=<version> (relay mode off/shadow or old relay/binary capability gap); refusing silent plaintext", ErrZstdNotNegotiated, ack)
 }
 
 // Identity 是阶段 3 的注册身份。RunID 对应 frp 的 runID：同一实例重连才
@@ -130,6 +150,10 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 			return nil, fmt.Errorf("%w: %s", permanent, ack)
 		}
 		return nil, fmt.Errorf("register rejected: %s", ack)
+	}
+	if err := requireZstdNegotiated(os.Getenv("BRIDGE_RELAY_ZSTD"), ack); err != nil {
+		ws.Close()
+		return nil, err
 	}
 	_ = ws.SetReadDeadline(time.Time{})
 	_ = ws.SetWriteDeadline(time.Time{})

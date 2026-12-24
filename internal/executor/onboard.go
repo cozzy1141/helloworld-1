@@ -358,6 +358,7 @@ func windowsBootstrapCommand(server, name string, roots []string) string {
 		"$ErrorActionPreference='Stop'; " +
 		"$env:BRIDGE_ENROLL_CODE='brg1_...'; " +
 		"$env:BRIDGE_ENROLL_SERVER=" + psSingleQuote(server) + "; " +
+		"$env:BRIDGE_RELAY_ZSTD='on'; " +
 		"$p=Join-Path $env:TEMP 'install-bridge.ps1'; " +
 		"Invoke-WebRequest " + psSingleQuote(windowsInstallScriptURL) + " -OutFile $p -UseBasicParsing; " +
 		"$s=((Invoke-WebRequest " + psSingleQuote(windowsBinarySHA256URL) + " -UseBasicParsing).Content -split '\\s+')[0]; " +
@@ -382,7 +383,9 @@ func RenderBootstrapPackage(p Policy) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# bootstrap 包：%s（provider=%s profile=%s）\n", p.Name, p.Provider, profile)
-	fmt.Fprintf(&b, "# serve 命令（token 只走环境变量或 0600/ACL 文件，不回显）：\n%s\n\n", ServeCommand(p))
+	fmt.Fprintf(&b, "# serve 命令（token 只走环境变量或 0600/ACL 文件，不回显）：\n%s\n", ServeCommand(p))
+	fmt.Fprintf(&b, "# 执行端 env 必须注入 serve 进程：BRIDGE_RELAY_ZSTD=on（frames=0 根治：此前只有 relay 侧 on、执行端未注入致明文透传）。\n")
+	fmt.Fprintf(&b, "# 能力回读断言：bridge version -full 须含 relayzstd=（>=1，当前构建为 2），REGISTER 日志须 zstd=true 且带 version；env=on 未协商时 serve fail-close 报错退出，不静默明文。\n\n")
 	switch profile {
 	case BootstrapWindows:
 		server := "https://" + tunnelHost(tunnel)
@@ -405,16 +408,16 @@ func RenderBootstrapPackage(p Policy) string {
 		}
 		fmt.Fprintf(&b, "# docker：\n")
 		fmt.Fprintf(&b, "docker build -t bridge-%s:%s - <<'EOF'\nFROM bridge-runner:%s\nEOF\n", p.Name, ver, ver)
-		fmt.Fprintf(&b, "docker run -d --name bridge-%s --restart unless-stopped --env-file /opt/bridge/bridge.env -v /work:/work %s\n\n", p.Name, ServeCommand(p))
+		fmt.Fprintf(&b, "docker run -d --name bridge-%s --restart unless-stopped --env-file /opt/bridge/bridge.env -e BRIDGE_RELAY_ZSTD=on -v /work:/work %s\n\n", p.Name, ServeCommand(p))
 	case BootstrapKernelBlocking:
 		fmt.Fprintf(&b, "# kernel-blocking（无 systemd 时的前台阻塞+自拉脚本，配合 nohup/supervisor 使用）：\n")
-		fmt.Fprintf(&b, "#!/bin/sh\n# bridge-runner-%s.sh\nwhile true; do\n  %s\n  sleep 3\ndone\n\n", p.Name, ServeCommand(p))
+		fmt.Fprintf(&b, "#!/bin/sh\n# bridge-runner-%s.sh\nexport BRIDGE_RELAY_ZSTD=on\nwhile true; do\n  %s\n  sleep 3\ndone\n\n", p.Name, ServeCommand(p))
 	default: // vm-systemd
 		fmt.Fprintf(&b, "# systemd unit（/etc/systemd/system/bridge-runner-%s.service）：\n", p.Name)
 		fmt.Fprintf(&b, "[Unit]\nDescription=Bridge Runner (%s, resident %s)\nAfter=network-online.target\nWants=network-online.target\n\n", p.Name, p.Provider)
-		fmt.Fprintf(&b, "[Service]\nType=simple\nUser=runner\nUMask=0077\nWorkingDirectory=/work\nEnvironmentFile=/opt/bridge/bridge.env\nExecStart=/opt/bridge/%s\nRestart=always\nRestartSec=3\n", ServeCommand(p))
+		fmt.Fprintf(&b, "[Service]\nType=simple\nUser=runner\nUMask=0077\nWorkingDirectory=/work\nEnvironmentFile=/opt/bridge/bridge.env\nEnvironment=BRIDGE_RELAY_ZSTD=on\nExecStart=/opt/bridge/%s\nRestart=always\nRestartSec=3\n", ServeCommand(p))
 		fmt.Fprintf(&b, "\n[Install]\nWantedBy=multi-user.target\n\n")
-		fmt.Fprintf(&b, "# 安装：install bridge -> /opt/bridge/bridge；token 文件内容写入 /opt/bridge/bridge.env 的 BRIDGE_TOKEN（0600）；systemctl daemon-reload && systemctl enable --now bridge-runner-%s\n\n", p.Name)
+		fmt.Fprintf(&b, "# 安装：install bridge -> /opt/bridge/bridge；token 文件内容写入 /opt/bridge/bridge.env 的 BRIDGE_TOKEN（0600），同文件须含 BRIDGE_RELAY_ZSTD=on；systemctl daemon-reload && systemctl enable --now bridge-runner-%s\n\n", p.Name)
 	}
 	fmt.Fprintf(&b, "# artifacts 安装列表：\n")
 	if p.Bootstrap.ArtifactsManifest != "" {
