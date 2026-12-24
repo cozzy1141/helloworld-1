@@ -36,8 +36,10 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import errno
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -53,13 +55,84 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import config  # noqa: E402
+import disk_guard  # noqa: E402
 from cred import PASS_ENV, VERSION, Vault, VaultError  # noqa: E402
+
+logger = logging.getLogger("colab_lab.vault_backup")
 
 DEFAULT_REMOTE = config.DEFAULT_BACKUP_REMOTE
 STATE_VERSION = 1
 #: 凭证库应该很小；超过这个尺寸多半是拿错文件了。
 MAX_VAULT_BYTES = 16 * 1024 * 1024
 RCLONE_TIMEOUT_S = 180.0
+
+#: Mirror/Drive fail-open contract (r3): one classifier, bounded retry, degrade.
+TRANSIENT = "transient"
+PERMANENT = "permanent"
+MIRROR_MAX_RETRIES = 2
+MIRROR_RETRY_BASE_S = 0.25
+MIRROR_RETRY_MAX_S = 1.0
+MIRROR_BACKOFF_BASE_S = 60.0
+MIRROR_BACKOFF_CAP_S = 3600.0
+
+_SECRET_RE = re.compile(r"(ya\d+\.[A-Za-z0-9_\-]{10})[A-Za-z0-9_\-]{6,}")
+_TRANSIENT_ERRNOS = frozenset(
+    {
+        errno.ENOSPC,
+        errno.EDQUOT,
+        errno.EIO,
+        errno.ETIMEDOUT,
+        errno.ECONNRESET,
+        errno.ECONNREFUSED,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.EAGAIN,
+        errno.EBUSY,
+    }
+)
+_PERMANENT_ERRNOS = frozenset(
+    {errno.ENOENT, errno.EACCES, errno.EPERM, errno.EISDIR, errno.ENOTDIR, errno.EINVAL}
+)
+_TRANSIENT_HINTS = (
+    "timeout",
+    "timed out",
+    "temporar",
+    "connection reset",
+    "connection refused",
+    "network",
+    "rate limit",
+    "too many requests",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "unavailable",
+    "try again",
+    "eof",
+    "broken pipe",
+)
+_PERMANENT_HINTS = (
+    "401",
+    "403",
+    "unauthorized",
+    "forbidden",
+    "permission denied",
+    "invalid_grant",
+    "token expired",
+    "invalid credentials",
+    "revoked",
+    "not found",
+    "404",
+    "不存在",
+    "拒绝",
+    "权限过宽",
+    "不是 colab-lab",
+    "不是普通文件",
+    "异常大",
+    "校验失败",
+    "找不到",
+)
 
 #: Drive 凭证统一到 vault 后用的条目前缀；rclone.conf 是纯生成物。
 #: 单账号时代是 `drive/oauth`；多账号后每账号一条 `drive/oauth/<slug>`。
@@ -104,6 +177,70 @@ Runner = Callable[..., subprocess.CompletedProcess]
 
 class BackupError(Exception):
     """rclone 失败、远端不一致、文件不是凭证库，都抛这个。"""
+
+    permanent: bool | None = None
+
+    def __init__(self, message: str = "", *, permanent: bool | None = None) -> None:
+        super().__init__(message)
+        self.permanent = permanent
+
+
+class MirrorTransientError(BackupError):
+    """Mirror/Drive 瞬时不可达（超时/网络/5xx/429）。"""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, permanent=False)
+
+
+class MirrorPermanentError(BackupError):
+    """Mirror/Drive 永久拒绝（401/403/远端格式坏）。"""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, permanent=True)
+
+
+def scrub_secrets(text: str) -> str:
+    """日志/状态里不出现明文 token（沿用既有 _scrub 规则）。"""
+    return _SECRET_RE.sub(r"\1…", text or "")
+
+
+def classify_backup_error(exc: BaseException) -> str:
+    """唯一错误分类点：transient / permanent。"""
+    if isinstance(exc, MirrorPermanentError):
+        return PERMANENT
+    if isinstance(exc, MirrorTransientError):
+        return TRANSIENT
+    if isinstance(exc, BackupError):
+        if exc.permanent is True:
+            return PERMANENT
+        if exc.permanent is False:
+            return TRANSIENT
+        text = str(exc).lower()
+        if any(hint in text for hint in _PERMANENT_HINTS):
+            return PERMANENT
+        if any(hint in text for hint in _TRANSIENT_HINTS):
+            return TRANSIENT
+        return TRANSIENT
+    if isinstance(
+        exc,
+        (VaultError, json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError, KeyError),
+    ):
+        return PERMANENT
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return TRANSIENT
+    if isinstance(exc, OSError):
+        if exc.errno in _PERMANENT_ERRNOS:
+            return PERMANENT
+        return TRANSIENT
+    return PERMANENT
+
+
+def _mirror_backoff_seconds(consecutive_failures: int) -> float:
+    """Bounded exponential backoff for degraded mirror state (cap 3600s)."""
+    if consecutive_failures <= 0:
+        return 0.0
+    exponent = min(consecutive_failures - 1, 20)
+    return min(MIRROR_BACKOFF_BASE_S * (2**exponent), MIRROR_BACKOFF_CAP_S)
 
 
 # ── 路径 ────────────────────────────────────────────────────────────────────
@@ -314,12 +451,31 @@ class Rclone:
                 timeout=timeout or self.timeout,
             )
         except FileNotFoundError as exc:  # pragma: no cover — 正常构造时已检查
-            raise BackupError(f"找不到 rclone：{self.binary}") from exc
+            raise BackupError(f"找不到 rclone：{self.binary}", permanent=True) from exc
         except subprocess.TimeoutExpired as exc:
-            raise BackupError(f"rclone 超时（>{timeout or self.timeout:.0f}s）：{args[0]}") from exc
+            raise MirrorTransientError(
+                f"rclone 超时（>{timeout or self.timeout:.0f}s）：{args[0]}"
+            ) from exc
         if cp.returncode != 0:
             detail = ((cp.stderr or "") + (cp.stdout or "")).strip()[:500]
-            raise BackupError(f"rclone {args[0]} 失败（rc={cp.returncode}）：{detail}")
+            low = detail.lower()
+            permanent = cp.returncode in (401, 403) or any(
+                hint in low
+                for hint in (
+                    "401",
+                    "403",
+                    "unauthorized",
+                    "forbidden",
+                    "invalid_grant",
+                    "token expired",
+                    "invalid credentials",
+                    "revoked",
+                )
+            )
+            message = f"rclone {args[0]} 失败（rc={cp.returncode}）：{detail}"
+            if permanent:
+                raise MirrorPermanentError(message)
+            raise MirrorTransientError(message)
         return cp
 
     def copyto(self, src: str, dst: str, *, timeout: float | None = None) -> None:
@@ -357,8 +513,56 @@ def _read_state(path: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _write_state(path: Path, value: dict[str, Any]) -> None:
-    _write_file_0600(path, json.dumps(value, indent=2, ensure_ascii=False).encode("utf-8"))
+#: 每个状态路径一个 ResilientStateWriter，降级期间内存态可跨调用保留/恢复补写。
+_STATE_WRITERS: dict[str, tuple[disk_guard.ResilientStateWriter, Any, Any, Any]] = {}
+
+
+def _get_state_writer(
+    path: Path,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], float] | None = None,
+    monotonic: Callable[[], float] | None = None,
+) -> disk_guard.ResilientStateWriter:
+    key = str(path.expanduser())
+    callbacks = (sleep, now, monotonic)
+    entry = _STATE_WRITERS.get(key)
+    if entry is None or entry[1:] != callbacks:
+        writer = disk_guard.ResilientStateWriter(
+            path,
+            label="vault_backup_state",
+            sleep=sleep or time.sleep,
+            now=now or time.time,
+            monotonic=monotonic or time.monotonic,
+        )
+        entry = (writer, *callbacks)
+        _STATE_WRITERS[key] = entry
+    return entry[0]
+
+
+def _write_state(
+    path: Path,
+    value: dict[str, Any],
+    *,
+    sleep: Callable[[float], None] | None = None,
+    now: Callable[[], float] | None = None,
+    monotonic: Callable[[], float] | None = None,
+) -> bool:
+    """原子写状态；ENOSPC/EDQUOT 等 OSError 退避后降级为内存态，绝不外抛。"""
+    writer = _get_state_writer(path, sleep=sleep, now=now, monotonic=monotonic)
+    try:
+        ok = writer.write(value)
+    except Exception as exc:  # noqa: BLE001 — 状态写失败绝不外抛
+        logger.warning(
+            "vault_backup_state_degraded path=%s label=%s error=%s",
+            path,
+            writer.label,
+            scrub_secrets(f"{type(exc).__name__}: {exc}")[:200],
+        )
+        return False
+    if not ok:
+        logger.warning("vault_backup_state_degraded path=%s label=%s", path, writer.label)
+    return ok
 
 
 # ── 备份 ────────────────────────────────────────────────────────────────────
@@ -409,6 +613,63 @@ def _archive_current(rc: Rclone, remote_file: str, history_dir: str) -> str | No
         tmp.unlink(missing_ok=True)
 
 
+def _degrade_backup(
+    *,
+    state_path: Path,
+    state: dict[str, Any],
+    plain: dict[str, Any],
+    remote: str,
+    error: BaseException,
+    error_class: str,
+    attempts: int,
+    history_file: str | None,
+    history_error: str | None,
+    sleep: Callable[[float], None] | None,
+) -> dict[str, Any]:
+    """Mirror 失败降级：写可见 degraded 状态并返回结构化结果，不抛给补台循环。"""
+    now = time.time()
+    failures = int(state.get("consecutive_failures") or 0) + 1
+    permanent = error_class == PERMANENT
+    backoff = 0.0 if permanent else _mirror_backoff_seconds(failures)
+    error_text = scrub_secrets(f"{type(error).__name__}: {error}")[:300]
+    degraded_state = dict(state)
+    degraded_state.update(
+        {
+            "version": STATE_VERSION,
+            "remote": remote,
+            "remote_file": plain["remote_file"],
+            "result": "degraded",
+            "status": "degraded",
+            "degraded": True,
+            "fail_open": True,
+            "error_class": error_class,
+            "last_error": error_text,
+            "consecutive_failures": failures,
+            "next_retry_at": (now + backoff) if not permanent else 0,
+            "alert": permanent,
+            "degraded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+            "last_attempt_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        }
+    )
+    _write_state(state_path, degraded_state, sleep=sleep)
+    return {
+        **plain,
+        "status": "degraded",
+        "reason": "mirror degraded",
+        "degraded": True,
+        "fail_open": True,
+        "error_class": error_class,
+        "error": error_text,
+        "attempts": attempts,
+        "consecutive_failures": failures,
+        "next_retry_at": degraded_state["next_retry_at"],
+        "alert": permanent,
+        "verified": False,
+        "history_file": history_file,
+        "history_error": history_error,
+    }
+
+
 def backup(
     vault_path: str | Path | None = None,
     *,
@@ -421,12 +682,19 @@ def backup(
     dry_run: bool = False,
     runner: Runner | None = None,
     timeout: float = RCLONE_TIMEOUT_S,
+    sleep: Callable[[float], None] | None = None,
+    max_retries: int = MIRROR_MAX_RETRIES,
+    retry_base_s: float = MIRROR_RETRY_BASE_S,
+    retry_max_s: float = MIRROR_RETRY_MAX_S,
 ) -> dict[str, Any]:
     """把 vault.json 的密文快照备份到远端。
 
-    返回 `{"status": "uploaded"|"unchanged"|"dry-run", ...}`。
+    返回 `{"status": "uploaded"|"unchanged"|"dry-run"|"degraded", ...}`。
     默认 `force=False`：本地哈希与上次成功上传一致且远端仍一致时跳过。
+    Mirror/Drive 不可达时按 transient/permanent 分类退避/降级，返回
+    `degraded=true` 的结构化结果，不阻塞补台循环。
     """
+    sleep_fn = sleep or time.sleep
     source = Path(vault_path or default_vault_path()).expanduser().resolve()
     if not source.exists():
         raise BackupError(f"仓库不存在：{source}（先跑 cred.py init）")
@@ -485,7 +753,40 @@ def backup(
         # 状态文件说传过；再确认远端还在且内容一致（远端可能被删/被换）。
         try:
             if _download_sha(rc, remote_file) == digest:
-                return {**plain, "status": "unchanged", "reason": "state+remote match"}
+                was_degraded = bool(state.get("degraded") or state.get("consecutive_failures"))
+                if was_degraded:
+                    _write_state(
+                        state_path,
+                        {
+                            "version": STATE_VERSION,
+                            "remote": remote,
+                            "remote_file": remote_file,
+                            "sha256": digest,
+                            "size": size,
+                            "uploaded_at": state.get("uploaded_at")
+                            or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "result": "unchanged",
+                            "status": "unchanged",
+                            "degraded": False,
+                            "fail_open": True,
+                            "error_class": "",
+                            "last_error": "",
+                            "consecutive_failures": 0,
+                            "next_retry_at": 0,
+                            "alert": False,
+                            "degraded_at": "",
+                            "recovered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        },
+                        sleep=sleep_fn,
+                    )
+                return {
+                    **plain,
+                    "status": "unchanged",
+                    "reason": "state+remote match",
+                    "degraded": False,
+                    "fail_open": True,
+                    "recovered": was_degraded,
+                }
         except BackupError:
             reason = "remote missing or unreadable"
         else:
@@ -499,22 +800,73 @@ def backup(
         history_file = _archive_current(rc, remote_file, history_dir)
     except BackupError as exc:
         # 历史版本失败不阻止本次备份，但要在结果里可见。
-        history_error = str(exc)[:300]
+        history_error = scrub_secrets(str(exc))[:300]
 
     fd, name = tempfile.mkstemp(prefix="colab-lab-snapshot-", suffix=".json")
     os.close(fd)
     snapshot = Path(name)
+    backoff = disk_guard.ExponentialBackoff(
+        sleep=sleep_fn,
+        base_s=retry_base_s,
+        max_s=retry_max_s,
+        max_retries=max_retries,
+    )
+    attempts = 0
     try:
         os.chmod(snapshot, 0o600)
-        snapshot.write_bytes(data)
-        rc.copyto(str(snapshot), remote_file)
-        if verify:
-            remote_digest = _download_sha(rc, remote_file)
-            if remote_digest != digest:
-                raise BackupError(
-                    "上传后校验失败：远端 sha256 与本地不一致"
-                    f"（local={digest[:16]} remote={remote_digest[:16]}）。未更新状态。"
+        while True:
+            attempts += 1
+            try:
+                snapshot.write_bytes(data)
+                rc.copyto(str(snapshot), remote_file)
+                if verify:
+                    remote_digest = _download_sha(rc, remote_file)
+                    if remote_digest != digest:
+                        raise BackupError(
+                            "上传后校验失败：远端 sha256 与本地不一致"
+                            f"（local={digest[:16]} remote={remote_digest[:16]}）。未更新状态。"
+                        )
+                break
+            except Exception as exc:  # noqa: BLE001 — 统一分类后决定重试/降级
+                # 上传后校验不一致属于本地/远端完整性错误，保持 fail-closed。
+                if isinstance(exc, BackupError) and "校验失败" in str(exc):
+                    raise
+                error_class = classify_backup_error(exc)
+                if error_class == PERMANENT:
+                    return _degrade_backup(
+                        state_path=state_path,
+                        state=state,
+                        plain=plain,
+                        remote=remote,
+                        error=exc,
+                        error_class=error_class,
+                        attempts=attempts,
+                        history_file=history_file,
+                        history_error=history_error,
+                        sleep=sleep_fn,
+                    )
+                delay = backoff.next_delay()
+                if delay is None:
+                    return _degrade_backup(
+                        state_path=state_path,
+                        state=state,
+                        plain=plain,
+                        remote=remote,
+                        error=exc,
+                        error_class=error_class,
+                        attempts=attempts,
+                        history_file=history_file,
+                        history_error=history_error,
+                        sleep=sleep_fn,
+                    )
+                logger.warning(
+                    "vault_backup_mirror_retry attempt=%d error_class=%s delay=%.3f error=%s",
+                    attempts,
+                    error_class,
+                    delay,
+                    scrub_secrets(str(exc))[:200],
                 )
+                backoff.wait(delay)
     finally:
         snapshot.unlink(missing_ok=True)
 
@@ -527,7 +879,17 @@ def backup(
             "sha256": digest,
             "size": size,
             "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "result": "uploaded",
+            "status": "uploaded",
+            "degraded": False,
+            "fail_open": True,
+            "error_class": "",
+            "last_error": "",
+            "consecutive_failures": 0,
+            "next_retry_at": 0,
+            "alert": False,
         },
+        sleep=sleep_fn,
     )
     return {
         **plain,
@@ -674,9 +1036,11 @@ def status(
         result["remote_stat"] = {"error": str(exc)}
 
     state = result["state"]
+    result["degraded"] = bool(isinstance(state, dict) and state.get("degraded"))
     result["in_sync"] = bool(
         result["local"]
         and isinstance(state, dict)
+        and not result["degraded"]
         and state.get("sha256") == result["local"]["sha256"]
         and state.get("remote_file") == remote_file
         and "error" not in (result.get("remote_stat") or {})
@@ -1385,6 +1749,13 @@ def _human_status(value: dict[str, Any]) -> str:
         f"state : {'in sync' if value.get('in_sync') else 'stale/missing'}"
         f"  last={state.get('uploaded_at', '?')}  sha256={str(state.get('sha256', ''))[:16]}"
     )
+    if state.get("degraded"):
+        lines.append(
+            f"degraded: true  error_class={state.get('error_class', '?')}"
+            f"  failures={state.get('consecutive_failures', '?')}"
+            f"  next_retry_at={state.get('next_retry_at', 0)}"
+            f"  last_error={str(state.get('last_error', ''))[:160]}"
+        )
     return "\n".join(lines)
 
 
@@ -1493,6 +1864,16 @@ def main(argv: list[str] | None = None) -> int:
                     f"backup unchanged：{result['remote_file']}"
                     f"（{result['size']} bytes，sha256 {result['sha256'][:16]}）"
                 )
+            elif result.get("degraded"):
+                # Fail-open：镜像不可达时退出 0，避免阻塞补台；状态里保留真行。
+                print(
+                    f"backup degraded (fail-open)：{result['remote_file']}"
+                    f"  error_class={result['error_class']}  attempts={result.get('attempts')}"
+                    f"  error={result.get('error', '')[:200]}",
+                    file=sys.stderr,
+                )
+                if result.get("history_error"):
+                    print(f"警告：历史版本归档失败：{result['history_error']}", file=sys.stderr)
             else:
                 print(
                     f"backup ok：{result['vault']} -> {result['remote_file']}"
@@ -1503,7 +1884,11 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"history: {result['history_file']}")
                 if result.get("history_error"):
                     print(f"警告：历史版本归档失败：{result['history_error']}", file=sys.stderr)
-            if args.prune_history_days > 0 and result["status"] != "dry-run":
+            if (
+                args.prune_history_days > 0
+                and result["status"] != "dry-run"
+                and not result.get("degraded")
+            ):
                 _remote_dir, _file, history = remote_paths(args.remote)
                 rc = Rclone(args.rclone, config=args.config, timeout=args.timeout)
                 try:
