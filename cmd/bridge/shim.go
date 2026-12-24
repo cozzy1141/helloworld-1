@@ -532,6 +532,20 @@ func (r *shimRun) applyPlacement(cands []client.Backend) ([]client.Backend, bool
 	return cands, false, 0
 }
 
+// pushSuppressed reports whether workspace push is in shadow/off mode via
+// either BRIDGE_WORKSPACE_PUSH_MODE or the legacy BRIDGE_PUSH_SHADOW flag.
+func pushSuppressed() bool {
+	switch strings.ToLower(strings.TrimSpace(envOr("BRIDGE_WORKSPACE_PUSH_MODE", ""))) {
+	case "shadow", "off":
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(envOr("BRIDGE_PUSH_SHADOW", ""))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 // prepareBackend 为一次转发做准备：取 health、自动推送、认证同步、磁盘检查。
 // 返回 (health, sessionsDir, ok)：ok=false 时调用方换下一个后端。
 func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Health, string, bool) {
@@ -546,14 +560,11 @@ func (r *shimRun) prepareBackend(c *client.Client, b client.Backend) (client.Hea
 	// 避免每次都白传几十 MB。
 	// BRIDGE_PUSH_SHADOW 为真（1/true/yes/on）时：只写 manifest sidecar，不造 tar、
 	// 不调用 PushDirStream，避免全量目录外送导致 443 外送 TX 尖峰。
-	if r.cfg.AutoPush {
-		if isPushShadow := strings.EqualFold(envOr("BRIDGE_PUSH_SHADOW", ""), "1") ||
-			strings.EqualFold(envOr("BRIDGE_PUSH_SHADOW", ""), "true") ||
-			strings.EqualFold(envOr("BRIDGE_PUSH_SHADOW", ""), "yes") ||
-			strings.EqualFold(envOr("BRIDGE_PUSH_SHADOW", ""), "on"); isPushShadow {
-			r.logf.Printf("AUTOPUSH-SHADOW-SKIP push-shadow enabled, skip full push cwd=%s", r.cwd)
-			return h, sessionsDir, false
-		}
+	if r.cfg.AutoPush && pushSuppressed() {
+		// shadow/off: skip full push but keep the backend usable; returning
+		// ok=false here made every backend look unavailable and fell back local.
+		r.logf.Printf("AUTOPUSH-SHADOW-SKIP push suppressed mode=%s shadow=%s cwd=%s", envOr("BRIDGE_WORKSPACE_PUSH_MODE", ""), envOr("BRIDGE_PUSH_SHADOW", ""), r.cwd)
+	} else if r.cfg.AutoPush {
 		pushStart := time.Now()
 		if st, serr := c.Stat(r.ctx, r.remoteCwd); serr != nil {
 			r.logf.Printf("AUTOPUSH-SKIP backend=%s stat_err=%v", b.Name, serr)
