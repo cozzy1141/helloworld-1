@@ -1014,6 +1014,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	}
 	terminalBackoffs := 0
 	allowExpiredOnce := false
+	// SPAWN-PARKED: parkEntered 在 enterSuspend 首次成功时置位且永不清除
+	// (suspendActive 会被 tryTerminalResume 清掉, 不能用它判 PARKED)。
+	parkEntered := false
+	var parkEnteredAt time.Time
 	// enterSuspend 在尝试预算耗尽 / 无可替代 / 瞬时探针耗尽时进入有界挂起：
 	// 把 deadline 固定放宽到 start+suspendCap（单一墙钟锚点，不按 now 滚动
 	// 重置），重置本轮租约名额以便租约恢复后继续接棒。只对可恢复（transient）
@@ -1048,6 +1052,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			releaseSuspend = registerNoAltSuspend(r.cfg.trace, why)
 			suspendRegistered = true
 			lastHB = now
+		}
+		if !parkEntered {
+			parkEntered = true
+			parkEnteredAt = now
 		}
 		return true
 	}
@@ -1573,7 +1581,16 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	r.decisionf("spawn", "fail", finalCode, "backend=%s recoverable=%v reason=%s", exhaustedTo, recoverable, reason)
 	r.surfaceFatalExhausted(code, curName, msg, recoverable)
 	if !recoverable {
-		r.noteMigrationBlocked(code, reason, msg)
+		// SPAWN-PARKED 到期门: 曾进 suspend + transient + 不可恢复 +
+		// ctx 未取消 (operator cancel 不复活) + suspend deadline 已到期
+		// -> PARKED 扩展 blocked 请求 successor; 否则原 blocked。
+		parked := parkEntered && transient && !recoverable &&
+			r.ctx.Err() == nil && !nowDone.Before(suspendDeadline)
+		if parked {
+			r.noteMigrationParked(code, reason, msg, parkEnteredAt, suspendDeadline, nowDone, start)
+		} else {
+			r.noteMigrationBlocked(code, reason, msg)
+		}
 	}
 	r.endTaskWithCode(1, msg, finalCode)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
