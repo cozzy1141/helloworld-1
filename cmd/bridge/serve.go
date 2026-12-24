@@ -187,7 +187,7 @@ func cmdServe(args []string) {
 		AllowSession:       *session,
 		ReadOnly:           *readOnly,
 		ChildHome:          *childHome,
-		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode, config.EnvPushShadow),
+		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode, config.EnvPushShadow, config.EnvWorkspacePushIncr, config.EnvSessionGitDedupZstd),
 		SessionDetachGrace: *sessionGrace,
 		SessionSuspendTTL:  *sessionSuspendTTL,
 		SessionReplayBytes: *replayBytes,

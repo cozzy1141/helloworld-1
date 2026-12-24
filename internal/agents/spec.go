@@ -362,6 +362,8 @@ func driverEnvWhitelist(d Driver) string {
 const (
 	workspacePushModeEnvName = "BRIDGE_WORKSPACE_PUSH_MODE"
 	pushShadowEnvName        = "BRIDGE_PUSH_SHADOW"
+	workspacePushIncrEnvName = "BRIDGE_WORKSPACE_PUSH_INCREMENTAL"
+	sessionGitDedupEnvName   = "BRIDGE_SESSION_GIT_SNAPSHOT_DEDUP_ZSTD"
 )
 
 // injectPushEnv 把控制面当前的推送模式与 push shadow 开关带进 spec 的
@@ -371,7 +373,7 @@ func injectPushEnv(env map[string]string) {
 	if env == nil {
 		return
 	}
-	for _, name := range []string{workspacePushModeEnvName, pushShadowEnvName} {
+	for _, name := range []string{workspacePushModeEnvName, pushShadowEnvName, workspacePushIncrEnvName, sessionGitDedupEnvName} {
 		v, ok := os.LookupEnv(name)
 		if !ok || strings.TrimSpace(v) == "" {
 			continue
