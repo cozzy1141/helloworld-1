@@ -1061,7 +1061,11 @@ func findTranscript(externalID string) string {
 		return ""
 	}
 	base := filepath.Join(home, ".local", "share", "codeg", "acp-transcripts", "*")
-	matches, _ := filepath.Glob(filepath.Join(base, externalID+".jsonl"))
+	// 双读优先级与 transcriptz.Resolve 一致：活跃 .jsonl.zst > 明文 > .gz 归档。
+	matches, _ := filepath.Glob(filepath.Join(base, externalID+".jsonl.zst"))
+	if len(matches) == 0 {
+		matches, _ = filepath.Glob(filepath.Join(base, externalID+".jsonl"))
+	}
 	if len(matches) == 0 {
 		matches, _ = filepath.Glob(filepath.Join(base, externalID+".jsonl.gz"))
 	}

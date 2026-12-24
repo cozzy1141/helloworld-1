@@ -392,7 +392,8 @@ func scanTranscriptCandidates(root string, now time.Time, archiveAfter time.Dura
 		scanned++
 		lower := strings.ToLower(d.Name())
 		if !strings.HasSuffix(lower, ".jsonl") {
-			if strings.HasSuffix(lower, ".jsonl.gz") || strings.HasSuffix(lower, ".gz") {
+			if strings.HasSuffix(lower, ".jsonl.gz") || strings.HasSuffix(lower, ".gz") || strings.HasSuffix(lower, ".jsonl.zst") {
+				// .jsonl.zst 已是落盘压缩格式，不再走 gz 归档路。
 				skipped["already-compressed"]++
 			} else {
 				skipped["not-jsonl"]++
