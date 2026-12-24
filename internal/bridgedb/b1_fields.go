@@ -34,6 +34,8 @@ var B1EventKinds = map[string]bool{
 	"reopened": true, "escape_attributed": true,
 	"incident_sample_appended": true, "incident_reopened": true,
 	"usage_recorded": true, "guardrail_override_claimed": true,
+	"side_effect_requested": true, "side_effect_acked": true,
+	"zombie_write_rejected": true, "successor_created": true, "circuit_open": true,
 	"model_probe": true, "model_mismatch": true, "decision": true,
 	// Pre-B1 kinds already written by task_tracking.go stay valid.
 	"created": true, "observed": true, "claimed": true, "started": true,
