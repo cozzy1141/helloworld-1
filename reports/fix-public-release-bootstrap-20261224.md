@@ -32,7 +32,7 @@ repo=colab-lab
 无。
 
 ## 5. 支头
-- HEAD: d10dcea630ea6c93f1bca413cd93c5d074d2fff3
+- HEAD: c57ca1df2e6a15e0e758b2010950fa0dc8bc01da
 - branch: fix/public-release-bootstrap-20261224
 ---
 PUBLIC-RELEASE-BOOTSTRAP-DONE
