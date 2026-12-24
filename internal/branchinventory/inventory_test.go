@@ -9,12 +9,13 @@ import (
 )
 
 type fakeRunner struct {
-	t        *testing.T
-	heads    string
-	present  map[string]bool
-	ancestor map[string]bool
-	common   map[string]bool
-	calls    [][]string
+	t          *testing.T
+	heads      string
+	present    map[string]bool
+	ancestor   map[string]bool
+	common     map[string]bool
+	revListErr map[string]bool
+	calls      [][]string
 }
 
 func (f *fakeRunner) Run(_ context.Context, _ string, args ...string) branchcleanup.CmdResult {
@@ -28,6 +29,18 @@ func (f *fakeRunner) Run(_ context.Context, _ string, args ...string) branchclea
 			return branchcleanup.CmdResult{}
 		}
 		return branchcleanup.CmdResult{ExitCode: 128}
+	case "rev-list":
+		if f.revListErr[args[1]] {
+			return branchcleanup.CmdResult{ExitCode: 128, Stderr: "fatal: bad object"}
+		}
+		var out strings.Builder
+		for pair := range f.ancestor {
+			parts := strings.Split(pair, " ")
+			if len(parts) == 2 && parts[1] == args[1] {
+				out.WriteString(parts[0] + "\n")
+			}
+		}
+		return branchcleanup.CmdResult{Stdout: out.String()}
 	case "merge-base":
 		if len(args) > 1 && args[1] == "--is-ancestor" {
 			if f.ancestor[args[2]+" "+args[3]] {
@@ -133,7 +146,7 @@ func TestInventoryClassifiesWithoutFetching(t *testing.T) {
 	}
 	for _, call := range r.calls {
 		switch call[0] {
-		case "ls-remote", "cat-file", "merge-base":
+		case "ls-remote", "cat-file", "merge-base", "rev-list":
 		default:
 			t.Fatalf("inventory must never mutate or fetch: %v", call)
 		}

@@ -26,6 +26,25 @@ type InboxResult struct {
 
 var inboxEventFileRe = regexp.MustCompile(`^(\d+)-([a-z]+)-(\d{8}T\d{6}Z)\.json$`)
 
+type inboxCheckpointRepo struct {
+	Path             string `json:"path"`
+	Head             string `json:"head"`
+	Branch           string `json:"branch"`
+	Dirty            bool   `json:"dirty"`
+	CheckpointRef    string `json:"checkpoint_ref"`
+	CheckpointCommit string `json:"checkpoint_commit"`
+	CheckpointAt     int64  `json:"checkpoint_at"`
+}
+
+type inboxCheckpoint struct {
+	Ref          string                `json:"ref"`
+	Commit       string                `json:"commit"`
+	At           int64                 `json:"at"`
+	Status       string                `json:"status"`
+	SnapshotPath string                `json:"snapshot_path"`
+	Repos        []inboxCheckpointRepo `json:"repos"`
+}
+
 type inboxPayload struct {
 	EventID      string `json:"event_id"`
 	ExternalID   string `json:"external_id"`
@@ -41,6 +60,29 @@ type inboxPayload struct {
 	StopReason   string `json:"stop_reason"`
 	Model        string `json:"model"`
 	TaskClass    string `json:"task_class"`
+	// SPAWN-PARKED 扩展字段 (acp-remote migrate_parked.go 写): 以前被
+	// 静默丢弃, 现在解析并落 parked_* evidence + 触发 successor 入队。
+	State               string           `json:"state"`
+	Classification      string           `json:"classification"`
+	Requeue             bool             `json:"requeue"`
+	SuccessorRequested  bool             `json:"successor_requested"`
+	SuccessorDispatchID string           `json:"successor_dispatch_id"`
+	DispatchID          string           `json:"dispatch_id"`
+	ErrorCode           string           `json:"error_code"`
+	ParkedSinceMS       int64            `json:"parked_since_ms"`
+	SuspendDeadlineMS   int64            `json:"suspend_deadline_ms"`
+	ElapsedMS           int64            `json:"elapsed_ms"`
+	Checkpoint          *inboxCheckpoint `json:"checkpoint"`
+	PromptRef           string           `json:"prompt_ref"`
+	PromptRefStatus     string           `json:"prompt_ref_status"`
+	RemoteCwd           string           `json:"remote_cwd"`
+	LocalCwd            string           `json:"local_cwd"`
+}
+
+// isParked 识别 PARKED 扩展 blocked: 不新增状态枚举, 靠
+// classification + successor_requested (state=PARKED 为记录形态)。
+func (p inboxPayload) isParked() bool {
+	return p.Classification == parkedClassification && p.SuccessorRequested
 }
 
 // DefaultInboxRoot returns the configured lane-inbox root.
@@ -165,6 +207,14 @@ func (l *Ledger) IngestInbox(ctx context.Context, root string, since time.Time) 
 			n, _ := res2.RowsAffected()
 			if n == 0 {
 				res.Skipped++
+				// SPAWN-PARKED ④b: PARKED 行已入但 successor 未入的
+				// 中间态 (崩溃在 apply/enqueue 前) 靠重放补入; apply
+				// 与入队都幂等 (确定性 dispatch_id + 唯一约束)。
+				if kind == "blocked" && payload.isParked() {
+					if err := l.applyInboxEvent(ctx, laneID, seq, kind, payload, summary, branch, commit, marker, createdAt); err != nil {
+						res.Errors++
+					}
+				}
 				continue
 			}
 			res.New++
@@ -289,9 +339,55 @@ func (l *Ledger) applyInboxEvent(ctx context.Context, laneID string, seq int64, 
 			}
 			x.FailureClass = fc
 			mergeStrings(&x.LastError, summary)
+			parked := p.isParked()
+			if parked {
+				// SPAWN-PARKED: 落 parked_* evidence (successor 入队
+				// 的全部输入, tick 补入不依赖 inbox 文件还在)。
+				// successor_status/ticket_id 由 requeueParked 维护,
+				// 重放不得清掉已入队标记。
+				ev := map[string]any{
+					"parked_state":                 p.State,
+					"parked_classification":        p.Classification,
+					"parked_successor_requested":   true,
+					"parked_successor_dispatch_id": parkedSuccessorIDFor(*x, p),
+					"parked_dispatch_id":           strings.TrimSpace(p.DispatchID),
+					"parked_since_ms":              p.ParkedSinceMS,
+					"parked_suspend_deadline_ms":   p.SuspendDeadlineMS,
+					"parked_elapsed_ms":            p.ElapsedMS,
+					"parked_error_code":            strings.TrimSpace(p.ErrorCode),
+					"parked_trace":                 strings.TrimSpace(p.Trace),
+					"parked_prompt_ref_status":     strings.TrimSpace(p.PromptRefStatus),
+					"parked_remote_cwd":            strings.TrimSpace(p.RemoteCwd),
+					"parked_local_cwd":             strings.TrimSpace(p.LocalCwd),
+					"parked_at_ms":                 createdAt,
+				}
+				if p.Checkpoint != nil {
+					ev["parked_checkpoint_ref"] = p.Checkpoint.Ref
+					ev["parked_checkpoint_commit"] = p.Checkpoint.Commit
+					ev["parked_checkpoint_at"] = p.Checkpoint.At
+					ev["parked_checkpoint_status"] = p.Checkpoint.Status
+					ev["parked_snapshot_path"] = p.Checkpoint.SnapshotPath
+					repos := make([]any, 0, len(p.Checkpoint.Repos))
+					for _, repo := range p.Checkpoint.Repos {
+						repos = append(repos, map[string]any{
+							"path": repo.Path, "head": repo.Head, "branch": repo.Branch,
+							"dirty": repo.Dirty, "checkpoint_ref": repo.CheckpointRef,
+							"checkpoint_commit": repo.CheckpointCommit,
+							"checkpoint_at":     repo.CheckpointAt,
+						})
+					}
+					ev["parked_checkpoint_repos"] = repos
+				}
+				if strings.TrimSpace(p.PromptRef) != "" {
+					ev["prompt_ref"] = strings.TrimSpace(p.PromptRef)
+				}
+				x.Evidence = mergeMap(x.Evidence, ev)
+			}
 			if CanTransition(x.State, StateBlocked) {
 				x.State = StateBlocked
-				if x.FinishedAt == 0 {
+				// PARKED 非终局: successor 待入队/待跑, 不写 FinishedAt
+				// 冒充收场; 普通 blocked 保持旧语义。
+				if !parked && x.FinishedAt == 0 {
 					x.FinishedAt = now
 				}
 			}
@@ -300,5 +396,16 @@ func (l *Ledger) applyInboxEvent(ctx context.Context, laneID string, seq int64, 
 		x.UpdatedAt = maxInt64(x.UpdatedAt, now)
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if kind == "blocked" && p.isParked() {
+		lane, gerr := l.Get(ctx, laneID)
+		if gerr != nil {
+			return gerr
+		}
+		_, rerr := l.requeueParked(ctx, lane, now)
+		return rerr
+	}
+	return nil
 }

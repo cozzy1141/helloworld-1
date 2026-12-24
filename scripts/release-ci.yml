@@ -1,0 +1,38 @@
+# Reference snippet: bridge Windows release -> public bridge-release sync.
+# Wire into the repo's actual CI (CNB/GitHub Actions per current state).
+# Secret is referenced by name only; missing secret must fail closed.
+name: bridge-release
+on:
+  push:
+    tags: ["windows-v*.*.*"]
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fail closed without sync secret
+        env:
+          BRIDGE_RELEASE_TOKEN: ${{ secrets.BRIDGE_RELEASE_TOKEN }}
+        run: test -n "$BRIDGE_RELEASE_TOKEN" || { echo "BRIDGE_RELEASE_TOKEN secret missing"; exit 1; }
+      - name: Build windows exe + stage artifacts
+        run: |
+          VERSION="${GITHUB_REF_NAME#windows-}"
+          mkdir -p dist
+          GOOS=windows GOARCH=amd64 go build -o dist/bridge-windows-amd64.exe ./cmd/bridge
+          cp install-bridge.ps1 dist/
+          (cd dist && sha256sum bridge-windows-amd64.exe > bridge-windows-amd64.exe.sha256)
+          python3 scripts/release_manifest.py --dir dist --version "$VERSION"
+      - name: Guard artifact manifest / version consistency
+        env:
+          BRIDGE_RELEASE_TOKEN: ${{ secrets.BRIDGE_RELEASE_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#windows-}"
+          python3 scripts/release_guard.py check --dir dist --version "$VERSION" \
+            --require-env BRIDGE_RELEASE_TOKEN
+      - name: Sync to public bridge-release (only after guard PASS)
+        env:
+          GH_TOKEN: ${{ secrets.BRIDGE_RELEASE_TOKEN }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#windows-}"
+          gh release create "$VERSION" dist/* --repo stickland1101/bridge-release \
+            || gh release upload "$VERSION" dist/* --repo stickland1101/bridge-release --clobber
