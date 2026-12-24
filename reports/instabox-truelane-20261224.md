@@ -2,7 +2,7 @@
 
 - Branch: `fix/instabox-truelane-20261224`
 - Base: `origin/beta` `65417de660846b0140f8c14180e07609286c7d49`
-- Head: `d65ae5d8a80450b0f4425650a73d271fb4f1278f`
+- Head: `6e220531b48f343fdc321854bae2e91c82731027`
 - Marker: `INSTABOX-TRUELANE-DONE`
 
 ## Ancestor check
