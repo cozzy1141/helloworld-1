@@ -119,8 +119,8 @@ git merge --no-ff origin/fix/colab-supply-true-lane-r6-20261224 \
 ## 6. 远端头信息
 
 - 合并前 beta 头：`7146929c28496991f0c875d68db14b16b14cfb46`
-- 合并后本地 beta/merge 分支头：merge commit + 本报告提交（见 git log）
-- 目标：推送 `merge/colab-batch-r31-20261224` 与 `beta`（不推 main）
+- 合并后提交：merge commit `5c70194...` + 报告提交 `993848d3322c6283ad6222ab00fd5e5aef0bb7a0`
+- 推送结果：`refs/heads/merge/colab-batch-r31-20261224` 因 broker ref_allow 不含 `merge/*` 返回 403，未创建该远端分支；同一提交已成功推送到 `refs/heads/beta`（允许），远端 beta=`993848d3322c6283ad6222ab00fd5e5aef0bb7a0`。未推 main。
 
 ## 7. 全流程节
 
