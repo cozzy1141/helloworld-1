@@ -175,12 +175,20 @@ services:
       - /home/collin/.unified-agent:/home/bridge/.unified-agent:ro
       - /home/collin/bridge-deploy:/home/bridge/bridge-deploy:ro
       - /home/collin/.local/state/bridge-dash-live:/home/bridge/.local/state/bridge-dash-live:ro
+      # 会话计数按实际转录：只挂 acp-transcripts 子目录（ro），不整挂 codeg，
+      # 避免 dash 读到 codeg.db；与下方 CODEG_ACP_TRANSCRIPTS 对齐。部署前
+      # 确认宿主源目录存在，否则 docker 建 root 属主空目录、计数变假 0。
+      - /home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro
       - /etc/os-release:/host-os-release:ro
       - /sys/fs/cgroup:/sys/fs/cgroup:ro
     environment:
       HOME: /home/bridge
       BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
       BRIDGE_OS_RELEASE: /host-os-release
+      # session_reconcile / keeper 快照读转录目录（见上方 ro 挂载）。覆盖变量
+      # 只改容器内路径，须仍指向挂载点，否则计数回 No Data；设成不存在路径
+      # 可临时停扫。
+      CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
       # Dash DB-read cutover is default OFF; enable only after the 2026-12-28
       # shadow review. BRIDGE_DASH_DB_READ_DISABLED=1 is the rollback escape.
       BRIDGE_DASH_DB_READ_ENABLE: "${BRIDGE_DASH_DB_READ_ENABLE:-0}"
@@ -221,9 +229,12 @@ services:
     environment:
       HOME: /home/bridge
       BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
+      # 与 dash 同一份快照采集（含转录会话计数），接线须与 dash 一致。
+      CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:rw
+      - /home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro
     tmpfs:
       - /tmp
     mem_limit: "${BRIDGE_DASH_TASKS_MEM_LIMIT:-0}"
