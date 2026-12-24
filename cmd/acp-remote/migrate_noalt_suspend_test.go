@@ -156,7 +156,10 @@ func TestNoAltSuspendShrunkBudgetResumesWhenLeaseAppears(t *testing.T) {
 	t.Setenv("BRIDGE_SESSION_MIGRATE_RECHECK", "30ms")
 	t.Setenv("BRIDGE_SESSION_NOALT_HEARTBEAT", "200ms")
 	t.Setenv("BRIDGE_SESSION_NOALT_SUSPEND", "1")
-	t.Setenv("BRIDGE_STATE_DIR", t.TempDir())
+	// SPAWN-PARKED ③: 给 session 身份, 恢复后直查 lane-inbox 零 PARKED。
+	t.Setenv("BRIDGE_LANE_ID", "lane-noalt-resume-shrunk")
+	state := t.TempDir()
+	t.Setenv("BRIDGE_STATE_DIR", state)
 
 	fx := newNoAltFixture(t, "t-noalt-shrunk")
 	dead := migrateTargetFixture("colab-dead", sched.ColabLease{Status: "lost"}, "")
@@ -197,6 +200,8 @@ func TestNoAltSuspendShrunkBudgetResumesWhenLeaseAppears(t *testing.T) {
 	if _, fatal := fx.result(); fatal != "" {
 		t.Fatalf("恢复路径不应 fatal: %s", fatal)
 	}
+	// ③未到期恢复: 零 PARKED 零 successor 请求 (lane-inbox 无 blocked)。
+	assertNoParkedInbox(t, state)
 	fx.stop(t)
 	recs := readTaskPhases(t, fx.tasksPath)
 	hb := 0
@@ -225,7 +230,10 @@ func TestNoAltSuspendVirtual15MinHeartbeatAndResume(t *testing.T) {
 	t.Setenv("BRIDGE_SESSION_MIGRATE_RECHECK", "15s")
 	t.Setenv("BRIDGE_SESSION_NOALT_HEARTBEAT", "")
 	t.Setenv("BRIDGE_SESSION_NOALT_SUSPEND", "1")
-	t.Setenv("BRIDGE_STATE_DIR", t.TempDir())
+	// SPAWN-PARKED ③: 给 session 身份, 恢复后直查 lane-inbox 零 PARKED。
+	t.Setenv("BRIDGE_LANE_ID", "lane-noalt-resume-v15")
+	state := t.TempDir()
+	t.Setenv("BRIDGE_STATE_DIR", state)
 
 	fx := newNoAltFixture(t, "t-noalt-v15")
 	vc := newVClock()
@@ -247,6 +255,8 @@ func TestNoAltSuspendVirtual15MinHeartbeatAndResume(t *testing.T) {
 	if strings.Contains(fx.out.String(), "auth_required") {
 		t.Fatalf("恢复路径不得出现 auth_required: %s", fx.out.String())
 	}
+	// ③未到期恢复: 零 PARKED 零 successor 请求 (lane-inbox 无 blocked)。
+	assertNoParkedInbox(t, state)
 	fx.stop(t)
 	recs := readTaskPhases(t, fx.tasksPath)
 	hb := 0
@@ -339,6 +349,18 @@ func TestNoAltSuspendVirtualCapExhaustedStructuredBlocked(t *testing.T) {
 	}
 	if !strings.Contains(string(rawEvent), `"marker":"no_alternative_lease_blocked"`) {
 		t.Fatalf("blocked marker 不对: %s", rawEvent)
+	}
+	// SPAWN-PARKED: cap 到期形态同步为 PARKED 扩展 blocked (marker 不变)。
+	for _, want := range []string{
+		`"kind":"blocked"`, `"state":"PARKED"`,
+		`"classification":"pool-collapse-parked"`,
+		`"successor_requested":true`,
+		`"successor_dispatch_id":"parked-requeue:lane-noalt-suspend-cap:sid-noalt"`,
+		`"prompt_ref_status":"unavailable_in_acp_remote"`,
+	} {
+		if !strings.Contains(string(rawEvent), want) {
+			t.Fatalf("cap 到期应为 PARKED 形态, 缺 %s: %s", want, rawEvent)
+		}
 	}
 }
 

@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -643,6 +646,19 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 			res.Errors = append(res.Errors, "lane "+lane.LaneID+" requeue: "+qerr.Error())
 		} else {
 			row.Requeued = requeued
+		}
+	}
+	// SPAWN-PARKED ④b: PARKED evidence 在但 successor 未入 (崩溃中间态 /
+	// prompt_ref 后到) 时 tick 补入; 已入队则 requeueParked 内部短路。
+	// lane 快照可能已被本轮 classify 改状态, 补入前重读最新行。
+	if evidenceBool(lane.Evidence, "parked_successor_requested") &&
+		evidenceString(lane.Evidence, "parked_successor_status") != "enqueued" {
+		if fresh, gerr := l.Get(ctx, lane.LaneID); gerr == nil {
+			if rq, qerr := l.requeueParked(ctx, fresh, nowMS); qerr != nil {
+				res.Errors = append(res.Errors, "lane "+lane.LaneID+" parked requeue: "+qerr.Error())
+			} else if rq {
+				row.Requeued = true
+			}
 		}
 	}
 	if class == "live" && isTerminalLaneState(lane.State) {
@@ -1309,6 +1325,175 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 		CreatedAt: nowMS,
 	}); err != nil {
 		return false, err
+	}
+	return !dedup, nil
+}
+
+const parkedClassification = "pool-collapse-parked"
+
+// parkedSuccessorDispatchID 与 acp-remote migrate_parked.go 同算法:
+// parked-requeue:<原dispatch_id>, 无则 parked-requeue:<lane>:<external>;
+// 超 128B sha256 截断 (prefix+hex(sum[:24]))。两处必须恒等, 双向对账靠它。
+func parkedSuccessorDispatchID(origDispatchID, laneID, externalID string) string {
+	var id string
+	if orig := strings.TrimSpace(origDispatchID); orig != "" {
+		id = "parked-requeue:" + orig
+	} else {
+		id = "parked-requeue:" + strings.TrimSpace(laneID) + ":" + strings.TrimSpace(externalID)
+	}
+	if len(id) <= 128 {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "parked-requeue:" + hex.EncodeToString(sum[:24])
+}
+
+// parkedSuccessorIDFor 优先用 PARKED payload 预计算的 id (合法长度内),
+// 缺失/超长时按同算法从 lane 身份重算, 保证确定性。
+func parkedSuccessorIDFor(lane Lane, p inboxPayload) string {
+	if id := strings.TrimSpace(p.SuccessorDispatchID); id != "" && len(id) <= 128 {
+		return id
+	}
+	orig := strings.TrimSpace(p.DispatchID)
+	if orig == "" {
+		orig = lane.DispatchID
+	}
+	ext := strings.TrimSpace(p.ExternalID)
+	if ext == "" {
+		ext = lane.ExternalID
+	}
+	return parkedSuccessorDispatchID(orig, lane.LaneID, ext)
+}
+
+// requeueParked 消费 PARKED 记录入队 successor, 仿 requeueSpawnCancelled:
+// 确定性 dispatch_id + lane_queue 唯一约束保证恰 1 (幂等不靠内存标记,
+// 重启重放/重复 tick 都安全)。prompt_ref 三源 (lanePromptRef) 皆空时
+// 不入队, evidence parked_successor_status=skipped_no_prompt_ref +
+// skip_reason 可见, 并写带 dispatch_id 的结构化日志与 lane 事件 (状态
+// 变化时才写, 不刷屏)。lane 已终局 (operator cancel 等) 不复活。
+// NotBefore 退避值 UNKNOWN, 不 invent: 不设 (0), successor 立即可派。
+func (l *Ledger) requeueParked(ctx context.Context, lane Lane, nowMS int64) (bool, error) {
+	if !evidenceBool(lane.Evidence, "parked_successor_requested") {
+		return false, nil
+	}
+	dispatchID := evidenceString(lane.Evidence, "parked_successor_dispatch_id")
+	if dispatchID == "" || len(dispatchID) > 128 {
+		orig := evidenceString(lane.Evidence, "parked_dispatch_id")
+		if orig == "" {
+			orig = lane.DispatchID
+		}
+		dispatchID = parkedSuccessorDispatchID(orig, lane.LaneID, lane.ExternalID)
+	}
+	prevStatus := evidenceString(lane.Evidence, "parked_successor_status")
+
+	// 已入队且票还在: 短路 (票被删/未入的中间态则继续补入)。
+	if prevStatus == "enqueued" {
+		var n int
+		if err := l.store.SQL().QueryRowContext(ctx,
+			`SELECT count(*) FROM lane_queue WHERE dispatch_id=?`, dispatchID).Scan(&n); err == nil && n > 0 {
+			return false, nil
+		}
+	}
+
+	skip := func(status, reason string) (bool, error) {
+		if prevStatus == status &&
+			evidenceString(lane.Evidence, "parked_successor_dispatch_id") == dispatchID {
+			return false, nil // 已记录过, 不重复写日志/事件
+		}
+		if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+			x.Evidence = mergeMap(x.Evidence, map[string]any{
+				"parked_successor_status":      status,
+				"parked_successor_skip_reason": reason,
+				"parked_successor_dispatch_id": dispatchID,
+				"parked_successor_checked_ms":  nowMS,
+			})
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		log.Printf("PARKED-SUCCESSOR-SKIPPED lane_id=%s external_id=%s dispatch_id=%s status=%s reason=%s",
+			lane.LaneID, lane.ExternalID, dispatchID, status, reason)
+		_, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "parked_successor_skipped",
+			FromState: lane.State, ToState: lane.State, Source: "reconciler",
+			ExternalID: lane.ExternalID,
+			Reason:     "parked successor skipped: " + reason,
+			Payload: map[string]any{
+				"class": "parked", "dispatch_id": dispatchID,
+				"status": status, "skip_reason": reason,
+			},
+			CreatedAt: nowMS,
+		})
+		return false, err
+	}
+
+	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		return skip("skipped_no_prompt_ref",
+			"prompt_ref empty from metadata/evidence/lane_queue; acp-remote prompt_ref_status="+
+				firstNonEmpty(evidenceString(lane.Evidence, "parked_prompt_ref_status"), "unknown"))
+	}
+	if isTerminalLaneState(lane.State) {
+		return skip("skipped_terminal",
+			"lane state "+CanonicalState(lane.State)+" is terminal (operator cancel/settled); not resurrecting")
+	}
+
+	ev := lane.Evidence
+	payload, _ := json.Marshal(map[string]any{
+		"reason": "pool_collapse_parked", "class": "parked",
+		"lane_id": lane.LaneID, "external_id": lane.ExternalID,
+		"trace":                 evidenceString(ev, "parked_trace"),
+		"error_code":            evidenceString(ev, "parked_error_code"),
+		"checkpoint_ref":        evidenceString(ev, "parked_checkpoint_ref"),
+		"checkpoint_commit":     evidenceString(ev, "parked_checkpoint_commit"),
+		"checkpoint_status":     evidenceString(ev, "parked_checkpoint_status"),
+		"snapshot_path":         evidenceString(ev, "parked_snapshot_path"),
+		"prompt_ref":            promptRef,
+		"prompt_ref_status":     evidenceString(ev, "parked_prompt_ref_status"),
+		"parked_at_ms":          evidenceInt64(ev, "parked_since_ms"),
+		"parked_since_ms":       evidenceInt64(ev, "parked_since_ms"),
+		"suspend_deadline_ms":   evidenceInt64(ev, "parked_suspend_deadline_ms"),
+		"dispatch_id":           evidenceString(ev, "parked_dispatch_id"),
+		"successor_dispatch_id": dispatchID,
+	})
+	ticket, dedup, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
+		DispatchID: dispatchID, LaneID: lane.LaneID, AgentType: "lane",
+		WorkingDir: lane.Folder, PromptRef: promptRef,
+		PayloadJSON: string(payload), MaxAttempts: 5,
+		// NotBeforeMS 不设: 退避值 UNKNOWN, 不 invent。
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"parked_successor_status":      "enqueued",
+			"parked_successor_ticket_id":   ticket.TicketID,
+			"parked_successor_dispatch_id": dispatchID,
+			"parked_successor_skip_reason": "",
+			"parked_successor_at_ms":       nowMS,
+		})
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	if prevStatus != "enqueued" {
+		log.Printf("PARKED-SUCCESSOR-ENQUEUED lane_id=%s external_id=%s dispatch_id=%s ticket_id=%s dedup=%v",
+			lane.LaneID, lane.ExternalID, dispatchID, ticket.TicketID, dedup)
+		if _, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "parked_successor",
+			FromState: lane.State, ToState: lane.State, Source: "reconciler",
+			ExternalID: lane.ExternalID,
+			Reason:     "pool-collapse parked -> successor enqueued",
+			Payload: map[string]any{
+				"class": "parked", "dispatch_id": dispatchID,
+				"ticket_id": ticket.TicketID, "dedup": dedup,
+				"prompt_ref": promptRef, "enqueued_at_ms": nowMS,
+			},
+			CreatedAt: nowMS,
+		}); err != nil {
+			return false, err
+		}
 	}
 	return !dedup, nil
 }
