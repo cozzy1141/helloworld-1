@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/stickland1101/bridge/internal/fslock"
 )
 
@@ -32,6 +33,13 @@ const (
 	backupLockSuffix       = ".backup.lock"
 	backupTempMarker       = ".tmp-"
 	backupRetentionLogMark = "event=bridge-db-backup-retention"
+	// backupZstdSuffix marks a zstd-compressed backup. Retention patterns
+	// match on ".bak-pre" containment, so .bak-pre<rev>-<date>.zst stays in
+	// the same keep1 family as legacy plain backups.
+	backupZstdSuffix = ".zst"
+	// BackupCompressEnv is the rollback escape hatch: 0/false/no/off/
+	// disabled writes legacy plain backups again.
+	BackupCompressEnv = "BRIDGE_DB_BACKUP_COMPRESS"
 )
 
 //go:embed backup_policy.json
@@ -116,11 +124,13 @@ type BackupRetentionResult struct {
 }
 
 type BackupResult struct {
-	Path      string                `json:"path"`
-	Size      int64                 `json:"size"`
-	SHA256    string                `json:"sha256"`
-	Revision  string                `json:"revision"`
-	Retention BackupRetentionResult `json:"retention"`
+	Path             string                `json:"path"`
+	Size             int64                 `json:"size"`
+	Compressed       bool                  `json:"compressed,omitempty"`
+	UncompressedSize int64                 `json:"uncompressed_size,omitempty"`
+	SHA256           string                `json:"sha256"`
+	Revision         string                `json:"revision"`
+	Retention        BackupRetentionResult `json:"retention"`
 }
 
 type BackupOptions struct {
@@ -363,7 +373,129 @@ func releaseBackupLock(f *os.File) {
 	_ = f.Close()
 }
 
+func backupCompressEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(BackupCompressEnv))) {
+	case "0", "false", "no", "off", "disabled":
+		return false
+	default:
+		return true
+	}
+}
+
+// compressBackupFile streams src through zstd into dst (created 0600, must
+// not exist). Concurrency 1 bounds memory on the small control plane.
+func compressBackupFile(src, dst string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	enc, err := zstd.NewWriter(out,
+		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+		zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		_ = out.Close()
+		return 0, err
+	}
+	if _, err := io.Copy(enc, in); err != nil {
+		_ = enc.Close()
+		_ = out.Close()
+		return 0, fmt.Errorf("zstd compress backup: %w", err)
+	}
+	if err := enc.Close(); err != nil {
+		_ = out.Close()
+		return 0, fmt.Errorf("zstd finish backup: %w", err)
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return 0, err
+	}
+	if err := out.Close(); err != nil {
+		return 0, err
+	}
+	info, err := os.Stat(dst)
+	if err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+// decompressBackupFile streams a .zst backup into dst (created 0600, must
+// not exist) and returns the plain size.
+func decompressBackupFile(src, dst string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	dec, err := zstd.NewReader(in, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
+	if err != nil {
+		return 0, fmt.Errorf("%w: zstd open %s: %v", ErrBackupCorrupt, src, err)
+	}
+	defer dec.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(out, dec)
+	if err != nil {
+		_ = out.Close()
+		return 0, fmt.Errorf("%w: zstd decompress %s: %v", ErrBackupCorrupt, src, err)
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return 0, err
+	}
+	if err := out.Close(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// verifyBackupFile verifies a plain or .zst backup. A .zst backup is
+// decompressed to a hidden scratch file beside it (name matches no
+// retention pattern) and the plain image must pass integrity_check; the
+// returned size is the on-disk (compressed) size.
 func verifyBackupFile(ctx context.Context, path string) (int64, error) {
+	if !strings.HasSuffix(path, backupZstdSuffix) {
+		return verifyPlainBackupFile(ctx, path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return 0, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return 0, fmt.Errorf("%w: stat %s: %v", ErrBackupCorrupt, path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("%w: not a regular file: %s", ErrBackupCorrupt, path)
+	}
+	if info.Size() == 0 {
+		return 0, fmt.Errorf("%w: empty file: %s", ErrBackupCorrupt, path)
+	}
+	scratch, err := os.CreateTemp(filepath.Dir(abs), ".backup-verify-*.tmp")
+	if err != nil {
+		return 0, err
+	}
+	scratchPath := scratch.Name()
+	_ = scratch.Close()
+	_ = os.Remove(scratchPath) // decompress creates O_EXCL
+	defer func() { _ = os.Remove(scratchPath) }()
+	if _, err := decompressBackupFile(abs, scratchPath); err != nil {
+		return 0, err
+	}
+	if _, err := verifyPlainBackupFile(ctx, scratchPath); err != nil {
+		return 0, err
+	}
+	return info.Size(), nil
+}
+
+func verifyPlainBackupFile(ctx context.Context, path string) (int64, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return 0, err
@@ -530,16 +662,16 @@ func emitBackupRetention(res BackupRetentionResult, logf func(string, ...any), s
 	}
 }
 
-func chooseBackupPath(dir, base string, manifest BackupPolicyManifest, rev string, now time.Time) string {
+func chooseBackupPath(dir, base string, manifest BackupPolicyManifest, rev string, now time.Time, suffix string) string {
 	prefix := manifest.Naming.BackupPrefix
 	layout := manifest.Naming.DateLayout
 	stem := filepath.Join(dir, base+prefix+rev+"-"+now.Format(layout))
-	candidate := stem
+	candidate := stem + suffix
 	for i := 2; ; i++ {
 		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
 			return candidate
 		}
-		candidate = stem + "-" + strconv.Itoa(i)
+		candidate = stem + "-" + strconv.Itoa(i) + suffix
 	}
 }
 
@@ -553,6 +685,8 @@ func vacuumInto(ctx context.Context, dbAbs, outAbs string) error {
 	q := u.Query()
 	q.Set("mode", "rw")
 	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_size_limit(33554432)")
+	q.Add("_pragma", "wal_autocheckpoint(1000)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
@@ -572,9 +706,13 @@ func vacuumInto(ctx context.Context, dbAbs, outAbs string) error {
 
 // CreateBackup writes a consistent single-file SQLite backup beside the live
 // DB using the production naming rule
-// <db>.bak-pre<sha7>-<YYYYMMDD>, verifies it with integrity_check, and then
-// triggers retention cleanup on the same path while still holding the backup
-// lock. The newest verified backup is never deleted.
+// <db>.bak-pre<sha7>-<YYYYMMDD>.zst (zstd-compressed; the event tables are
+// ~91% of the DB and compress to a fraction of the plain 966MB .bak),
+// verifies the published artifact by decompressing it and running
+// integrity_check, and then triggers retention cleanup on the same path
+// while still holding the backup lock. The newest verified backup is never
+// deleted. BRIDGE_DB_BACKUP_COMPRESS=0 rolls back to plain backups.
+// RestoreBackup is the matching restore path for both formats.
 func CreateBackup(ctx context.Context, opts BackupOptions) (BackupResult, error) {
 	res := BackupResult{}
 	if strings.TrimSpace(opts.DBPath) == "" {
@@ -618,7 +756,7 @@ func CreateBackup(ctx context.Context, opts BackupOptions) (BackupResult, error)
 	if err := syncFile(tmp); err != nil {
 		return res, fmt.Errorf("fsync backup temp: %w", err)
 	}
-	size, err := verifyBackupFile(ctx, tmp)
+	plainSize, err := verifyPlainBackupFile(ctx, tmp)
 	if err != nil {
 		return res, err
 	}
@@ -626,10 +764,32 @@ func CreateBackup(ctx context.Context, opts BackupOptions) (BackupResult, error)
 		return res, fmt.Errorf("chmod backup temp: %w", err)
 	}
 
+	// Publish the compressed artifact when enabled. The .zst temp is
+	// round-trip verified (decompress + integrity_check) before linking so
+	// a published backup is proven restorable, not just written.
+	publish := tmp
+	suffix := ""
+	compressed := backupCompressEnabled()
+	size := plainSize
+	if compressed {
+		tmpZ := tmp + backupZstdSuffix
+		defer func() { _ = os.Remove(tmpZ) }()
+		if _, err := compressBackupFile(tmp, tmpZ); err != nil {
+			return res, fmt.Errorf("compress backup: %w", err)
+		}
+		zsize, err := verifyBackupFile(ctx, tmpZ)
+		if err != nil {
+			return res, err
+		}
+		publish = tmpZ
+		suffix = backupZstdSuffix
+		size = zsize
+	}
+
 	var target string
 	for attempt := 0; attempt < 16; attempt++ {
-		target = chooseBackupPath(dir, base, manifest, rev, now)
-		if err := os.Link(tmp, target); err != nil {
+		target = chooseBackupPath(dir, base, manifest, rev, now, suffix)
+		if err := os.Link(publish, target); err != nil {
 			if os.IsExist(err) {
 				continue
 			}
@@ -640,7 +800,7 @@ func CreateBackup(ctx context.Context, opts BackupOptions) (BackupResult, error)
 	if target == "" {
 		return res, fmt.Errorf("could not choose unique backup path in %s", dir)
 	}
-	if err := os.Remove(tmp); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(publish); err != nil && !os.IsNotExist(err) {
 		// The target hard link is already durable; a leftover temp is hidden
 		// from retention patterns and harmless, but report it.
 		return res, fmt.Errorf("remove backup temp: %w", err)
@@ -650,7 +810,8 @@ func CreateBackup(ctx context.Context, opts BackupOptions) (BackupResult, error)
 	if err != nil {
 		return res, fmt.Errorf("hash backup %s: %w", target, err)
 	}
-	res = BackupResult{Path: target, Size: size, SHA256: sha, Revision: rev}
+	res = BackupResult{Path: target, Size: size, Compressed: compressed,
+		UncompressedSize: plainSize, SHA256: sha, Revision: rev}
 	if opts.DisablePrune {
 		res.Retention = BackupRetentionResult{
 			Status: "disabled", Mode: "disabled", DBPath: dbAbs, Dir: dir,
@@ -667,6 +828,95 @@ func CreateBackup(ctx context.Context, opts BackupOptions) (BackupResult, error)
 			target, pr.FailureClass, perr)
 	}
 	return res, nil
+}
+
+// RestoreBackup materializes a plain or .zst backup at destPath: decompress
+// (or copy) to a hidden temp beside the destination, verify with
+// integrity_check, then hard-link into place. It refuses to clobber an
+// existing destination, so restoring over a live DB is always an explicit
+// operator move after this returns. Returns the restored plain size.
+func RestoreBackup(ctx context.Context, backupPath, destPath string) (int64, error) {
+	if strings.TrimSpace(backupPath) == "" || strings.TrimSpace(destPath) == "" {
+		return 0, fmt.Errorf("%w: empty backup or destination path", ErrBackupPolicyInvalid)
+	}
+	srcAbs, err := filepath.Abs(backupPath)
+	if err != nil {
+		return 0, err
+	}
+	destAbs, err := filepath.Abs(destPath)
+	if err != nil {
+		return 0, err
+	}
+	if srcAbs == destAbs {
+		return 0, fmt.Errorf("%w: restore destination equals backup %s", ErrBackupPolicyInvalid, destAbs)
+	}
+	if _, err := os.Lstat(destAbs); err == nil {
+		return 0, fmt.Errorf("restore destination already exists: %s", destAbs)
+	} else if !os.IsNotExist(err) {
+		return 0, err
+	}
+	info, err := os.Lstat(srcAbs)
+	if err != nil {
+		return 0, fmt.Errorf("%w: stat %s: %v", ErrBackupCorrupt, backupPath, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() == 0 {
+		return 0, fmt.Errorf("%w: not a regular non-empty backup: %s", ErrBackupCorrupt, backupPath)
+	}
+	dir := filepath.Dir(destAbs)
+	tmpFile, err := os.CreateTemp(dir, ".backup-restore-*.tmp")
+	if err != nil {
+		return 0, err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	_ = os.Remove(tmp) // writers below create O_EXCL
+	defer func() { _ = os.Remove(tmp) }()
+	var plainSize int64
+	if strings.HasSuffix(srcAbs, backupZstdSuffix) {
+		plainSize, err = decompressBackupFile(srcAbs, tmp)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		plainSize, err = copyBackupFile(srcAbs, tmp)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if _, err := verifyPlainBackupFile(ctx, tmp); err != nil {
+		return 0, err
+	}
+	if err := os.Link(tmp, destAbs); err != nil {
+		return 0, fmt.Errorf("publish restored backup %s: %w", destAbs, err)
+	}
+	_ = os.Remove(tmp)
+	syncDir(dir)
+	return plainSize, nil
+}
+
+func copyBackupFile(src, dst string) (int64, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return 0, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(out, in)
+	if err != nil {
+		_ = out.Close()
+		return 0, err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return 0, err
+	}
+	if err := out.Close(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // PruneBackups scans backups for one DB family beside DBPath, verifies the

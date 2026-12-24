@@ -30,12 +30,12 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 		{
 			Name: "colab-a", Kind: "leased", URL: "http://127.0.0.1:19101", Priority: 3,
 			SessionEnabled: true, State: "active", UpdatedAt: time.Now().Unix(),
-			MetadataJSON: `{"provider":"colab","runtime_kind":"colab"}`,
+			MetadataJSON: fmt.Sprintf(`{"provider":"colab","runtime_kind":"colab","health_state":"online","health_source":"provider_status","health_observed_at":%d}`, time.Now().Unix()),
 		},
 		{
 			Name: "kaggle-a", Kind: "leased", URL: "http://127.0.0.1:19102", Priority: 2,
 			SessionEnabled: true, State: "active", UpdatedAt: time.Now().Unix(),
-			MetadataJSON: `{"provider":"kaggle","runtime_kind":"kaggle"}`,
+			MetadataJSON: fmt.Sprintf(`{"provider":"kaggle","runtime_kind":"kaggle","health_state":"online","health_source":"provider_status","health_observed_at":%d}`, time.Now().Unix()),
 		},
 	}, time.Now().UnixMilli()); err != nil {
 		t.Fatal(err)

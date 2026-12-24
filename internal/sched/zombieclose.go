@@ -364,12 +364,15 @@ func zombieTranscriptPath(root, agentType, externalID string) string {
 	if externalID != filepath.Base(externalID) || strings.ContainsAny(externalID, `/\`) || externalID == "." || externalID == ".." {
 		return ""
 	}
-	filename := externalID + ".jsonl"
+	// 双读优先级：活跃 .jsonl.zst > 明文（.gz 归档不参与 zombie 判定）。
+	filenames := []string{externalID + ".jsonl.zst", externalID + ".jsonl"}
 	if dir := zombieAgentRegistryID(agentType); dir != "" {
 		if dir == filepath.Base(dir) && dir != "." && dir != ".." {
-			p := filepath.Join(root, dir, filename)
-			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
-				return p
+			for _, filename := range filenames {
+				p := filepath.Join(root, dir, filename)
+				if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+					return p
+				}
 			}
 		}
 	}
@@ -377,13 +380,15 @@ func zombieTranscriptPath(root, agentType, externalID string) string {
 	if err != nil {
 		return ""
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		p := filepath.Join(root, e.Name(), filename)
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
-			return p
+	for _, filename := range filenames {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			p := filepath.Join(root, e.Name(), filename)
+			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+				return p
+			}
 		}
 	}
 	return ""

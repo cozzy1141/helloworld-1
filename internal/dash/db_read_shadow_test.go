@@ -68,15 +68,15 @@ func TestDBReadShadowDiffFixtureAppliedFalse(t *testing.T) {
 	nowMS := time.Now().UnixMilli()
 	writeDBReadShadowFixture(t, dbPath, nowMS, true)
 
-	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS, nil)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS, nil, nil)
 	if rep.Applied {
 		t.Fatal("shadow must never apply traffic cutover")
 	}
 	if !rep.ReadOnly {
 		t.Fatal("shadow DB read must be read-only")
 	}
-	if rep.Status != DBReadShadowStatusDiff {
-		t.Fatalf("status=%s want diff", rep.Status)
+	if rep.Status != DBReadShadowStatusUnknown {
+		t.Fatalf("status=%s want UNKNOWN (no health facts in fixture)", rep.Status)
 	}
 	if rep.ReviewDate != DBReadShadowReviewDate || rep.LegacyRetireDate != DBReadShadowLegacyRetireDate ||
 		rep.ObservationStart != DBReadShadowObservationStart || rep.MinObservationDays != DBReadShadowMinObservationDays {
@@ -87,24 +87,30 @@ func TestDBReadShadowDiffFixtureAppliedFalse(t *testing.T) {
 		byPool[p.Pool] = p
 	}
 	colab := byPool[OverviewPoolColab]
-	if colab.Status != DBReadShadowStatusDiff {
-		t.Fatalf("colab status=%s want diff", colab.Status)
+	if colab.Status != DBReadShadowStatusUnknown {
+		t.Fatalf("colab status=%s want UNKNOWN", colab.Status)
 	}
 	if colab.Metrics["sessions"].Legacy == nil || *colab.Metrics["sessions"].Legacy != 2 ||
 		colab.Metrics["sessions"].DB == nil || *colab.Metrics["sessions"].DB != 1 ||
-		colab.Metrics["sessions"].Status != DBReadShadowStatusDiff {
-		t.Fatalf("colab sessions diff wrong: %+v", colab.Metrics["sessions"])
+		colab.Metrics["sessions"].Status != DBReadShadowStatusUnknown {
+		t.Fatalf("colab sessions non-live口径 should be UNKNOWN: %+v", colab.Metrics["sessions"])
+	}
+	if colab.Metrics["live_sessions"].Status != DBReadShadowStatusMatch {
+		t.Fatalf("colab live_sessions should match: %+v", colab.Metrics["live_sessions"])
 	}
 	if colab.Metrics["components_total"].Status != DBReadShadowStatusMatch {
 		t.Fatalf("colab components_total should match: %+v", colab.Metrics["components_total"])
 	}
 	kaggle := byPool[OverviewPoolKaggle]
-	if kaggle.Status != DBReadShadowStatusMatch {
-		t.Fatalf("kaggle should match: %+v", kaggle)
+	// Fixture rows carry no health fact: online is UNKNOWN, never a
+	// fabricated match/diff from state=active.
+	if kaggle.Status != DBReadShadowStatusUnknown ||
+		kaggle.Metrics["components_online"].Status != DBReadShadowStatusUnknown {
+		t.Fatalf("kaggle without health fact should be UNKNOWN: %+v", kaggle)
 	}
 	local := byPool[OverviewPoolLocal]
-	if local.Metrics["components_online"].Status != DBReadShadowStatusDiff {
-		t.Fatalf("local online should diff: %+v", local.Metrics["components_online"])
+	if local.Metrics["components_online"].Status != DBReadShadowStatusUnknown {
+		t.Fatalf("local online without health fact should be UNKNOWN: %+v", local.Metrics["components_online"])
 	}
 	if colab.Freshness.Status != "ok" {
 		t.Fatalf("freshness status=%s want ok: %+v", colab.Freshness.Status, colab.Freshness)
@@ -127,7 +133,7 @@ func TestDBReadShadowDiffFixtureAppliedFalse(t *testing.T) {
 
 func TestDBReadShadowMissingDBIsUnknownNotZero(t *testing.T) {
 	nowMS := time.Now().UnixMilli()
-	rep := buildDBReadShadowReport(context.Background(), filepath.Join(t.TempDir(), "missing.db"), shadowTestLegacyOverview(), nowMS, nil)
+	rep := buildDBReadShadowReport(context.Background(), filepath.Join(t.TempDir(), "missing.db"), shadowTestLegacyOverview(), nowMS, nil, nil)
 	if rep.Applied {
 		t.Fatal("applied must stay false")
 	}
@@ -160,7 +166,7 @@ func TestDBReadShadowObservedEmptyMatchesZero(t *testing.T) {
 		{Pool: OverviewPoolKaggle, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
 		{Pool: OverviewPoolLocal, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
 	}}
-	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, nil)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, nil, nil)
 	if rep.Status != DBReadShadowStatusMatch {
 		t.Fatalf("observed-empty should match zero: %+v", rep)
 	}
@@ -181,7 +187,7 @@ func TestDBReadShadowColdEmptyDBUnobservedIsUnknown(t *testing.T) {
 	}
 	st.Close()
 	nowMS := time.Now().UnixMilli()
-	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS, nil)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, shadowTestLegacyOverview(), nowMS, nil, nil)
 	if rep.Status != DBReadShadowStatusUnknown {
 		t.Fatalf("cold empty DB status=%s want UNKNOWN", rep.Status)
 	}
@@ -240,7 +246,7 @@ func TestCollectorSnapshotExposesShadowAppliedFalse(t *testing.T) {
 	}
 }
 
-func TestDBReadShadowProviderStatusIsOnlineTruth(t *testing.T) {
+func TestDBReadShadowProviderOverlayDoesNotMaskMissingDBHealth(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "bridge.db")
 	nowMS := time.Now().UnixMilli()
@@ -257,15 +263,17 @@ func TestDBReadShadowProviderStatusIsOnlineTruth(t *testing.T) {
 		{Provider: "colab", Backends: []ProviderBackendStatus{{Name: "colab-1", State: "offline"}}},
 		{Provider: "kaggle", Backends: []ProviderBackendStatus{{Name: "kaggle-1", State: "offline"}}},
 	}
-	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, providers)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, providers, nil)
 	byPool := map[string]DBReadShadowPool{}
 	for _, p := range rep.Pools {
 		byPool[p.Pool] = p
 	}
+	// E1: DB side stands alone. Live provider files must not mask a DB
+	// without health facts, or shadow can never prove the collector works.
 	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
 		m := byPool[pool].Metrics["components_online"]
-		if m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 0 {
-			t.Fatalf("%s components_online should use provider status and match legacy 0: %+v", pool, m)
+		if m.Status != DBReadShadowStatusUnknown {
+			t.Fatalf("%s components_online without DB health fact should be UNKNOWN: %+v", pool, m)
 		}
 	}
 }
@@ -276,10 +284,8 @@ func TestDBReadShadowAttributesUnverifiedOnline(t *testing.T) {
 	nowMS := time.Now().UnixMilli()
 	writeDBReadShadowFixture(t, dbPath, nowMS, true)
 
-	// Legacy probes the real cards: colab-1 is the only colab online and
-	// kaggle-1 is offline. Provider status only covers colab-1, so the DB side
-	// cannot know kaggle-1's health and must attribute that residual instead
-	// of presenting state=active as a real online count.
+	// Fixture DB rows have no health fact at all: every pool's online is
+	// UNKNOWN with attribution, regardless of live provider files.
 	legacy := shadowTestLegacyOverview()
 	for i := range legacy.Pools {
 		switch legacy.Pools[i].Pool {
@@ -292,19 +298,19 @@ func TestDBReadShadowAttributesUnverifiedOnline(t *testing.T) {
 	providers := []ProviderStatus{
 		{Provider: "colab", Backends: []ProviderBackendStatus{{Name: "colab-1", State: "active", HealthOK: true}}},
 	}
-	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, providers)
+	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, providers, nil)
 	byPool := map[string]DBReadShadowPool{}
 	for _, p := range rep.Pools {
 		byPool[p.Pool] = p
 	}
-	if m := byPool[OverviewPoolColab].Metrics["components_online"]; m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 1 {
-		t.Fatalf("colab components_online should match provider-covered legacy 1: %+v", m)
+	if m := byPool[OverviewPoolColab].Metrics["components_online"]; m.Status != DBReadShadowStatusUnknown {
+		t.Fatalf("colab components_online without DB health should be UNKNOWN: %+v", m)
 	}
 	kg := byPool[OverviewPoolKaggle].Metrics["components_online"]
-	if kg.Status != DBReadShadowStatusDiff || kg.Legacy == nil || *kg.Legacy != 0 || kg.DB == nil || *kg.DB != 1 {
-		t.Fatalf("kaggle components_online should keep the real diff 0 vs 1: %+v", kg)
+	if kg.Status != DBReadShadowStatusUnknown || kg.Legacy == nil || *kg.Legacy != 0 {
+		t.Fatalf("kaggle components_online should be UNKNOWN, not fabricated diff: %+v", kg)
 	}
-	if !strings.Contains(kg.Detail, "unverified=1") || !strings.Contains(kg.Detail, "no provider-status health fact") {
-		t.Fatalf("kaggle residual must be attributed to missing provider-status health: %q", kg.Detail)
+	if !strings.Contains(kg.Detail, "health unknown=1") {
+		t.Fatalf("kaggle residual must be attributed to missing DB health: %q", kg.Detail)
 	}
 }

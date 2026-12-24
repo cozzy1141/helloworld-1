@@ -6,7 +6,8 @@
 # reported applied=true (and the read path switched regardless of the marker).
 # This script drives the real dash binary against the isolated fixture and
 # requires, in order:
-#   1. green shadow (all pools match, freshness ok) => applied=true + 0600 marker;
+#   1. green shadow + continuous ledger window (>=30 frames/>=30min)
+#      => applied=true + 0600 marker; a single green frame never applies;
 #   2. stale source observation                    => applied=false (never true);
 #   3. pool diff (legacy backend absent from DB)    => applied=false (never true);
 #   4. rollback escape wins over enable             => applied=false, marker clear.
@@ -40,7 +41,6 @@ dash_cutover_make_fixture || exit 3
 # One-shot intervals make the first Refresh the only one, so each phase
 # observes exactly the evidence it set up (no second-Refresh cutover flip).
 export DASH_CUTOVER_INTERVAL=60
-export DASH_DB_READ_NOW_DATE=2026-12-28
 export BRIDGE_DASH_DB_READ_ENABLE=1
 unset BRIDGE_DASH_DB_READ_DISABLED BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW
 
@@ -88,8 +88,18 @@ print("PASS applied=true gated by match+freshness")
 PY
 }
 
+echo "== phase 0: single green frame without ledger window must not apply =="
+dash_cutover_start || exit 3
+wait_applied false || fail_gap "single green frame applied without continuous evidence"
+echo "PASS single frame blocked"
+dash_cutover_stop
+
 echo "== phase 1: green evidence really applies =="
 dash_cutover_start || exit 3
+wait_applied false || fail_gap "applied before evidence window seeded"
+# Seed after start: the pre-Refresh UNKNOWN snapshot appends a ledger
+# frame that correctly breaks a pre-seeded streak.
+dash_cutover_seed_ledger || exit 3
 wait_applied true || fail_gap "no applied=true on green fixture"
 assert_applied_invariant || fail_gap "applied=true was not backed by match+freshness"
 python3 "$repo/scripts/lib/dash_cutover_integrity.py" marker "$marker" || exit 3
@@ -138,6 +148,8 @@ dash_cutover_stop
 echo "== phase 3b: the same diff with an explicitly named residual may apply =="
 export BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW="colab/components_online,colab/components_total"
 dash_cutover_start || exit 3
+wait_applied false || fail_gap "named residual applied before evidence window seeded"
+dash_cutover_seed_ledger '[{"name":"colab/components_online","pool":"colab","metric":"components_online","status":"diff","detail":"db-only component"},{"name":"colab/components_total","pool":"colab","metric":"components_total","status":"diff","detail":"db-only component"}]' || exit 3
 wait_applied true || fail_gap "named residual was not accepted"
 python3 - "$work/shadow.json" <<'PY'
 import json, sys

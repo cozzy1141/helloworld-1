@@ -11,6 +11,12 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/home/collin/.local/bin
 export BRIDGE_DASH_SNAPSHOTS_WRITE="${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}"
 export BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-0}"
 export BRIDGE_DASH_DB_READ_DISABLED="${BRIDGE_DASH_DB_READ_DISABLED:-0}"
+# Evidence ledger wired even while ENABLE=0: applied requires a continuous
+# >=30-frame/>=30min green window in this ledger. Residual allowlist
+# defaults empty (diff must be 0 unless explicitly named).
+export BRIDGE_DASH_DB_READ_SHADOW_LEDGER="${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-$HOME/.local/state/bridge/dash-db-read-shadow.jsonl}"
+export BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW="${BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW:-}"
+export BRIDGE_DASH_DB_READ_MARKER="${BRIDGE_DASH_DB_READ_MARKER:-$HOME/.local/state/bridge/dash-db-read-applied.json}"
 BIN=/home/collin/.local/bin/bridge
 STATE="$HOME/.local/state/bridge"
 LOG="$STATE/dash.log"

@@ -58,6 +58,10 @@ func cmdDB(args []string) {
 	credSinceMS := fs.Int64("since-ms", 0, "cred-events/cred-denials/cred-traffic: 起始 epoch ms（0=不限/默认窗口见子命令）")
 	credUntilMS := fs.Int64("until-ms", 0, "cred-events/cred-denials/cred-traffic: 结束 epoch ms（0=不限）")
 	credLimit := fs.Int("limit", 0, "cred-events/cred-denials/cred-traffic: 行数/桶上限（默认 200/20，clamp 2000/100）")
+	credSLO := fs.Bool("slo", false, "cred-traffic: bytes/归因 SLO 判定（PASS exit 0 / FAIL exit 1 / UNKNOWN exit 2；未给窗口时默认近 60m）")
+	credSLOMaxBytes := fs.Int64("slo-max-bytes", credevents.DefaultTrafficSLOMaxBytes, "cred-traffic -slo: broker bytes 预算（bytes_in+bytes_out，按 -slo-window-minutes 缩放；默认现行流量门 1MB/60m）")
+	credSLOWindowMin := fs.Int64("slo-window-minutes", credevents.DefaultTrafficSLOWindowMS/60000, "cred-traffic -slo: 预算窗口分钟数")
+	credSLOMinAttr := fs.Float64("slo-min-attribution-pct", credevents.DefaultTrafficSLOMinAttributionPct, "cred-traffic -slo: lane/repo 调整后归因完整率下限 %（0=不设下限）")
 	relayReconcile := fs.Bool("reconcile", false, "relay-bytes: 与 -relay-status 的当前值对账（不一致时 exit 1）")
 	pruneMaxAgeDays := fs.Int64("max-age-days", 0, "prune-cred-events/prune-events: 最大保留天数（0=默认 90 天 cred / 30 天 info events）")
 	pruneSevereAgeDays := fs.Int64("max-severe-age-days", 0, "prune-events: warn/error/critical 最大保留天数（0=默认 90 天）")
@@ -69,6 +73,8 @@ func cmdDB(args []string) {
 	backupPolicy := fs.String("policy", "", "backup/prune-backups: policy manifest 覆盖路径（回滚用；空=embed 或 BRIDGE_DB_BACKUP_POLICY）")
 	backupNoPrune := fs.Bool("no-prune", false, "backup: 写入后不触发清理")
 	backupApply := fs.Bool("apply", false, "prune-backups: 真正删除（默认 dry-run）")
+	restoreFrom := fs.String("from", "", "restore-backup: 备份文件（.bak-pre*.zst 或 legacy 明文）")
+	restoreTo := fs.String("to", "", "restore-backup: 恢复目标（必须不存在，拒绝覆盖）")
 
 	// executor-heartbeat：执行端主动推送遥测的期 1 shadow 消费者。
 	hbExecutors := fs.String("executors", "", "executor-heartbeat: 逗号分隔的执行端基地址（http(s):// 或 ws(s)://）")
@@ -83,7 +89,7 @@ func cmdDB(args []string) {
 	hbFrames := fs.Int("hb-frames", 0, "executor-heartbeat: 每个执行端收到 N 帧后退出（0=长驻）")
 	hbDuration := fs.Duration("hb-duration", 0, "executor-heartbeat: 运行时长后退出（0=长驻）")
 
-	flagArgs, rest := splitFlags(args, "json", "dry-run", "no-prune", "apply")
+	flagArgs, rest := splitFlags(args, "json", "dry-run", "no-prune", "apply", "slo")
 	fs.Parse(flagArgs)
 	sub := "help"
 	if len(rest) > 0 {
@@ -115,6 +121,8 @@ func cmdDB(args []string) {
 		dbBackup(*dbPath, *backupRevision, *backupPolicy, *backupNoPrune, *dryRun, *jsonOut)
 	case "prune-backups":
 		dbPruneBackups(*dbPath, *backupPolicy, *backupApply, *dryRun, *jsonOut)
+	case "restore-backup":
+		dbRestoreBackup(*restoreFrom, *restoreTo, *jsonOut)
 	case "import-laneq":
 		dbImportLaneq(*dbPath, *laneqPath, *jsonOut, *dryRun)
 	case "import-relay":
@@ -146,7 +154,7 @@ func cmdDB(args []string) {
 		dbImportDash(dashImportOptions{
 			dbPath: *dbPath, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
-			sessionsPath: sp, laneqPath: *laneqPath,
+			sessionsPath: sp, laneqPath: *laneqPath, providerStatusDir: *providerStatusDir,
 			jsonOut: *jsonOut, dryRun: *dryRun,
 		})
 	case "collect-dash":
@@ -174,7 +182,7 @@ func cmdDB(args []string) {
 		dbCollectDash(dashCollectCLIOptions{
 			dbPath: *dbPath, socket: *socket, backendsPath: *backendsPath, leasesPath: lp,
 			colabLease: cp, kaggleLease: kp, modelScopeLease: mp, modelScopeAILease: mapi,
-			sessionsPath: sp, relayStatusPath: *statusPath, interval: *collectInterval, once: *collectOnce,
+			sessionsPath: sp, relayStatusPath: *statusPath, providerStatusDir: *providerStatusDir, interval: *collectInterval, once: *collectOnce,
 			jsonOut: *jsonOut, lockTimeout: *collectLockTimeout,
 		})
 	case "cred-events":
@@ -182,7 +190,12 @@ func cmdDB(args []string) {
 	case "cred-denials":
 		dbCredDenials(*dbPath, *credLane, *credRepo, *credRef, *credEntry, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
 	case "cred-traffic":
-		dbCredTraffic(*dbPath, *credLane, *credRepo, *credEntry, *credOp, *credSinceMS, *credUntilMS, *credLimit, *jsonOut)
+		if code := dbCredTraffic(*dbPath, *credLane, *credRepo, *credEntry, *credOp, *credSinceMS, *credUntilMS, *credLimit, *jsonOut, credTrafficSLOOptions{
+			enabled: *credSLO, maxBytes: *credSLOMaxBytes,
+			windowMinutes: *credSLOWindowMin, minAttributionPct: *credSLOMinAttr,
+		}); code != 0 {
+			os.Exit(code)
+		}
 	case "relay-bytes":
 		if code := dbRelayBytes(*dbPath, *statusPath, *credSinceMS, *relayReconcile, *jsonOut); code != 0 {
 			os.Exit(code)
@@ -233,22 +246,24 @@ func cmdDB(args []string) {
 		dbUsage(os.Stderr)
 		os.Exit(2)
 	}
-	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "backup" && sub != "prune-backups" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "relay-bytes" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
+	if len(rest) > 0 && sub != "health" && sub != "migrate" && sub != "backup" && sub != "prune-backups" && sub != "restore-backup" && sub != "import-laneq" && sub != "import-relay" && sub != "import-provider-status" && sub != "import-dash" && sub != "collect-dash" && sub != "supply" && sub != "sched-telemetry" && sub != "cred-events" && sub != "cred-denials" && sub != "cred-traffic" && sub != "relay-bytes" && sub != "prune-cred-events" && sub != "prune-events" && sub != "prune-relay-agents" && sub != "prune-lane-events" && sub != "prune-lane-inbox" && sub != "checkpoint-wal" && sub != "deploy-canary-record" && sub != "deploy-canary-list" {
 		fmt.Fprintf(os.Stderr, "db %s 不接受位置参数: %s\n", sub, strings.Join(rest, " "))
 		os.Exit(2)
 	}
 }
 
 func dbUsage(w io.Writer) {
-	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|backup|prune-backups|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|relay-bytes|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
+	fmt.Fprint(w, `用法: bridge db <serve|health|migrate|backup|prune-backups|restore-backup|import-laneq|import-relay|import-provider-status|import-dash|collect-dash|supply|sched-telemetry|cred-events|cred-denials|cred-traffic|relay-bytes|prune-cred-events|prune-events|prune-relay-agents|prune-lane-events|prune-lane-inbox|checkpoint-wal|deploy-canary-record|deploy-canary-list|executor-heartbeat|executor-heartbeat-list> [flags]
 
 serve                  [-db PATH] -socket PATH      前台运行单写者；v1 只接收 relay 状态镜像
 health                 [-db PATH] [-json]           SQLite 只读检查；不创建主 DB、不迁移
 migrate                [-db PATH] [-json]           创建/升级统一 DB（显式命令）
 backup                 [-db PATH] [-revision SHA7] [-policy FILE] [-no-prune] [-dry-run] [-json]
-                       在 DB 旁写 bridge.db.bak-pre<sha7>-<YYYYMMDD>，校验后同路径触发清理（最新备份永不删）
+                       在 DB 旁写 bridge.db.bak-pre<sha7>-<YYYYMMDD>.zst（zstd 压缩，BRIDGE_DB_BACKUP_COMPRESS=0 回滚明文），解压校验后同路径触发清理（最新备份永不删）
 prune-backups          [-db PATH] [-policy FILE] [-apply] [-dry-run] [-json]
-                       默认 dry-run 列出可清理旧备份；-apply 才真正删除（先校验最新备份 integrity_check）
+                       默认 dry-run 列出可清理旧备份；-apply 才真正删除（先校验最新备份，.zst 先解压再 integrity_check）
+restore-backup         -from BACKUP -to DEST [-json]
+                       解压（或复制 legacy 明文）备份到不存在的目标并 integrity_check；拒绝覆盖，换入生产 DB 须运维显式 mv
 import-laneq           [-db PATH] [-laneq PATH] [-dry-run] [-json]
                        从 legacy lanequeue 导入票据与事件元数据；不导入 prompt 正文/事件 detail
 import-relay           [-db PATH] [-relay-status PATH] [-dry-run] [-json]
@@ -271,7 +286,11 @@ cred-events            [-db PATH] [-lane X] [-repo X] [-ref X] [-decision allow|
 cred-denials           [-db PATH] [-lane X] [-repo X] [-ref X] [-entry X] [-since-ms N] [-until-ms N] [-limit N] [-json]
                        只读拒绝分布聚合 by code/reason/entry/lane/repo/ref（缺失 DB=空态）
 cred-traffic           [-db PATH] [-lane X] [-repo X] [-entry X] [-op fetch|push] [-since-ms N] [-until-ms N] [-limit N] [-json]
+                       [-slo [-slo-max-bytes N] [-slo-window-minutes N] [-slo-min-attribution-pct P]]
                        只读 git fetch/push 字节聚合 by repo/lane（traffic.git 行；缺失 DB=空态）
+                       -slo 加 bytes/归因 SLO 判定：默认门 1MB/60m broker bytes + 95% 调整后归因下限，
+                       PASS exit 0 / FAIL exit 1 / UNKNOWN（无行/缺失 DB）exit 2，未给窗口默认近 60m；
+                       判定只覆盖 broker git 面，direct-fetch/api/ai bytes 不在账内（输出标注盲区）
 relay-bytes            [-db PATH] [-relay-status PATH] [-since-ms N] [-reconcile] [-json]
                        只读 per-pool/per-face relay wire 字节（metrics_samples 当前行）；-reconcile 与状态文件对账，UNKNOWN/缺失不判 PASS
 prune-cred-events      [-db PATH] [-max-age-days N] [-max-rows N] [-dry-run] [-json]
@@ -406,6 +425,29 @@ func dbBackup(dbPath, revision, policyPath string, noPrune, pruneDryRun, jsonOut
 	fmt.Printf("backup: %s\nsize: %d\nsha256: %s\nrevision: %s\nretention: status=%s mode=%s candidates=%d kept=%d deleted=%d deleted_bytes=%d newest_verified=%t\n",
 		res.Path, res.Size, res.SHA256, res.Revision, res.Retention.Status, res.Retention.Mode,
 		res.Retention.Candidates, res.Retention.Kept, res.Retention.Deleted, res.Retention.DeletedBytes, res.Retention.NewestVerified)
+}
+
+func dbRestoreBackup(from, to string, jsonOut bool) {
+	if strings.TrimSpace(from) == "" || strings.TrimSpace(to) == "" {
+		fmt.Fprintln(os.Stderr, "bridge db restore-backup: 需要 -from BACKUP -to DEST")
+		os.Exit(2)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	size, err := bridgedb.RestoreBackup(ctx, from, to)
+	if err != nil {
+		if jsonOut {
+			writeJSON(os.Stdout, map[string]any{"ok": false, "error": err.Error(), "failure_class": bridgedb.ClassifyBackupFailure(err)})
+		} else {
+			fmt.Fprintf(os.Stderr, "bridge db restore-backup: %v\n", err)
+		}
+		os.Exit(1)
+	}
+	if jsonOut {
+		writeJSON(os.Stdout, map[string]any{"ok": true, "from": from, "to": to, "size": size, "integrity": "ok"})
+		return
+	}
+	fmt.Printf("restored: %s -> %s\nsize: %d\nintegrity: ok\n", from, to, size)
 }
 
 func dbPruneBackups(dbPath, policyPath string, apply, dryRun, jsonOut bool) {
@@ -743,20 +785,101 @@ func dbCredDenials(dbPath, lane, repo, ref, entry string, sinceMS, untilMS int64
 	}
 }
 
-func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64, limit int, jsonOut bool) {
+// credTrafficSLOOptions carries the -slo* flags. Disabled (the default)
+// keeps cred-traffic output and exit code exactly as before; enabled adds
+// the EvaluateTrafficSLO verdict and maps it to the process exit code.
+type credTrafficSLOOptions struct {
+	enabled           bool
+	maxBytes          int64
+	windowMinutes     int64
+	minAttributionPct float64
+}
+
+func (o credTrafficSLOOptions) policy() credevents.TrafficSLOPolicy {
+	return credevents.TrafficSLOPolicy{
+		MaxBytes:              o.maxBytes,
+		WindowMS:              o.windowMinutes * 60000,
+		MinLaneAttributionPct: o.minAttributionPct,
+		MinRepoAttributionPct: o.minAttributionPct,
+	}
+}
+
+// credTrafficSLOExitCode: PASS=0, FAIL=1, UNKNOWN=2. UNKNOWN (no rows,
+// missing DB, unknown window) is nonzero so a gate script can never read
+// missing data as a pass, and distinct from FAIL so it can tell "over the
+// line" from "no evidence".
+func credTrafficSLOExitCode(v credevents.SLOVerdict) int {
+	switch v {
+	case credevents.SLOPass:
+		return 0
+	case credevents.SLOFail:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func printCredTrafficSLO(res credevents.TrafficSLOResult) {
+	pct := func(v float64) string {
+		if v < 0 {
+			return "unknown"
+		}
+		return fmt.Sprintf("%.1f%%", v)
+	}
+	fmt.Printf("slo verdict=%s bytes_total=%d bytes_limit=%d window_ms=%d requests=%d lane_attribution=%s repo_attribution=%s\n",
+		res.Verdict, res.BytesTotal, res.BytesLimit, res.WindowMS, res.Requests,
+		pct(res.LaneAttributionPct), pct(res.RepoAttributionPct))
+	for _, r := range res.Reasons {
+		fmt.Printf("slo reason: %s\n", r)
+	}
+	for _, b := range res.BlindSpots {
+		fmt.Printf("slo blind_spot: %s\n", b)
+	}
+}
+
+// dbCredTraffic prints the traffic.git rollup and returns the process exit
+// code: 0 without -slo (unchanged legacy behavior), otherwise the SLO
+// verdict mapping above. Query/validation errors exit 1 via dbImportErr.
+func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64, limit int, jsonOut bool, slo credTrafficSLOOptions) int {
 	op = strings.ToLower(strings.TrimSpace(op))
 	if op != "" && op != "fetch" && op != "push" {
 		dbImportErr("cred-traffic", fmt.Errorf("op must be fetch|push"), jsonOut)
 	}
+	if slo.enabled {
+		if slo.maxBytes <= 0 || slo.windowMinutes <= 0 ||
+			slo.minAttributionPct < 0 || slo.minAttributionPct > 100 {
+			dbImportErr("cred-traffic", fmt.Errorf("-slo-max-bytes/-slo-window-minutes must be > 0 and -slo-min-attribution-pct within [0,100]"), jsonOut)
+		}
+		// Rate judgement needs explicit bounds: default to the trailing
+		// policy window ending now (or at the given until).
+		if untilMS <= 0 {
+			untilMS = time.Now().UnixMilli()
+		}
+		if sinceMS <= 0 {
+			sinceMS = untilMS - slo.windowMinutes*60000
+		}
+	}
 	st, missing := dbCredQueryStore("cred-traffic", dbPath, jsonOut)
 	if missing {
-		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "traffic": credevents.EmptyTrafficStats(sinceMS, untilMS)}
+		traffic := credevents.EmptyTrafficStats(sinceMS, untilMS)
+		result := map[string]any{"ok": true, "db_path": dbPath, "missing_db": true, "traffic": traffic}
+		var res credevents.TrafficSLOResult
+		if slo.enabled {
+			res = credevents.EvaluateTrafficSLO(traffic, slo.policy())
+			result["slo"] = res
+		}
 		if jsonOut {
 			writeJSON(os.Stdout, result)
 		} else {
 			fmt.Printf("db: %s (missing: empty state, nothing created)\nrequests=0 bytes_in=0 bytes_out=0\nattribution lane=0/0 (0.0%%) repo=0/0 (0.0%%)\n", dbPath)
+			if slo.enabled {
+				printCredTrafficSLO(res)
+			}
 		}
-		return
+		if slo.enabled {
+			return credTrafficSLOExitCode(res.Verdict)
+		}
+		return 0
 	}
 	defer st.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -768,9 +891,20 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 	if err != nil {
 		dbImportErr("cred-traffic", err, jsonOut)
 	}
+	var res credevents.TrafficSLOResult
+	if slo.enabled {
+		res = credevents.EvaluateTrafficSLO(traffic, slo.policy())
+	}
 	if jsonOut {
-		writeJSON(os.Stdout, map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "traffic": traffic})
-		return
+		result := map[string]any{"ok": true, "db_path": st.Path(), "missing_db": false, "traffic": traffic}
+		if slo.enabled {
+			result["slo"] = res
+		}
+		writeJSON(os.Stdout, result)
+		if slo.enabled {
+			return credTrafficSLOExitCode(res.Verdict)
+		}
+		return 0
 	}
 	fmt.Printf("db: %s since=%d until=%d\nrequests=%d bytes_in=%d bytes_out=%d\n",
 		st.Path(), traffic.SinceMS, traffic.UntilMS, traffic.Requests, traffic.BytesIn, traffic.BytesOut)
@@ -787,6 +921,11 @@ func dbCredTraffic(dbPath, lane, repo, entry, op string, sinceMS, untilMS int64,
 			fmt.Printf("%s %s requests=%d bytes_in=%d bytes_out=%d\n", dim.name, b.Key, b.Requests, b.BytesIn, b.BytesOut)
 		}
 	}
+	if slo.enabled {
+		printCredTrafficSLO(res)
+		return credTrafficSLOExitCode(res.Verdict)
+	}
+	return 0
 }
 
 func dbPruneCredEvents(dbPath string, maxAgeDays, maxRows int64, dryRun, jsonOut bool) {

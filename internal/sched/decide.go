@@ -46,6 +46,9 @@ const (
 	// 放置前 checkout 就绪门：目标工作区缺 .git/origin/HEAD 或 origin 不可达。
 	WaitReasonCheckoutNotReady = "checkout_not_ready"
 	WaitReasonCooldown         = "cooldown"
+	// WaitReasonEmptyBackend：relay 空载（无执行端注册），确定不可用，
+	// 入队前跳过换候选；不计失败率、不触发 failure cooldown。
+	WaitReasonEmptyBackend     = FailureClassEmptyBackend
 	WaitReasonMemoryOverflow   = "memory_overflow"
 	WaitReasonAgentUnsupported = "agent_unsupported"
 	WaitReasonRemoteDisabled   = "remote_disabled"
@@ -101,6 +104,8 @@ func WaitReasonText(code string) string {
 		return "工作区结账未就绪（缺 .git/origin/HEAD 或 origin 不可达）"
 	case WaitReasonCooldown:
 		return "后端冷却中"
+	case WaitReasonEmptyBackend:
+		return "relay 空载（无执行端注册），跳过换候选"
 	case WaitReasonMemoryOverflow:
 		return "连续内存溢出，已降级等待冷却/半开探测"
 	case WaitReasonAgentUnsupported:

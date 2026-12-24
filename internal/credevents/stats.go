@@ -26,11 +26,30 @@ type TrafficBucket struct {
 // field and the resulting completeness percentage. Unknown-token denials
 // legitimately have no lane; malformed routes may have no repo either, so the
 // rate is reported instead of assuming every row can be attributed.
+//
+// LaneExempt/RepoExempt count rows whose missing attribution is legitimate
+// in principle, so the SLO completeness rate (LaneAdjPct/RepoAdjPct, and
+// EvaluateTrafficSLO) deducts them from the denominator instead of letting
+// probe noise mask real instrumentation gaps:
+//   - lane exempt: lane=” and code in (token-invalid, token-missing,
+//     bad-request) — no capability was resolved (unknown/missing token) or
+//     routing failed before auth, so no lane exists to record. A
+//     bad-request after auth carries its lane and is not counted here.
+//   - repo exempt: repo=” and code=bad-request — routing failed before a
+//     repo was known. Token denials on a parsed route do carry repo.
+//
+// Any other row missing lane/repo is attributable-but-unrecorded and counts
+// against completeness. AdjPct is 0 when there is no attributable sample;
+// consumers must check the exempt/request counts, not read 0 as measured.
 type TrafficAttribution struct {
-	Lane    int64   `json:"lane"`
-	Repo    int64   `json:"repo"`
-	LanePct float64 `json:"lane_pct"`
-	RepoPct float64 `json:"repo_pct"`
+	Lane       int64   `json:"lane"`
+	Repo       int64   `json:"repo"`
+	LanePct    float64 `json:"lane_pct"`
+	RepoPct    float64 `json:"repo_pct"`
+	LaneExempt int64   `json:"lane_exempt"`
+	RepoExempt int64   `json:"repo_exempt"`
+	LaneAdjPct float64 `json:"lane_adj_pct"`
+	RepoAdjPct float64 `json:"repo_adj_pct"`
 }
 
 // TrafficStats summarizes traffic.git rows for a time window, optionally
@@ -357,15 +376,24 @@ func (s *Store) TrafficStatsFor(ctx context.Context, q TrafficQuery) (TrafficSta
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*), COALESCE(SUM(bytes_in),0), COALESCE(SUM(bytes_out),0),
 		        COALESCE(SUM(CASE WHEN lane_id <> '' THEN 1 ELSE 0 END),0),
-		        COALESCE(SUM(CASE WHEN repo <> '' THEN 1 ELSE 0 END),0)
+		        COALESCE(SUM(CASE WHEN repo <> '' THEN 1 ELSE 0 END),0),
+		        COALESCE(SUM(CASE WHEN lane_id = '' AND code IN ('token-invalid','token-missing','bad-request') THEN 1 ELSE 0 END),0),
+		        COALESCE(SUM(CASE WHEN repo = '' AND code = 'bad-request' THEN 1 ELSE 0 END),0)
 		 FROM cred_events WHERE `+where, args...).
 		Scan(&st.Requests, &st.BytesIn, &st.BytesOut,
-			&st.Attribution.Lane, &st.Attribution.Repo); err != nil {
+			&st.Attribution.Lane, &st.Attribution.Repo,
+			&st.Attribution.LaneExempt, &st.Attribution.RepoExempt); err != nil {
 		return st, fmt.Errorf("credevents: traffic totals: %w", err)
 	}
 	if st.Requests > 0 {
 		st.Attribution.LanePct = 100 * float64(st.Attribution.Lane) / float64(st.Requests)
 		st.Attribution.RepoPct = 100 * float64(st.Attribution.Repo) / float64(st.Requests)
+		if n := st.Requests - st.Attribution.LaneExempt; n > 0 {
+			st.Attribution.LaneAdjPct = 100 * float64(st.Attribution.Lane) / float64(n)
+		}
+		if n := st.Requests - st.Attribution.RepoExempt; n > 0 {
+			st.Attribution.RepoAdjPct = 100 * float64(st.Attribution.Repo) / float64(n)
+		}
 	}
 	limit := q.Limit
 	if limit <= 0 || limit > 100 {

@@ -15,8 +15,9 @@ import (
 
 func greenShadowReportForTest() *DBReadShadowReport {
 	return &DBReadShadowReport{
-		Status:    DBReadShadowStatusMatch,
-		Freshness: DBReadShadowFreshness{Status: "ok"},
+		Status:       DBReadShadowStatusMatch,
+		LegacySource: DBReadShadowLegacySource,
+		Freshness:    DBReadShadowFreshness{Status: "ok"},
 		Pools: []DBReadShadowPool{
 			{Pool: OverviewPoolColab, Status: DBReadShadowStatusMatch},
 			{Pool: OverviewPoolKaggle, Status: DBReadShadowStatusMatch},
@@ -25,31 +26,34 @@ func greenShadowReportForTest() *DBReadShadowReport {
 	}
 }
 
-func TestDBReadCutoverMarkerRequiresExplicitEnabledReviewDate(t *testing.T) {
+func TestDBReadCutoverMarkerRequiresExplicitEnableAndEvidence(t *testing.T) {
 	dir := t.TempDir()
 	markerPath := filepath.Join(dir, "dash-db-read-applied.json")
 	t.Setenv(DashDBReadEnableEnv, "")
 	t.Setenv(DashDBReadDisabledEnv, "")
 	t.Setenv(DashDBReadMarkerEnv, markerPath)
 
-	col := &Collector{cfg: Config{DashDBReadEnable: true}}
+	ledgerPath := filepath.Join(dir, "dash-db-read-shadow.jsonl")
+	col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadShadowLedgerPath: ledgerPath}}
 	rep := greenShadowReportForTest()
+	rep.GeneratedAtMS = time.Now().UnixMilli()
 
-	// Before the review date the switch stays closed and no marker is written.
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-27")
+	// Explicit enable alone (any date) does not apply: no ledger evidence yet.
+	t.Setenv("DASH_DB_READ_NOW_DATE", "2026-12-28")
 	col.applyDBReadCutoverState(rep)
 	if rep.Applied {
-		t.Fatal("applied before review date")
+		t.Fatal("applied without continuous ledger evidence")
 	}
 	if _, err := os.Stat(markerPath); !os.IsNotExist(err) {
-		t.Fatalf("marker unexpectedly exists before review date: %v", err)
+		t.Fatalf("marker unexpectedly exists without evidence: %v", err)
 	}
 
-	// Explicit enable at the review date persists applied=true with mode 0600.
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
+	// A continuous green window ending at the current frame persists
+	// applied=true with mode 0600, regardless of the calendar date.
+	seedGreenShadowLedger(t, ledgerPath, rep.GeneratedAtMS-int64(40*time.Minute/time.Millisecond), 40, time.Minute)
 	col.applyDBReadCutoverState(rep)
 	if !rep.Applied {
-		t.Fatal("applied=false at review date with explicit enable")
+		t.Fatal("applied=false with explicit enable + continuous evidence")
 	}
 	st, err := os.Stat(markerPath)
 	if err != nil {
@@ -62,7 +66,7 @@ func TestDBReadCutoverMarkerRequiresExplicitEnabledReviewDate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !marker.Applied || marker.Reason != "enabled" || marker.ComputedAt == 0 {
+	if !marker.Applied || !strings.HasPrefix(marker.Reason, "enabled_evidence_") || marker.ComputedAt == 0 {
 		t.Fatalf("marker=%+v", marker)
 	}
 
@@ -100,7 +104,6 @@ func TestDBReadCutoverMarkerFailsClosedOnMalformedExisting(t *testing.T) {
 			}
 			t.Setenv(DashDBReadEnableEnv, "")
 			t.Setenv(DashDBReadDisabledEnv, "")
-			t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
 			col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
 			rep := &DBReadShadowReport{Status: DBReadShadowStatusMatch}
 			col.applyDBReadCutoverState(rep)
@@ -188,7 +191,6 @@ func TestDBReadShadowLedgerAppendMonotonicAndObserveOnly(t *testing.T) {
 func TestDBReadCutoverAppliedRequiresDiffAndTimerEvidence(t *testing.T) {
 	t.Setenv(DashDBReadEnableEnv, "")
 	t.Setenv(DashDBReadDisabledEnv, "")
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
 	t.Setenv(DashDBReadResidualAllowEnv, "")
 	cases := []struct {
 		name       string
@@ -215,9 +217,13 @@ func TestDBReadCutoverAppliedRequiresDiffAndTimerEvidence(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			markerPath := filepath.Join(t.TempDir(), "dash-db-read-applied.json")
-			col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
+			dir := t.TempDir()
+			markerPath := filepath.Join(dir, "dash-db-read-applied.json")
+			ledgerPath := filepath.Join(dir, "dash-db-read-shadow.jsonl")
+			col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath, DBReadShadowLedgerPath: ledgerPath}}
 			rep := greenShadowReportForTest()
+			rep.GeneratedAtMS = time.Now().UnixMilli()
+			seedGreenShadowLedger(t, ledgerPath, rep.GeneratedAtMS-int64(40*time.Minute/time.Millisecond), 40, time.Minute)
 			tc.mutate(rep)
 			col.applyDBReadCutoverState(rep)
 			if rep.Applied {
@@ -240,8 +246,10 @@ func TestDBReadCutoverNamedResidualIsExplicit(t *testing.T) {
 	markerPath := filepath.Join(dir, "dash-db-read-applied.json")
 	t.Setenv(DashDBReadEnableEnv, "")
 	t.Setenv(DashDBReadDisabledEnv, "")
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
-	col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath}}
+	ledgerPath := filepath.Join(dir, "dash-db-read-shadow.jsonl")
+	col := &Collector{cfg: Config{DashDBReadEnable: true, DBReadMarkerPath: markerPath, DBReadShadowLedgerPath: ledgerPath}}
+	baseMS := time.Now().UnixMilli()
+	seedGreenShadowLedger(t, ledgerPath, baseMS-int64(40*time.Minute/time.Millisecond), 40, time.Minute)
 	mutate := func(r *DBReadShadowReport) {
 		r.Pools[0].Status = DBReadShadowStatusDiff
 		r.Pools[0].Metrics = map[string]DBReadShadowMetric{
@@ -253,6 +261,7 @@ func TestDBReadCutoverNamedResidualIsExplicit(t *testing.T) {
 	// Unnamed diff blocks the cutover and never writes applied=true.
 	t.Setenv(DashDBReadResidualAllowEnv, "")
 	rep := greenShadowReportForTest()
+	rep.GeneratedAtMS = baseMS
 	mutate(rep)
 	col.applyDBReadCutoverState(rep)
 	if rep.Applied {
@@ -263,19 +272,21 @@ func TestDBReadCutoverNamedResidualIsExplicit(t *testing.T) {
 	// and the marker records the residual-bearing decision.
 	t.Setenv(DashDBReadResidualAllowEnv, "colab/components_online")
 	rep = greenShadowReportForTest()
+	rep.GeneratedAtMS = baseMS
 	mutate(rep)
 	col.applyDBReadCutoverState(rep)
 	if !rep.Applied {
 		t.Fatal("named residual did not apply")
 	}
 	marker, err := readDBReadAppliedMarker(markerPath)
-	if err != nil || !marker.Applied || marker.Reason != "enabled" {
+	if err != nil || !marker.Applied || !strings.HasPrefix(marker.Reason, "enabled_evidence_") {
 		t.Fatalf("marker=%+v err=%v", marker, err)
 	}
 
 	// A residual without a detail is not named: it must stay blocked.
 	t.Setenv(DashDBReadResidualAllowEnv, "colab/components_online")
 	rep = greenShadowReportForTest()
+	rep.GeneratedAtMS = baseMS
 	rep.Pools[0].Status = DBReadShadowStatusDiff
 	rep.Pools[0].Metrics = map[string]DBReadShadowMetric{
 		"components_online": {Status: DBReadShadowStatusDiff},
@@ -295,7 +306,6 @@ func TestCollectorSnapshotExposesEvidenceMarkerAndLedger(t *testing.T) {
 	ledgerPath := filepath.Join(dir, "dash-db-read-shadow.jsonl")
 	t.Setenv(DashDBReadEnableEnv, "")
 	t.Setenv(DashDBReadDisabledEnv, "")
-	t.Setenv(DashDBReadNowDateEnv, "2026-12-28")
 	cfg := Config{
 		History: 5, BridgeDBPath: dbPath, DashDBReadEnable: true,
 		DBReadMarkerPath: markerPath, DBReadShadowLedgerPath: ledgerPath,
@@ -333,11 +343,23 @@ func TestCollectorSnapshotExposesEvidenceMarkerAndLedger(t *testing.T) {
 	}
 }
 
-func TestDashDBReadNowInvalidDateFailsClosed(t *testing.T) {
+// DASH_DB_READ_NOW_DATE is retired: it can neither arm the switch nor
+// substitute for continuous evidence.
+func TestDashDBReadNowDateEnvIsIgnored(t *testing.T) {
 	t.Setenv(DashDBReadEnableEnv, "")
 	t.Setenv(DashDBReadDisabledEnv, "")
-	t.Setenv(DashDBReadNowDateEnv, "not-a-date")
-	if enabled, reason := DashDBReadCutoverStatus(true, DashDBReadNow()); enabled {
-		t.Fatalf("invalid date enabled cutover: reason=%s", reason)
+	t.Setenv("DASH_DB_READ_NOW_DATE", "2999-01-01")
+	if enabled, _ := DashDBReadCutoverStatus(false); enabled {
+		t.Fatal("fake future date armed the switch without explicit enable")
+	}
+	col := &Collector{cfg: Config{
+		DashDBReadEnable: true,
+		DBReadMarkerPath: filepath.Join(t.TempDir(), "marker.json"),
+	}}
+	rep := greenShadowReportForTest()
+	rep.GeneratedAtMS = time.Now().UnixMilli()
+	col.applyDBReadCutoverState(rep)
+	if rep.Applied {
+		t.Fatal("fake future date substituted for ledger evidence")
 	}
 }

@@ -1,0 +1,124 @@
+package dashcollect
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stickland1101/bridge/internal/sessionlog"
+)
+
+// E1 fail-first: backends.json is configuration, not health. A component with
+// no health source must be显形 unknown, never state=active (which the read
+// side counts as online).
+func TestReadComponentsWithoutHealthSourceIsUnknownNotActive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "backends.json")
+	writeFile(t, path, `{"backends":[
+		{"name":"colab-a","url":"http://127.0.0.1:19001","kind":"colab","session":true,"max_concurrent":1},
+		{"name":"kaggle-a","url":"http://127.0.0.1:19002","kind":"kaggle","session":true,"max_concurrent":1}
+	]}`)
+	present, comps, err := ReadComponents(path, 1700000100000)
+	if err != nil || !present || len(comps) != 2 {
+		t.Fatalf("present=%v comps=%+v err=%v", present, comps, err)
+	}
+	for _, c := range comps {
+		if c.State == "active" {
+			t.Fatalf("component %s state=active without any health fact (online虚高根因)", c.Name)
+		}
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(c.MetadataJSON), &meta); err != nil {
+			t.Fatal(err)
+		}
+		if meta["health_state"] != "unknown" {
+			t.Fatalf("component %s health_state=%v want unknown, meta=%s", c.Name, meta["health_state"], c.MetadataJSON)
+		}
+	}
+}
+
+// E1 fail-first: a session淘汰 by DISCONNECT (legacy registry: stale, not
+// live) must not be stored as active in DB.
+func TestSessionsFromEventsStaleIsNotActive(t *testing.T) {
+	now := time.Unix(1700000100, 0)
+	events := []sessionlog.Event{
+		{TS: now.Unix() - 60, ID: "s1", Kind: "START", Backend: "colab-a", Trace: "tr-1", SID: "sid-1"},
+		{TS: now.Unix() - 50, ID: "s1", Kind: "CONNECT", Backend: "colab-a", Trace: "tr-1", SID: "sid-1"},
+		{TS: now.Unix() - 40, ID: "s1", Kind: "DISCONNECT", Backend: "colab-a", Trace: "tr-1", SID: "sid-1"},
+		{TS: now.Unix() - 30, ID: "s2", Kind: "START", Backend: "colab-a", Trace: "tr-2", SID: "sid-2"},
+		{TS: now.Unix() - 20, ID: "s2", Kind: "CONNECT", Backend: "colab-a", Trace: "tr-2", SID: "sid-2"},
+	}
+	got := SessionsFromEventsAt(events, now.UnixMilli(), 10*time.Minute)
+	active := 0
+	for _, s := range got {
+		if s.State == "active" {
+			active++
+		}
+	}
+	if active != 1 {
+		t.Fatalf("active=%d want 1 (stale淘汰会话不得计 live): %+v", active, got)
+	}
+}
+
+func TestApplyComponentHealthOnlineOfflineStaleDynamic(t *testing.T) {
+	dir := t.TempDir()
+	now := int64(1700000100)
+	writeFile(t, filepath.Join(dir, "colab.json"), `{"provider":"colab","kind":"leased","updated_at":1700000090,"backends":[
+		{"name":"colab-a","state":"healthy","health_ok":true,"sessions":{"active":2,"max":4}},
+		{"name":"colab-b","state":"offline","health_ok":false},
+		{"name":"colab-dyn","state":"draining","health_ok":true,"sessions":{"active":1,"max":2}}
+	]}`)
+	writeFile(t, filepath.Join(dir, "kaggle.json"), `{"provider":"kaggle","kind":"leased","updated_at":1699999000,"backends":[
+		{"name":"kaggle-a","state":"healthy","health_ok":true}
+	]}`)
+	present, comps, err := ReadComponents(writeBackendsFixture(t), now*1000)
+	if err != nil || !present {
+		t.Fatalf("present=%v err=%v", present, err)
+	}
+	got := ApplyComponentHealth(comps, []string{dir}, now*1000)
+	byName := map[string]struct {
+		state, health string
+		max           int
+	}{}
+	for _, c := range got {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(c.MetadataJSON), &meta); err != nil {
+			t.Fatal(err)
+		}
+		byName[c.Name] = struct {
+			state, health string
+			max           int
+		}{c.State, meta["health_state"].(string), c.MaxSessions}
+		if meta["health_checked_at"].(float64) != float64(now) {
+			t.Fatalf("%s health_checked_at=%v", c.Name, meta["health_checked_at"])
+		}
+	}
+	want := map[string][2]string{
+		"colab-a":   {"active", "online"},
+		"colab-b":   {"disabled", "offline"},
+		"colab-dyn": {"draining", "online"},  // provider dynamic card, total scope
+		"kaggle-a":  {"disabled", "unknown"}, // stale provider file
+		"local-a":   {"disabled", "unknown"}, // no health source
+	}
+	for name, w := range want {
+		g, ok := byName[name]
+		if !ok || g.state != w[0] || g.health != w[1] {
+			t.Fatalf("%s=%+v ok=%v want state=%s health=%s (all=%+v)", name, g, ok, w[0], w[1], byName)
+		}
+	}
+	if byName["colab-a"].max != 4 {
+		t.Fatalf("colab-a max_sessions=%d want 4 from provider", byName["colab-a"].max)
+	}
+}
+
+func writeBackendsFixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "backends.json")
+	writeFile(t, path, `{"backends":[
+		{"name":"local-a","local":true,"session":true,"max_concurrent":2},
+		{"name":"colab-a","url":"http://127.0.0.1:19001","kind":"colab","session":true,"max_concurrent":1},
+		{"name":"colab-b","url":"http://127.0.0.1:19003","kind":"colab","session":true,"max_concurrent":1},
+		{"name":"kaggle-a","url":"http://127.0.0.1:19002","kind":"kaggle","session":true,"max_concurrent":1}
+	]}`)
+	return path
+}

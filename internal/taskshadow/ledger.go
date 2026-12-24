@@ -141,6 +141,10 @@ func ledgerDSN(path string) string {
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	// Cap WAL file growth at 32MiB; checkpoint every 1000 pages
+	// (storage-db-backup 20261224, no reliance on retention).
+	q.Add("_pragma", "journal_size_limit(33554432)")
+	q.Add("_pragma", "wal_autocheckpoint(1000)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Set("_txlock", "immediate")
 	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: q.Encode()}
@@ -497,25 +501,6 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-// Plan provenance of one shadow diff. PlanSourcePlanFile means the diff's
-// left side came from an external PLAN/JSON export (true reconciliation);
-// PlanSourceAuthoritySelf means the left side was the authority projection
-// itself (self-diff), which must never satisfy the exit gate.
-const (
-	PlanSourcePlanFile      = "plan_file"
-	PlanSourceAuthoritySelf = "authority_self"
-	// PlanSourceAuthoritySelfBlocker is the EvaluateExit ExtraBlock entry
-	// that keeps a self-diff from ever reporting can_exit=true.
-	PlanSourceAuthoritySelfBlocker = "PLAN_SOURCE_AUTHORITY_SELF"
-)
-
-// PlanSource records where the diff's left (PLAN) side came from.
-type PlanSource struct {
-	Source string `json:"plan_source"`
-	Path   string `json:"plan_path,omitempty"`
-	Digest string `json:"plan_digest,omitempty"`
-}
-
 // Receipt is one recorded exit decision (append-only).
 type Receipt struct {
 	ReceiptID       int64  `json:"receipt_id"`
@@ -534,31 +519,12 @@ type Receipt struct {
 	Stale           int    `json:"stale"`
 	Unknown         int    `json:"unknown"`
 	AuthorityDigest string `json:"authority_digest"`
-	// Plan provenance, stored in shadow_meta under receipt:<id>:plan_*
-	// (additive; no receipt-table schema change). Empty on receipts
-	// recorded before provenance existed.
-	PlanSource string `json:"plan_source,omitempty"`
-	PlanPath   string `json:"plan_path,omitempty"`
-	PlanDigest string `json:"plan_digest,omitempty"`
 }
 
 // RecordReceipt appends one exit decision.  Blocked decisions are recorded
 // too: the audit trail must show why shadow could not exit.
 func (l *Ledger) RecordReceipt(ctx context.Context, rep Report, dec ExitDecision, authorityDigest string) (int64, error) {
-	return l.RecordReceiptWithPlan(ctx, rep, dec, authorityDigest, PlanSource{})
-}
-
-// RecordReceiptWithPlan additionally pins the PLAN side's provenance
-// (source/path/digest) to the receipt in shadow_meta, in the same
-// transaction, so the audit trail proves whether the diff was a true
-// PLAN-vs-DB reconciliation or an authority self-diff.
-func (l *Ledger) RecordReceiptWithPlan(ctx context.Context, rep Report, dec ExitDecision, authorityDigest string, plan PlanSource) (int64, error) {
-	tx, err := l.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `INSERT INTO shadow_receipts(
+	res, err := l.db.ExecContext(ctx, `INSERT INTO shadow_receipts(
 		decided_at,owner,cutover_at,delete_at,can_exit,reason,
 		plan_records,db_records,match,only_in_plan,only_in_db,state_mismatch,stale,unknown,authority_digest)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -567,27 +533,7 @@ func (l *Ledger) RecordReceiptWithPlan(ctx context.Context, rep Report, dec Exit
 	if err != nil {
 		return 0, fmt.Errorf("taskshadow: record exit receipt: %w", err)
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	for k, v := range map[string]string{
-		"plan_source": strings.TrimSpace(plan.Source),
-		"plan_path":   strings.TrimSpace(plan.Path),
-		"plan_digest": strings.TrimSpace(plan.Digest),
-	} {
-		if v == "" {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO shadow_meta(key,value) VALUES(?,?)`,
-			fmt.Sprintf("receipt:%d:%s", id, k), v); err != nil {
-			return 0, fmt.Errorf("taskshadow: record receipt plan provenance: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return id, nil
+	return res.LastInsertId()
 }
 
 func boolInt(b bool) int {
@@ -613,27 +559,7 @@ func (l *Ledger) LatestReceipt(ctx context.Context) (Receipt, bool, error) {
 		return Receipt{}, false, err
 	}
 	r.CanExit = canExit == 1
-	rows, err := l.db.QueryContext(ctx, `SELECT key,value FROM shadow_meta WHERE key LIKE ?`,
-		fmt.Sprintf("receipt:%d:plan_%%", r.ReceiptID))
-	if err != nil {
-		return Receipt{}, false, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err != nil {
-			return Receipt{}, false, err
-		}
-		switch {
-		case strings.HasSuffix(k, ":plan_source"):
-			r.PlanSource = v
-		case strings.HasSuffix(k, ":plan_path"):
-			r.PlanPath = v
-		case strings.HasSuffix(k, ":plan_digest"):
-			r.PlanDigest = v
-		}
-	}
-	return r, true, rows.Err()
+	return r, true, nil
 }
 
 // PlanMeta is the declared lifetime of one shadow surface.

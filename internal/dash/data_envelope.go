@@ -459,8 +459,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		detail := "未配置调度策略/租约文件"
 		if observed {
-			detail = fmt.Sprintf("leases_status=%s local_cli=%d max_local_cli=%d",
-				schedState.LeasesStatus, schedState.LocalCLI, schedState.MaxLocalCLI)
+			detail = fmt.Sprintf("leases_status=%s policy_status=%s local_cli=%d max_local_cli=%d",
+				schedState.LeasesStatus, schedState.PolicyStatus, schedState.LocalCLI, schedState.MaxLocalCLI)
+			if schedState.PolicyStatus != "" && schedState.PolicyStatus != DataSourceStatusOK && schedState.PolicyError != "" {
+				detail += " policy_error=" + schedState.PolicyError
+			}
 			if schedState.LeasesStatus == DataSourceStatusOK {
 				detail += fmt.Sprintf(" leases=%d", len(schedState.Leases))
 			}
@@ -475,6 +478,10 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		var schedErr error
 		if unifiedLeases && db.leases.err != nil {
 			schedErr = db.leases.err
+		} else if schedState != nil && schedState.PolicyStatus == DataSourceStatusError {
+			// Corrupt policy: panel numbers are DefaultPolicy fallbacks,
+			// the envelope must not read ok.
+			schedErr = errors.New(schedState.PolicyError)
 		}
 		appendEnv(newDataSourceEnvelope(
 			"sched", "调度", "sched 策略 + 租约 + 本地水位只读快照",

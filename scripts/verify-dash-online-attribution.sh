@@ -48,7 +48,7 @@ PY
 echo "collect_rc=0"
 
 HOME="$WORK/home" BRIDGE_STATE_DIR="$WORK/state" \
-BRIDGE_DASH_DB_READ_ENABLE=1 DASH_DB_READ_NOW_DATE=2026-12-28 \
+BRIDGE_DASH_DB_READ_ENABLE=1 \
 "$BIN" dash -listen "127.0.0.1:$PORT" -interval 60 -history 5 -procs 0 \
   -config "$FX/backends.json" -leases "$FX/leases.json" \
   -colab-lease "$FX/colab-lease.json" -kaggle-lease "$FX/kaggle-lease.json" \

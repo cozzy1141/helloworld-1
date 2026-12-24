@@ -25,6 +25,7 @@ type dashCollectCLIOptions struct {
 	modelScopeAILease string
 	sessionsPath      string
 	relayStatusPath   string
+	providerStatusDir string
 	interval          time.Duration
 	once              bool
 	jsonOut           bool
@@ -38,7 +39,12 @@ func dbCollectDash(o dashCollectCLIOptions) {
 		fmt.Fprintln(os.Stderr, "bridge db collect-dash: BRIDGE_DB_MODE=service 需要 -socket/BRIDGE_DB_SOCKET")
 		os.Exit(2)
 	}
+	var providerDirs []string
+	if strings.TrimSpace(o.providerStatusDir) != "" {
+		providerDirs = []string{o.providerStatusDir}
+	}
 	opts := dashcollect.Options{
+		ProviderStatusDirs:    providerDirs,
 		DBPath:                o.dbPath,
 		Socket:                o.socket,
 		BackendsPath:          o.backendsPath,

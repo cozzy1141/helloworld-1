@@ -100,6 +100,12 @@ func (s *Server) EnableDirectFetch(cfg DirectFetchConfig) error {
 	df.store = s.Store
 	s.DirectFetch = df
 	s.Store.AddRevokeHook(df.RevokeCapability)
+	if cfg.Enforce {
+		// Arm the relay refusal gate with the exchange's own repository
+		// table, so mint and refusal can never disagree about which
+		// repositories have a direct path.
+		s.Git.SetDirectFetchEnforce(true, df.repoIDs)
+	}
 	return nil
 }
 
@@ -146,9 +152,17 @@ func (s *Server) checkKeyGrant(repo string, grants []Grant) error {
 // DataHandler is what binds to 127.0.0.1:18996 (and via the tunnel to
 // colab.uglycat.cc/v1/cred/*).
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	// Liveness only: no entry count, no entry names.
+	// Liveness only: no entry count, no entry names. The one degradation
+	// flag exposed is keys_json_mirror=error (no path/detail): a broken
+	// mirror means the keys_json escape copy is stale, and operators must
+	// see that before flipping the escape switch (E3). ok stays true —
+	// the DB write path is healthy; this is not a liveness failure.
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	if s.Keys != nil && s.Keys.LastMirrorError() != "" {
+		_, _ = w.Write([]byte(`{"ok":true,"keys_json_mirror":"error"}` + "\n"))
+		return
+	}
 	_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
 }
 

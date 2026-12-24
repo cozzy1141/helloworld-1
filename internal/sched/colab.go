@@ -1567,6 +1567,12 @@ func (s *ColabRuntimeState) noteFailureFor(backend, instanceID, reason string, n
 	if s == nil || backend == "" || s.HealthPath == "" {
 		return nil
 	}
+	// 空载（empty_backend）是供给状态不是失败：不计数、不冷却。
+	// 半开 canary 真失败（backend_busy/mcp_tunnel 等）不含空载标记，
+	// 照常走下面的 failure cooldown。
+	if IsEmptyBackendReason(reason) {
+		return nil
+	}
 	instanceID = strings.TrimSpace(instanceID)
 	if threshold <= 0 {
 		threshold = 2

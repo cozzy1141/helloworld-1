@@ -18,9 +18,6 @@ const (
 	DashDBReadMarkerEnv = "BRIDGE_DASH_DB_READ_MARKER"
 	// DashDBReadShadowLedgerEnv overrides the append-only shadow ledger path.
 	DashDBReadShadowLedgerEnv = "BRIDGE_DASH_DB_READ_SHADOW_LEDGER"
-	// DashDBReadNowDateEnv is the test/ops date gate (YYYY-MM-DD); it lets a
-	// lease verify the post-review-date switch without changing the clock.
-	DashDBReadNowDateEnv = "DASH_DB_READ_NOW_DATE"
 	// DashDBReadResidualAllowEnv is an explicit comma-separated allowlist of
 	// named residuals ("pool/metric"). A diff metric may only survive the
 	// cutover gate when it is named here and carries a non-empty detail;
@@ -28,11 +25,39 @@ const (
 	DashDBReadResidualAllowEnv = "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW"
 
 	dashDBReadMarkerVersion = 1
+
+	// Continuous-evidence window (replaces the retired hard review-date
+	// gate). applied may only flip when the shadow ledger shows an
+	// unbroken streak of good frames ending at the current frame:
+	// at least DBReadEvidenceMinFrames frames spanning at least
+	// DBReadEvidenceMinSpan, with no inter-frame gap above
+	// DBReadEvidenceMaxGap. 30 frames alone would be only ~5min at the
+	// 10s collect cadence, so the span is the binding constraint; the
+	// frame floor stops a sparse handful of frames from spanning 30min,
+	// and the gap cap (aligned with the 300s freshness window) stops two
+	// green islands separated by an unobserved hole from counting as
+	// continuous. Every frame in the streak must have freshness=ok, all
+	// three pools present, and every metric match or an explicitly named
+	// residual. UNKNOWN anywhere breaks the streak.
+	DBReadEvidenceMinFrames = 30
+	DBReadEvidenceMinSpan   = 30 * time.Minute
+	DBReadEvidenceMaxGap    = 5 * time.Minute
+
+	// Compare modes surfaced on the shadow report. Pre-cutover the legacy
+	// side is the real legacy overview; post-cutover it is DB-derived, so
+	// metric "match" is a self-compare and only freshness is judged.
+	DBReadCompareLegacyVsDB            = "legacy_vs_db"
+	DBReadComparePostCutoverFreshness  = "post_cutover_freshness_only"
+	dbReadEvidenceReasonPrefix         = "enabled_evidence_"
+	dbReadShadowLedgerTailBytes        = 512 << 10
+	dbReadShadowLedgerMaxTailRows      = 5000
+	dbReadShadowLedgerAppendMinSpacing = 30 * time.Second
 )
 
 // DBReadAppliedMarker is the on-disk evidence of the cutover state reported by
-// the dash process. It is written atomically with mode 0600 and only applied=true
-// is emitted after the explicit enable flag clears the review-date gate.
+// the dash process. It is written atomically with mode 0600 and only
+// applied=true is emitted after the explicit enable switch and the
+// continuous-evidence gate both pass.
 type DBReadAppliedMarker struct {
 	Version    int    `json:"version"`
 	Applied    bool   `json:"applied"`
@@ -52,18 +77,11 @@ func DefaultDBReadMarkerPath() string {
 	return filepath.Join(home, ".local", "state", "bridge", "dash-db-read-applied.json")
 }
 
-// DashDBReadNow returns the cutover gate clock. DASH_DB_READ_NOW_DATE is an
-// explicit YYYY-MM-DD override used by read-only cutover verification; an
-// invalid value fails closed as a zero time (still inside the shadow window).
-func DashDBReadNow() time.Time {
-	if raw := strings.TrimSpace(os.Getenv(DashDBReadNowDateEnv)); raw != "" {
-		t, err := time.Parse("2006-01-02", raw)
-		if err != nil {
-			return time.Time{}
-		}
-		return t
-	}
-	return time.Now()
+// DefaultDBReadShadowLedgerPath resolves the shadow ledger path from the
+// environment; empty means the ledger (and therefore the evidence gate)
+// is not wired, which fails closed.
+func DefaultDBReadShadowLedgerPath() string {
+	return strings.TrimSpace(os.Getenv(DashDBReadShadowLedgerEnv))
 }
 
 func readDBReadAppliedMarker(path string) (DBReadAppliedMarker, error) {
@@ -208,14 +226,45 @@ func syncDBReadAppliedMarker(path string, applied bool, reason string, now time.
 // DBReadShadowLedgerRow is one append-only shadow observation. Applied is
 // always false in the ledger: the ledger records observe-only comparisons even
 // after an explicit cutover, so it never borrows authority from the live flag.
+// Residuals and LegacySource are recorded per frame so the evidence gate can
+// re-judge every historical frame (named residual or not, real legacy side
+// or post-cutover self-compare) instead of trusting a stored verdict.
 type DBReadShadowLedgerRow struct {
-	TS         int64             `json:"ts"`
-	Applied    bool              `json:"applied"`
-	ReadOnly   bool              `json:"read_only"`
-	Status     string            `json:"status"`
-	Pools      map[string]string `json:"pools"`
-	Freshness  string            `json:"freshness"`
-	ReportedAt int64             `json:"generated_at_ms"`
+	TS           int64                  `json:"ts"`
+	Applied      bool                   `json:"applied"`
+	ReadOnly     bool                   `json:"read_only"`
+	Status       string                 `json:"status"`
+	Pools        map[string]string      `json:"pools"`
+	Freshness    string                 `json:"freshness"`
+	ReportedAt   int64                  `json:"generated_at_ms"`
+	LegacySource string                 `json:"legacy_source,omitempty"`
+	CompareMode  string                 `json:"compare_mode,omitempty"`
+	Residuals    []DBReadShadowResidual `json:"residuals,omitempty"`
+	Error        string                 `json:"error,omitempty"`
+}
+
+func shadowLedgerRowOf(rep *DBReadShadowReport, ts int64) DBReadShadowLedgerRow {
+	pools := make(map[string]string, len(rep.Pools))
+	for _, p := range rep.Pools {
+		pools[p.Pool] = p.Status
+	}
+	mode := rep.CompareMode
+	if mode == "" {
+		mode = DBReadCompareLegacyVsDB
+	}
+	return DBReadShadowLedgerRow{
+		TS:           ts,
+		Applied:      false,
+		ReadOnly:     true,
+		Status:       rep.Status,
+		Pools:        pools,
+		Freshness:    rep.Freshness.Status,
+		ReportedAt:   rep.GeneratedAtMS,
+		LegacySource: rep.LegacySource,
+		CompareMode:  mode,
+		Residuals:    dbReadShadowResiduals(rep),
+		Error:        rep.Error,
+	}
 }
 
 func lastDBReadShadowLedgerTS(path string) (int64, bool) {
@@ -280,20 +329,7 @@ func appendDBReadShadowLedger(path string, rep *DBReadShadowReport) error {
 	if last, ok := lastDBReadShadowLedgerTS(path); ok && ts < last {
 		ts = last
 	}
-	pools := make(map[string]string, len(rep.Pools))
-	for _, p := range rep.Pools {
-		pools[p.Pool] = p.Status
-	}
-	row := DBReadShadowLedgerRow{
-		TS:         ts,
-		Applied:    false,
-		ReadOnly:   true,
-		Status:     rep.Status,
-		Pools:      pools,
-		Freshness:  rep.Freshness.Status,
-		ReportedAt: rep.GeneratedAtMS,
-	}
-	raw, err := json.Marshal(row)
+	raw, err := json.Marshal(shadowLedgerRowOf(rep, ts))
 	if err != nil {
 		return err
 	}
@@ -308,6 +344,87 @@ func appendDBReadShadowLedger(path string, rep *DBReadShadowReport) error {
 		return err
 	}
 	return nil
+}
+
+// appendDBReadShadowLedgerThrottled bounds ledger growth now that deploy
+// wiring turns it on by default: at the 10s collect cadence an unthrottled
+// append is ~8640 rows/day. A frame is recorded at most every 30s unless
+// the verdict-relevant state changed, which still yields ~61 frames per
+// 30min evidence window (floor is 30) with gaps far below the 5min cap.
+func (c *Collector) appendDBReadShadowLedgerThrottled(path string, rep *DBReadShadowReport) error {
+	if strings.TrimSpace(path) == "" || rep == nil {
+		return nil
+	}
+	var names []string
+	for _, r := range dbReadShadowResiduals(rep) {
+		names = append(names, r.Name+"="+r.Status)
+	}
+	key := strings.Join([]string{rep.Status, rep.Freshness.Status, rep.LegacySource,
+		rep.CompareMode, rep.Error, strings.Join(names, ",")}, "|")
+	ts := rep.GeneratedAtMS
+	if ts <= 0 {
+		ts = time.Now().UnixMilli()
+	}
+	c.shadowMu.Lock()
+	skip := key == c.shadowLedgerLastKey &&
+		ts-c.shadowLedgerLastMS < dbReadShadowLedgerAppendMinSpacing.Milliseconds() &&
+		ts >= c.shadowLedgerLastMS
+	if !skip {
+		c.shadowLedgerLastKey = key
+		c.shadowLedgerLastMS = ts
+	}
+	c.shadowMu.Unlock()
+	if skip {
+		return nil
+	}
+	return appendDBReadShadowLedger(path, rep)
+}
+
+// readDBReadShadowLedgerTail returns the newest ledger rows (oldest first)
+// from a bounded tail read, so evidence evaluation never scans an
+// ever-growing file whole. A malformed line inside the tail is an error:
+// silently skipping it could hide the UNKNOWN frame that breaks a streak.
+func readDBReadShadowLedgerTail(path string) ([]DBReadShadowLedgerRow, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() <= 0 {
+		return nil, nil
+	}
+	off := st.Size() - dbReadShadowLedgerTailBytes
+	if off < 0 {
+		off = 0
+	}
+	buf := make([]byte, st.Size()-off)
+	if _, err := f.ReadAt(buf, off); err != nil && len(buf) == 0 {
+		return nil, err
+	}
+	lines := strings.Split(string(buf), "\n")
+	if off > 0 && len(lines) > 0 {
+		lines = lines[1:] // first line may be truncated by the tail window
+	}
+	var rows []DBReadShadowLedgerRow
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var row DBReadShadowLedgerRow
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			return nil, fmt.Errorf("malformed shadow ledger row: %w", err)
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) > dbReadShadowLedgerMaxTailRows {
+		rows = rows[len(rows)-dbReadShadowLedgerMaxTailRows:]
+	}
+	return rows, nil
 }
 
 // DBReadShadowResidual is one named, non-match shadow metric. It is emitted
@@ -357,13 +474,12 @@ func dashDBReadResidualAllowlist() map[string]bool {
 	return out
 }
 
-// DBReadCutoverEvidence decides whether the shadow report is clean enough to
-// flip the read cutover. Three conditions must really hold: the timer/data
-// freshness envelope is ok (no stale/UNKNOWN source), every expected pool is
-// present, and every pool metric is match - or an explicitly named diff
-// residual. UNKNOWN (missing/unobserved) is never tolerated and is never
-// treated as zero.
-func DBReadCutoverEvidence(rep *DBReadShadowReport) (bool, string) {
+var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolKaggle, OverviewPoolLocal}
+
+// dbReadFrameEvidence judges one shadow frame: freshness ok, every pool
+// present, every metric match or an explicitly named diff residual.
+// UNKNOWN (missing/unobserved) is never tolerated and never treated as zero.
+func dbReadFrameEvidence(rep *DBReadShadowReport) (bool, string) {
 	if rep == nil {
 		return false, "evidence_missing"
 	}
@@ -381,7 +497,7 @@ func DBReadCutoverEvidence(rep *DBReadShadowReport) (bool, string) {
 	for _, p := range rep.Pools {
 		present[p.Pool] = true
 	}
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle, OverviewPoolLocal} {
+	for _, pool := range dbReadEvidencePools {
 		if !present[pool] {
 			return false, "pool_missing_" + pool
 		}
@@ -396,6 +512,106 @@ func DBReadCutoverEvidence(rep *DBReadShadowReport) (bool, string) {
 	return true, "evidence_green"
 }
 
+// dbReadLedgerRowEvidence re-judges one historical ledger frame under the
+// current residual allowlist. Rows written before residuals/legacy_source
+// were recorded cannot prove a named residual or a real legacy side, so a
+// diff or unlabelled row is unverifiable and breaks the streak; only a
+// fully green, legacy-labelled row counts.
+func dbReadLedgerRowEvidence(row DBReadShadowLedgerRow) bool {
+	if row.Applied || !row.ReadOnly || row.Error != "" {
+		return false
+	}
+	if row.LegacySource != DBReadShadowLegacySource {
+		return false // self-compare or unlabelled: circular/unverifiable
+	}
+	if row.Freshness != "ok" {
+		return false
+	}
+	allow := dashDBReadResidualAllowlist()
+	named := map[string]bool{}
+	for _, r := range row.Residuals {
+		if r.Status != DBReadShadowStatusDiff || !allow[r.Name] || strings.TrimSpace(r.Detail) == "" {
+			return false
+		}
+		named[r.Pool] = true
+	}
+	for _, pool := range dbReadEvidencePools {
+		switch row.Pools[pool] {
+		case DBReadShadowStatusMatch:
+		case DBReadShadowStatusDiff:
+			if !named[pool] {
+				return false // diff without a recorded named residual
+			}
+		default:
+			return false // missing/UNKNOWN/stale pool
+		}
+	}
+	return true
+}
+
+// DBReadCutoverEvidence decides whether the continuous shadow evidence is
+// clean enough to flip the read cutover. The current frame must be green
+// (dbReadFrameEvidence) and the ledger must show an unbroken streak of
+// green frames ending at it: >=30 frames, >=30min span, no gap >5min.
+// A single green frame, a missing/unwired ledger, or any UNKNOWN/diff
+// frame inside the window fails closed.
+func DBReadCutoverEvidence(rep *DBReadShadowReport, ledgerPath string) (bool, string) {
+	if ok, why := dbReadFrameEvidence(rep); !ok {
+		return false, why
+	}
+	if rep.LegacySource != DBReadShadowLegacySource {
+		return false, "evidence_legacy_source_" + rep.LegacySource
+	}
+	ledgerPath = strings.TrimSpace(ledgerPath)
+	if ledgerPath == "" {
+		return false, "evidence_ledger_unconfigured"
+	}
+	rows, err := readDBReadShadowLedgerTail(ledgerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "evidence_ledger_missing"
+		}
+		return false, "evidence_ledger_unreadable"
+	}
+	nowMS := rep.GeneratedAtMS
+	if nowMS <= 0 {
+		nowMS = time.Now().UnixMilli()
+	}
+	// Streak = current frame + newest-first green ledger frames with
+	// bounded gaps. Frames timestamped after the current frame are not
+	// evidence for it.
+	frames := 1
+	spanMS := int64(0)
+	prevMS := nowMS
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := rows[i]
+		if row.TS > nowMS {
+			continue
+		}
+		gap := prevMS - row.TS
+		if gap < 0 || gap > DBReadEvidenceMaxGap.Milliseconds() {
+			break
+		}
+		if !dbReadLedgerRowEvidence(row) {
+			break
+		}
+		frames++
+		spanMS = nowMS - row.TS
+		prevMS = row.TS
+		if frames >= DBReadEvidenceMinFrames && spanMS >= DBReadEvidenceMinSpan.Milliseconds() {
+			break
+		}
+	}
+	if frames < DBReadEvidenceMinFrames {
+		return false, fmt.Sprintf("evidence_frames_%d_of_%d", frames, DBReadEvidenceMinFrames)
+	}
+	if spanMS < DBReadEvidenceMinSpan.Milliseconds() {
+		return false, fmt.Sprintf("evidence_span_%ds_of_%ds",
+			spanMS/1000, DBReadEvidenceMinSpan.Milliseconds()/1000)
+	}
+	return true, fmt.Sprintf("%s%df_%ds", dbReadEvidenceReasonPrefix, frames, spanMS/1000)
+}
+
 func (c *Collector) dbReadMarkerPath() string {
 	if c != nil && strings.TrimSpace(c.cfg.DBReadMarkerPath) != "" {
 		return strings.TrimSpace(c.cfg.DBReadMarkerPath)
@@ -403,21 +619,69 @@ func (c *Collector) dbReadMarkerPath() string {
 	return DefaultDBReadMarkerPath()
 }
 
+func (c *Collector) dbReadShadowLedgerPath() string {
+	if c != nil && strings.TrimSpace(c.cfg.DBReadShadowLedgerPath) != "" {
+		return strings.TrimSpace(c.cfg.DBReadShadowLedgerPath)
+	}
+	return DefaultDBReadShadowLedgerPath()
+}
+
 // applyDBReadCutoverState is the only place that flips Applied=true. It
-// requires the explicit switch, review date, and a successfully persisted
-// marker; any marker error fails closed and leaves Applied=false.
+// requires the explicit switch, the continuous-evidence gate, and a
+// successfully persisted marker; any marker error fails closed and leaves
+// Applied=false.
+//
+// Post-cutover the overview's legacy side is itself DB-derived, so metric
+// match becomes a self-compare with no regression signal. That state is
+// labelled (legacy_source=bridge.db, compare_mode=
+// post_cutover_freshness_only) and judged on freshness + pool presence
+// only: a freshness regression reverts applied, but circular match alone
+// neither keeps nor revokes it. Stickiness requires a marker this gate
+// wrote (enabled_evidence_*); a pre-E2 single-frame "enabled" marker must
+// re-earn applied through the ledger.
 func (c *Collector) applyDBReadCutoverState(rep *DBReadShadowReport) {
 	if rep == nil {
 		return
 	}
-	applied, reason := DashDBReadCutoverStatus(c.cfg.DashDBReadEnable, DashDBReadNow())
-	if applied {
-		if ok, why := DBReadCutoverEvidence(rep); !ok {
-			applied, reason = false, why
+	if rep.CompareMode == "" {
+		rep.CompareMode = DBReadCompareLegacyVsDB
+	}
+	applied, reason := DashDBReadCutoverStatus(c.cfg.DashDBReadEnable)
+	markerPath := c.dbReadMarkerPath()
+	if applied && rep.LegacySource == DBReadShadowDBSource && markerPath != "" {
+		if marker, err := readDBReadAppliedMarker(markerPath); err == nil &&
+			marker.Applied && strings.HasPrefix(marker.Reason, dbReadEvidenceReasonPrefix) {
+			rep.CompareMode = DBReadComparePostCutoverFreshness
+			present := map[string]bool{}
+			for _, p := range rep.Pools {
+				present[p.Pool] = true
+			}
+			poolsOK := true
+			for _, pool := range dbReadEvidencePools {
+				if !present[pool] {
+					poolsOK = false
+				}
+			}
+			if rep.Freshness.Status == "ok" && rep.Error == "" && poolsOK {
+				reason = marker.Reason
+			} else {
+				status := strings.TrimSpace(rep.Freshness.Status)
+				if status == "" {
+					status = DBReadShadowStatusUnknown
+				}
+				applied, reason = false, "post_cutover_freshness_"+status
+			}
 		}
 	}
+	if applied && rep.CompareMode != DBReadComparePostCutoverFreshness {
+		if ok, why := DBReadCutoverEvidence(rep, c.dbReadShadowLedgerPath()); !ok {
+			applied, reason = false, why
+		} else {
+			reason = why
+		}
+	}
+	rep.EvidenceReason = reason
 	rep.Applied = false
-	markerPath := c.dbReadMarkerPath()
 	if applied {
 		if markerPath == "" {
 			fmt.Fprintln(os.Stderr, "dash: db-read-cutover marker path unavailable; applied=false")

@@ -182,8 +182,13 @@ func TestCreateBackupReadableAndRollbackRead(t *testing.T) {
 	if hex.EncodeToString(sum[:]) != res.SHA256 {
 		t.Fatalf("sha256 mismatch result=%s actual=%x", res.SHA256, sum)
 	}
-	// Rollback read: open the backup read-only and verify original data.
-	ro, err := sql.Open("sqlite", "file:"+filepath.ToSlash(res.Path)+"?mode=ro")
+	// Rollback read: backups are zstd now, so restore (decompress +
+	// integrity_check) then open the restored image read-only.
+	restored := filepath.Join(filepath.Dir(dbPath), "restored.db")
+	if _, err := RestoreBackup(context.Background(), res.Path, restored); err != nil {
+		t.Fatalf("RestoreBackup: %v", err)
+	}
+	ro, err := sql.Open("sqlite", "file:"+filepath.ToSlash(restored)+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,14 +255,11 @@ func TestConcurrentBackupWritesSerialize(t *testing.T) {
 	if len(names) != 1 {
 		t.Fatalf("concurrent writes left %d backups: %v", len(names), names)
 	}
-	verify, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(filepath.Dir(dbPath), names[0]))+"?mode=ro")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer verify.Close()
-	var ok string
-	if err := verify.QueryRow(`PRAGMA integrity_check`).Scan(&ok); err != nil || ok != "ok" {
-		t.Fatalf("newest backup integrity ok=%q err=%v", ok, err)
+	// Newest backup is .zst: verify via the restore path (decompress +
+	// integrity_check inside RestoreBackup).
+	restored := filepath.Join(filepath.Dir(dbPath), "restored-concurrent.db")
+	if _, err := RestoreBackup(context.Background(), filepath.Join(filepath.Dir(dbPath), names[0]), restored); err != nil {
+		t.Fatalf("newest backup restore verify: %v", err)
 	}
 }
 

@@ -66,8 +66,12 @@ const (
 	CodeNonFastForward  DenialCode = "non-fast-forward"
 	CodeRepoNotAllowed  DenialCode = "repo-not-allowed"
 	CodeDeleteDenied    DenialCode = "delete-denied"
-	CodeBadRequest      DenialCode = "bad-request"
-	CodeAuditDown       DenialCode = "audit-unavailable"
+	// CodeDirectFetchRequired refuses broker-relayed fetch for a repository
+	// mapped to the direct-fetch GitHub App installation, once the enforce
+	// switch is on: the packfile must travel direct, never through the broker.
+	CodeDirectFetchRequired DenialCode = "direct-fetch-required"
+	CodeBadRequest          DenialCode = "bad-request"
+	CodeAuditDown           DenialCode = "audit-unavailable"
 	// Stage2 (AI virtual keys).
 	CodeTokenInvalid    DenialCode = "token-invalid"
 	CodeModelNotAllowed DenialCode = "model-not-allowed"
