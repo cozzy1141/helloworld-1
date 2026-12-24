@@ -2,6 +2,7 @@ package lanelledger
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
@@ -547,10 +549,13 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	// A terminal abandoned lane whose transcript never produced agent
 	// output (prompt-only, e.g. cancelled after queue exhaustion) is a
 	// spawn that never ran, even though it has an external id and a
-	// transcript. The bounded scan is the evidence; operator cancels
+	// transcript. The streaming scan is the evidence; operator cancels
 	// with agent output stay terminal.
 	promptOnly := false
-	if trPath != "" && CanonicalState(lane.State) == StateAbandoned && spawnCancellationEvidence(lane) {
+	if trPath != "" && CanonicalState(lane.State) == StateAbandoned {
+		// Transcript evidence alone decides: error text is not
+		// guaranteed to carry a spawn/queue needle, so the scan must
+		// not be gated on it. The verdict cache bounds repeat scans.
 		promptOnly = transcriptPromptOnly(trPath)
 	}
 	class, reason, wantState, failure := classifyLaneFull(lane, tail, tailOK, trPath != "", promptOnly, prevBytes, size, stopped, nowMS, opts)
@@ -638,12 +643,20 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 	if !terminal && size >= oversize {
 		return "oversize", fmt.Sprintf("transcript bytes %d >= %d", size, oversize), "", "oversize"
 	}
-	if terminal && state == StateAbandoned && hasTranscript && promptOnly && spawnCancellationEvidence(l) {
+	if terminal && state == StateAbandoned && hasTranscript && promptOnly {
 		// Decisive over first-observation transcript growth: the session
-		// was cancelled before producing any agent output (8554-8563
+		// ended before producing any agent output (8554-8563
 		// queue-exhaustion shape), so a successor must be requeued via
 		// the spawn-cancelled path instead of reporting live/terminal.
-		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
+		// Prompt-only transcript evidence is sufficient on its own; no
+		// error-text needle is required. Sessions with agent output
+		// (operator cancel included) are not prompt-only and stay
+		// terminal below.
+		summary := spawnCancellationSummary(l)
+		if summary == "" {
+			summary = firstNonEmpty(strings.TrimSpace(l.LastError), l.FailureClass, "no error text")
+		}
+		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(summary, 200)), "", "spawn_no_ext"
 	}
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
@@ -687,27 +700,6 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		return "terminal", "terminal state", "", ""
 	}
 	return "unknown", "no decisive evidence", "", ""
-}
-
-// stalledWantState maps a "quiet/stopped" classification to the state the
-// reconciler may actually request. blocked->stalled is deliberately illegal
-// (blocked is an explicit failure/operator state, stronger than stalled, and
-// resumable via blocked->running); requesting it every pass appended one
-// illegal_transition row per blocked lane per pass (207 lanes, 1.5M rows in
-// production). So a blocked lane is never demoted to stalled: before the
-// zombie threshold it stays blocked with no transition requested (stop-retry,
-// disposition still persisted by class), and at/after the zombie threshold it
-// goes straight to the terminal abandoned state (blocked->abandoned is legal),
-// matching the stall_zombie disposition=abandon. Legalizing blocked->stalled
-// instead would only park those lanes in a non-terminal state forever.
-func stalledWantState(state string, stopped int64, opts ReconcileOptions) string {
-	if state != StateBlocked {
-		return StateStalled
-	}
-	if stopped >= opts.ZombieAfter.Milliseconds() {
-		return StateAbandoned
-	}
-	return ""
 }
 
 func leaseMigrationTerminal(l Lane) bool {
@@ -904,12 +896,116 @@ func (l *Ledger) noteSpawnRequeueBlockedNoPromptRef(ctx context.Context, lane La
 	return err
 }
 
+// stalledWantState maps a "quiet/stopped" classification to the state the
+// reconciler may actually request. blocked->stalled is deliberately illegal
+// (blocked is an explicit failure/operator state, stronger than stalled, and
+// resumable via blocked->running); requesting it every pass appended one
+// illegal_transition row per blocked lane per pass (207 lanes, 1.5M rows in
+// production). So a blocked lane is never demoted to stalled: before the
+// zombie threshold it stays blocked with no transition requested (stop-retry,
+// disposition still persisted by class), and at/after the zombie threshold it
+// goes straight to the terminal abandoned state (blocked->abandoned is legal),
+// matching the stall_zombie disposition=abandon. Legalizing blocked->stalled
+// instead would only park those lanes in a non-terminal state forever.
+func stalledWantState(state string, stopped int64, opts ReconcileOptions) string {
+	if state != StateBlocked {
+		return StateStalled
+	}
+	if stopped >= opts.ZombieAfter.Milliseconds() {
+		return StateAbandoned
+	}
+	return ""
+}
+
+// transcriptAgentKinds is the needle table: discriminator values that
+// prove a session produced agent output.
+var transcriptAgentKinds = map[string]bool{
+	"agent_message_chunk": true,
+	"agent_thought_chunk": true,
+	"tool_call":           true,
+	"tool_call_update":    true,
+}
+
+// transcriptAgentNeedles is the quoted form scanned for in slices of an
+// oversize record whose prefix carries no decisive discriminator.
+var transcriptAgentNeedles = [][]byte{
+	[]byte(`"agent_message_chunk"`),
+	[]byte(`"agent_thought_chunk"`),
+	[]byte(`"tool_call"`),
+	[]byte(`"tool_call_update"`),
+}
+
+const (
+	// transcriptScanSliceBytes is the ReadSlice fragment size; the scan
+	// never holds more than one slice plus one bounded line buffer.
+	transcriptScanSliceBytes = 64 << 10
+	// transcriptMaxLineBytes bounds the line buffer assembled for exact
+	// JSON discriminator parsing (the old scanner's per-line cap).
+	// Longer records are decided from their prefix plus slice scanning,
+	// never assembled whole.
+	transcriptMaxLineBytes = 4 << 20
+	// transcriptPrefixBytes bounds the record prefix examined for a
+	// decisive discriminator on oversize records. ACP records carry
+	// sessionUpdate/kind in the header, well inside this window; a
+	// discriminator beyond it falls back to quoted-needle slice
+	// scanning, which errs conservative (false).
+	transcriptPrefixBytes = 64 << 10
+	// promptOnlyCacheMax bounds the verdict cache; a full cache is
+	// cleared rather than grown (verdicts are cheap to recompute and
+	// the working set is the abandoned-session set of one pass).
+	promptOnlyCacheMax = 4096
+)
+
+// promptOnlyVerdict caches one scan verdict. Reconcile runs every 60s
+// and would otherwise rescan a large unchanged transcript each pass;
+// path+size+mtime identity makes a hit exact for an unchanged file, and
+// any growth or rewrite rescans.
+type promptOnlyVerdict struct {
+	size      int64
+	mtimeNano int64
+	verdict   bool
+}
+
+var promptOnlyCache = struct {
+	sync.Mutex
+	m map[string]promptOnlyVerdict
+}{m: map[string]promptOnlyVerdict{}}
+
 // transcriptPromptOnly reports whether a transcript contains no agent
-// output at all: no agent text/thought chunk and no tool call. The scan is
-// bounded; an oversize or unreadable transcript is UNKNOWN and returns
-// false so it can never trigger a requeue on missing evidence.
+// output at all: no agent text/thought chunk and no tool call. The scan
+// streams in bounded slices with no total-size cap, so a large
+// prompt-only transcript (many records, or one giant user_message_chunk
+// record) is still decidable. An unreadable, empty, or truncated
+// transcript is UNKNOWN and returns false so it can never trigger a
+// requeue on missing evidence; a true verdict is only reached after
+// reading to EOF (which also validates a .gz stream's checksum).
 func transcriptPromptOnly(path string) bool {
-	const maxScanBytes = 8 << 20
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	promptOnlyCache.Lock()
+	if v, ok := promptOnlyCache.m[path]; ok && v.size == fi.Size() && v.mtimeNano == fi.ModTime().UnixNano() {
+		promptOnlyCache.Unlock()
+		return v.verdict
+	}
+	promptOnlyCache.Unlock()
+
+	verdict := scanTranscriptPromptOnly(path)
+
+	// Cache only if the file stood still during the scan.
+	if fi2, err := os.Stat(path); err == nil && fi2.Size() == fi.Size() && fi2.ModTime().UnixNano() == fi.ModTime().UnixNano() {
+		promptOnlyCache.Lock()
+		if len(promptOnlyCache.m) >= promptOnlyCacheMax {
+			promptOnlyCache.m = map[string]promptOnlyVerdict{}
+		}
+		promptOnlyCache.m[path] = promptOnlyVerdict{size: fi.Size(), mtimeNano: fi.ModTime().UnixNano(), verdict: verdict}
+		promptOnlyCache.Unlock()
+	}
+	return verdict
+}
+
+func scanTranscriptPromptOnly(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -924,35 +1020,228 @@ func transcriptPromptOnly(path string) bool {
 		defer zr.Close()
 		r = zr
 	}
-	sc := bufio.NewScanner(io.LimitReader(r, maxScanBytes+1))
-	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	var scanned int64
+	br := bufio.NewReaderSize(r, transcriptScanSliceBytes)
 	lines := 0
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		scanned += int64(len(line)) + 1
-		if scanned > maxScanBytes {
-			return false
-		}
-		if line == "" || !strings.HasPrefix(line, "{") {
-			continue
-		}
-		lines++
-		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) != nil {
-			continue
-		}
-		for _, kind := range transcriptKinds(obj) {
-			switch kind {
-			case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+	var lineBuf []byte
+	for {
+		lineBuf = lineBuf[:0]
+		oversize := false
+		discard := false // oversize record decided non-agent from its prefix
+		var needles *transcriptNeedleScanner
+		objectKnown, objectLine := false, false
+		lineHasBytes := false
+		for {
+			frag, rerr := br.ReadSlice('\n')
+			if rerr != nil && rerr != bufio.ErrBufferFull && rerr != io.EOF {
 				return false
+			}
+			if len(frag) > 0 {
+				lineHasBytes = true
+			}
+			if !objectKnown {
+				for _, b := range frag {
+					if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+						continue
+					}
+					objectKnown, objectLine = true, b == '{'
+					break
+				}
+			}
+			switch {
+			case discard:
+				// Prefix-decisive non-agent record: drop slices unread.
+			case needles != nil:
+				if needles.feed(frag) {
+					return false
+				}
+			case !oversize && len(lineBuf)+len(frag) <= transcriptMaxLineBytes:
+				lineBuf = append(lineBuf, frag...)
+			case !oversize:
+				// The record outgrows the exact-parse buffer. Decide
+				// from its prefix; without a decisive discriminator,
+				// slice-scan the buffered head and the rest for
+				// quoted agent needles. A known non-object line is
+				// noise the exact path would skip, so drop it.
+				oversize = true
+				if objectLine || !objectKnown {
+					agent, decisive := transcriptPrefixDiscriminators(lineBuf)
+					if agent {
+						return false
+					}
+					if decisive && objectLine {
+						discard = true
+					} else {
+						needles = &transcriptNeedleScanner{}
+						if needles.feed(lineBuf) || needles.feed(frag) {
+							return false
+						}
+					}
+				}
+				lineBuf = lineBuf[:0]
+			}
+			if rerr == bufio.ErrBufferFull {
+				continue
+			}
+			// End of line (rerr == nil) or end of stream (io.EOF).
+			if lineHasBytes && objectLine {
+				lines++
+				if !oversize {
+					var obj map[string]any
+					if json.Unmarshal(bytes.TrimSpace(lineBuf), &obj) == nil {
+						for _, kind := range transcriptKinds(obj) {
+							if transcriptAgentKinds[kind] {
+								return false
+							}
+						}
+					}
+				}
+			}
+			if rerr == io.EOF {
+				return lines > 0
+			}
+			break
+		}
+	}
+}
+
+// transcriptPrefixDiscriminators extracts discriminator values from the
+// first transcriptPrefixBytes of an oversize record, at the same JSON
+// paths transcriptKinds reads (root, p, update, params.update). It
+// reports whether an agent needle is present and whether a decisive
+// non-agent discriminator was found. The generic wrapper k="update" is
+// not decisive: the sessionUpdate it wraps decides. Tokenising the
+// bounded prefix (instead of substring search) keeps discriminator
+// text quoted inside prompt content from deciding the record; a
+// discriminator split by the prefix boundary simply yields no decisive
+// verdict and the caller falls back to needle scanning.
+func transcriptPrefixDiscriminators(line []byte) (agent, decisive bool) {
+	prefix := line
+	if len(prefix) > transcriptPrefixBytes {
+		prefix = prefix[:transcriptPrefixBytes]
+	}
+	type frame struct {
+		object     bool
+		expectKey  bool
+		pendingKey string
+		path       string
+	}
+	var stack []frame
+	dec := json.NewDecoder(bytes.NewReader(prefix))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return agent, decisive
+		}
+		switch t := tok.(type) {
+		case json.Delim:
+			switch t {
+			case '{', '[':
+				path := ""
+				if len(stack) > 0 {
+					parent := &stack[len(stack)-1]
+					if parent.object {
+						if parent.path == "" {
+							path = parent.pendingKey
+						} else {
+							path = parent.path + "." + parent.pendingKey
+						}
+						parent.expectKey = true
+						parent.pendingKey = ""
+					} else {
+						path = parent.path + "[]"
+					}
+				}
+				stack = append(stack, frame{object: t == '{', expectKey: t == '{', path: path})
+			case '}', ']':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		case string:
+			if len(stack) == 0 {
+				continue
+			}
+			top := &stack[len(stack)-1]
+			if !top.object {
+				continue
+			}
+			if top.expectKey {
+				top.pendingKey = t
+				top.expectKey = false
+				continue
+			}
+			key, path := top.pendingKey, top.path
+			top.expectKey = true
+			top.pendingKey = ""
+			if !transcriptDiscriminatorKey(path, key) || t == "" {
+				continue
+			}
+			if transcriptAgentKinds[t] {
+				return true, decisive
+			}
+			if !(path == "" && key == "k" && t == "update") {
+				decisive = true
+			}
+		default:
+			if len(stack) > 0 {
+				top := &stack[len(stack)-1]
+				if top.object && !top.expectKey {
+					top.expectKey = true
+					top.pendingKey = ""
+				}
 			}
 		}
 	}
-	if sc.Err() != nil {
-		return false
+}
+
+// transcriptDiscriminatorKey mirrors the key sets transcriptKinds reads
+// at each JSON path.
+func transcriptDiscriminatorKey(path, key string) bool {
+	switch path {
+	case "":
+		return key == "k" || key == "kind" || key == "type" || key == "sessionUpdate"
+	case "p", "update", "params.update":
+		return key == "sessionUpdate" || key == "kind" || key == "type"
 	}
-	return lines > 0
+	return false
+}
+
+// transcriptNeedleScanner slice-scans for quoted agent needles with a
+// carry tail, so a needle split across slice boundaries still hits.
+type transcriptNeedleScanner struct {
+	tail []byte
+}
+
+func (s *transcriptNeedleScanner) feed(chunk []byte) bool {
+	const keep = 20 // len(`"agent_message_chunk"`) - 1
+	if len(s.tail) > 0 && len(chunk) > 0 {
+		head := chunk
+		if len(head) > keep {
+			head = head[:keep]
+		}
+		window := make([]byte, 0, len(s.tail)+len(head))
+		window = append(window, s.tail...)
+		window = append(window, head...)
+		for _, needle := range transcriptAgentNeedles {
+			if bytes.Contains(window, needle) {
+				return true
+			}
+		}
+	}
+	for _, needle := range transcriptAgentNeedles {
+		if bytes.Contains(chunk, needle) {
+			return true
+		}
+	}
+	if len(chunk) >= keep {
+		s.tail = append(s.tail[:0], chunk[len(chunk)-keep:]...)
+	} else {
+		s.tail = append(s.tail, chunk...)
+		if len(s.tail) > keep {
+			s.tail = append(s.tail[:0], s.tail[len(s.tail)-keep:]...)
+		}
+	}
+	return false
 }
 
 // transcriptKinds collects the discriminator values a transcript record may

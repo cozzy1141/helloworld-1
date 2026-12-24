@@ -106,6 +106,11 @@ type CheckoutQuarantineRecord struct {
 	InstanceID string `json:"instance_id,omitempty"`
 	ExpiresAt  int64  `json:"expires_at,omitempty"`
 	Note       string `json:"note,omitempty"`
+	// Attempts counts expired-TTL repair/reprobe rounds that still failed;
+	// it drives the renew backoff so a dead checkout is not retried in a
+	// tight loop. CheckedAt is the last such round's evidence time.
+	Attempts  int   `json:"attempts,omitempty"`
+	CheckedAt int64 `json:"checked_at,omitempty"`
 }
 
 // UnmarshalJSON accepts both the canonical record keys and common legacy
@@ -162,6 +167,12 @@ func (r *CheckoutQuarantineRecord) UnmarshalJSON(data []byte) error {
 	if r.Note == "" {
 		r.Note = str("checkout_note", "legacy_note", "note")
 	}
+	if r.Attempts == 0 {
+		r.Attempts = int(num("checkout_attempts", "attempts"))
+	}
+	if r.CheckedAt == 0 {
+		r.CheckedAt = num("checkout_checked_at", "checked_at")
+	}
 	return nil
 }
 
@@ -194,6 +205,9 @@ type ColabHealth struct {
 	CheckoutExpiresAt   int64  `json:"checkout_expires_at,omitempty"`
 	CheckoutNote        string `json:"checkout_note,omitempty"`
 	CheckoutKeyVersion  int    `json:"checkout_key_version,omitempty"`
+	// CheckoutAttempts mirrors the latest record's expired-TTL repair
+	// attempt count (backoff driver); see CheckoutQuarantineRecord.
+	CheckoutAttempts int `json:"checkout_attempts,omitempty"`
 	// Full per-(instance,repo) quarantine set. Top-level fields mirror the
 	// most recently written entry.
 	CheckoutQuarantines []CheckoutQuarantineRecord `json:"checkout_quarantines,omitempty"`
@@ -384,6 +398,7 @@ func sanitizeColabHealthBackends(backends map[string]ColabHealth) bool {
 				h.CheckoutExpiresAt = 0
 				h.CheckoutNote = ""
 				h.CheckoutKeyVersion = 0
+				h.CheckoutAttempts = 0
 				entryChanged = true
 			} else {
 				if h.CheckoutPath == "" {
@@ -449,7 +464,7 @@ func colabHealthEmpty(h ColabHealth) bool {
 }
 
 // healthResidueGrace 是过期记录的复探宽限：TTL/冷却到期后仍保留一个窗口，
-// 让放置门做一次只读复探并清除或续期；超过窗口仍没人处理（后端再也
+// 让放置门先 repair 再复探并清除或续期；超过窗口仍没人处理（后端再也
 // 没被选中），就是纯残留，冷启时清掉，避免健康账本无限增长。
 const healthResidueGrace = CheckoutQuarantineTTL
 
@@ -576,6 +591,8 @@ func recordFromTopLevel(h ColabHealth) CheckoutQuarantineRecord {
 		InstanceID: inst,
 		ExpiresAt:  expiresAt,
 		Note:       h.CheckoutNote,
+		Attempts:   h.CheckoutAttempts,
+		CheckedAt:  h.CheckoutCheckedAt,
 	}
 }
 
@@ -590,6 +607,10 @@ func mirrorCheckoutQuarantine(h *ColabHealth, rec CheckoutQuarantineRecord) {
 	h.CheckoutUntil = rec.ExpiresAt
 	h.CheckoutNote = rec.Note
 	h.CheckoutKeyVersion = healthKeyVersionCurrent
+	h.CheckoutAttempts = rec.Attempts
+	if rec.CheckedAt > 0 {
+		h.CheckoutCheckedAt = rec.CheckedAt
+	}
 }
 
 func clearTopLevelCheckoutQuarantine(h *ColabHealth) {
@@ -604,6 +625,7 @@ func clearTopLevelCheckoutQuarantine(h *ColabHealth) {
 	h.CheckoutExpiresAt = 0
 	h.CheckoutNote = ""
 	h.CheckoutKeyVersion = 0
+	h.CheckoutAttempts = 0
 }
 
 func persistSanitizedColabHealth(path string) {
@@ -645,7 +667,7 @@ func persistColabHealthCleanup(path string, now time.Time) bool {
 }
 
 // pruneExpiredHealthOnStart 只在初始加载时清过期隔离/冷却残留。运行中的
-// Reload 保留到期记录，让放置门能做只读复探并清除或续期。
+// Reload 保留到期记录，让放置门能先 repair 再复探并清除或续期。
 func (s *ColabRuntimeState) pruneExpiredHealthOnStart() {
 	if s == nil || s.HealthPath == "" {
 		return
@@ -783,7 +805,7 @@ func LoadColabRuntimeStateFromSources(sources []LeaseSource, controlPath, health
 	}
 	s.reload()
 	// 冷启时清一次过期残留：运行中的 Reload 不能清，否则放置门永远看不到
-	// 已到期记录，只读复探/续期路径就被跳过了。
+	// 已到期记录，repair/复探/续期路径就被跳过了。
 	s.pruneExpiredHealthOnStart()
 	return s
 }

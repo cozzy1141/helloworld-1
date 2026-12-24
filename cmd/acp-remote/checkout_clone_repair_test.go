@@ -129,14 +129,11 @@ func TestCheckoutGatePartialCloneRepairsMissingFourRepos(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The production origin is https://github.com/<owner>/<repo>.git; rewrite
-	// it to the local upstream so the smoke needs no network capability.
-	gitConfig := filepath.Join(root, "gitconfig")
-	var cfg strings.Builder
-	cfg.WriteString("[url \"file://" + upstream + "/\"]\n\tinsteadOf = https://github.com/\n")
-	if err := os.WriteFile(gitConfig, []byte(cfg.String()), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// The production origin is https://github.com/<owner>/<repo>.git; the
+	// self-injected insteadOf prefix is translated to the local upstream
+	// (file://) so the smoke needs no network capability and no
+	// lease-global gitconfig.
+	useCheckoutCloneFilePrefix(t, upstream)
 	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
 
 	names := []string{"bridge", "colab-lab", "one-agent", "newapi"}
@@ -149,7 +146,7 @@ func TestCheckoutGatePartialCloneRepairsMissingFourRepos(t *testing.T) {
 		folders[filepath.Join(workRoot, name)] = "stickland1101/" + name + ".git"
 	}
 
-	fc := &localExecWorkspaceClient{t: t, env: []string{"GIT_CONFIG_GLOBAL=" + gitConfig}}
+	fc := &localExecWorkspaceClient{t: t, env: []string{"HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"}}
 	st := checkoutGateState(t)
 	r := checkoutGateRunner(t, filepath.Join(localRoot, "unused"), workRoot, st)
 	r.cfg.rev = pathrewrite.New(map[string]string{localRoot: workRoot}, true)
@@ -245,11 +242,7 @@ func TestCheckoutGateExistingGitInvalidHeadFetchAndKeepWorktree(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gitConfig := filepath.Join(root, "gitconfig")
-	if err := os.WriteFile(gitConfig,
-		[]byte("[url \"file://"+upstream+"/\"]\n\tinsteadOf = https://github.com/\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	useCheckoutCloneFilePrefix(t, upstream)
 	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
 	seedBareRepo(t, upstream, "bridge")
 
@@ -266,7 +259,7 @@ func TestCheckoutGateExistingGitInvalidHeadFetchAndKeepWorktree(t *testing.T) {
 		t.Fatalf("remote add: %v: %s", err, out)
 	}
 
-	fc := &localExecWorkspaceClient{t: t, env: []string{"GIT_CONFIG_GLOBAL=" + gitConfig}}
+	fc := &localExecWorkspaceClient{t: t, env: []string{"HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"}}
 	st := checkoutGateState(t)
 	r := checkoutGateRunner(t, filepath.Join(localRoot, "unused"), workRoot, st)
 	r.cfg.rev = pathrewrite.New(map[string]string{localRoot: workRoot}, true)
@@ -340,11 +333,7 @@ func TestCheckoutGateExistingGitNoOriginRemoteRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gitConfig := filepath.Join(root, "gitconfig")
-	if err := os.WriteFile(gitConfig,
-		[]byte("[url \"file://"+upstream+"/\"]\n\tinsteadOf = https://github.com/\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	useCheckoutCloneFilePrefix(t, upstream)
 	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
 	seedBareRepo(t, upstream, "bridge")
 	dir := filepath.Join(workRoot, "bridge")
@@ -355,7 +344,7 @@ func TestCheckoutGateExistingGitNoOriginRemoteRepair(t *testing.T) {
 	if err := os.WriteFile(keep, []byte("keep\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	fc := &localExecWorkspaceClient{t: t, env: []string{"GIT_CONFIG_GLOBAL=" + gitConfig}}
+	fc := &localExecWorkspaceClient{t: t, env: []string{"HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"}}
 	st := checkoutGateState(t)
 	r := checkoutGateRunner(t, filepath.Join(localRoot, "unused"), workRoot, st)
 	r.cfg.rev = pathrewrite.New(map[string]string{localRoot: workRoot}, true)
@@ -377,5 +366,208 @@ func TestCheckoutGateExistingGitNoOriginRemoteRepair(t *testing.T) {
 	}
 	if b, err := os.ReadFile(keep); err != nil || string(b) != "keep\n" {
 		t.Fatalf("existing worktree file must be preserved: %q %v", b, err)
+	}
+}
+
+// emptyWorkspaceRepairFixture builds a real-git lease shape: a bare upstream
+// reachable through an insteadOf rewrite of the production github origin, a
+// work root, and a runner whose folder map binds work/bridge to the repo.
+// The caller creates work/bridge in whatever shape the case needs.
+func emptyWorkspaceRepairFixture(t *testing.T) (root, dir, bare string, r *acpRunner, fc *localExecWorkspaceClient, st *sched.ColabRuntimeState) {
+	t.Helper()
+	root = t.TempDir()
+	workRoot := filepath.Join(root, "work")
+	upstream := filepath.Join(root, "upstream")
+	localRoot := filepath.Join(root, "control")
+	for _, d := range []string{workRoot, upstream, localRoot} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// C9 self-inject repo-exact env insteadOf overrides lease-global gitconfig;
+	// translate injected prefix to local upstream instead.
+	useCheckoutCloneFilePrefix(t, upstream)
+	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
+	bare = seedBareRepo(t, upstream, "bridge")
+	dir = filepath.Join(workRoot, "bridge")
+	fc = &localExecWorkspaceClient{t: t, env: []string{"HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"}}
+	st = checkoutGateState(t)
+	r = checkoutGateRunner(t, filepath.Join(localRoot, "unused"), workRoot, st)
+	r.cfg.rev = pathrewrite.New(map[string]string{localRoot: workRoot}, true)
+	r.credDispatch = &credDispatchIssuer{cfg: credDispatchConfig{
+		FolderRepos: map[string]string{dir: "stickland1101/bridge.git"},
+	}}
+	r.noteSessionCwd(dir)
+	return root, dir, bare, r, fc, st
+}
+
+// An existing but empty workdir is a missing checkout, not a usable
+// workspace: the gate must repair-clone into it (real HEAD, github origin,
+// broker pushurl) instead of allow_empty landing the session in an empty
+// non-git directory.
+func TestCheckoutGateEmptyDirRepairClone(t *testing.T) {
+	_, dir, bare, r, fc, st := emptyWorkspaceRepairFixture(t)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantHeadOut, err := exec.Command("git", "-C", bare, "rev-parse", "--verify", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("bare HEAD: %v", err)
+	}
+	wantHead := strings.TrimSpace(string(wantHeadOut))
+	if err := r.ensureCheckoutReadyFor(context.Background(), fc, "colab-a", "inst-1", dir); err != nil {
+		t.Fatalf("empty workdir must be repaired by clone, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		t.Fatalf(".git missing after empty-dir repair: %v", err)
+	}
+	headOut, err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "HEAD").Output()
+	if err != nil || strings.TrimSpace(string(headOut)) != wantHead {
+		t.Fatalf("HEAD after repair = %q (err %v), want bare HEAD %q", headOut, err, wantHead)
+	}
+	if got, _ := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.url").Output(); strings.TrimSpace(string(got)) != "https://github.com/stickland1101/bridge.git" {
+		t.Fatalf("origin = %q, want github fetch URL", got)
+	}
+	if got, _ := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.pushurl").Output(); strings.TrimSpace(string(got)) != "https://broker.smoke.test/v1/cred/v1/git/git/github/stickland1101/bridge.git" {
+		t.Fatalf("pushurl = %q, want broker push URL", got)
+	}
+	st.Reload()
+	if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+		t.Fatalf("repaired empty workdir must not stay quarantined: %+v", h)
+	}
+	cloneCalled := false
+	for _, call := range fc.calls {
+		if strings.Contains(call, "wsync-clone") {
+			cloneCalled = true
+		}
+	}
+	if !cloneCalled {
+		t.Fatalf("empty workdir repair must run the clone script (wsync-clone), calls=%d", len(fc.calls))
+	}
+	if residual, _ := filepath.Glob(dir + ".wsync-clone.*"); len(residual) != 0 {
+		t.Fatalf("clone repair must leave no tmp residual: %v", residual)
+	}
+}
+
+// A non-empty non-git workdir is never overwritten by repair: regular and
+// hidden untracked files survive byte-for-byte, no .git is created, and the
+// gate quarantines/switches. A symlinked workdir is likewise refused
+// without following the link into its (empty) target.
+func TestCheckoutGateNonEmptyNonGitRefusedPreservesUntracked(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, root, dir string) (keepPath, keepBody string)
+	}{
+		{
+			name: "regular-file",
+			setup: func(t *testing.T, root, dir string) (string, string) {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				keep := filepath.Join(dir, "keep.txt")
+				if err := os.WriteFile(keep, []byte("do not overwrite\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return keep, "do not overwrite\n"
+			},
+		},
+		{
+			name: "hidden-file",
+			setup: func(t *testing.T, root, dir string) (string, string) {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				keep := filepath.Join(dir, ".keep")
+				if err := os.WriteFile(keep, []byte("hidden keep\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				return keep, "hidden keep\n"
+			},
+		},
+		{
+			name: "symlink-to-empty-dir",
+			setup: func(t *testing.T, root, dir string) (string, string) {
+				target := filepath.Join(root, "elsewhere-empty")
+				if err := os.MkdirAll(target, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, dir); err != nil {
+					t.Fatal(err)
+				}
+				return target, ""
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root, dir, _, r, fc, _ := emptyWorkspaceRepairFixture(t)
+			keepPath, keepBody := tc.setup(t, root, dir)
+			if err := r.ensureCheckoutReadyFor(context.Background(), fc, "colab-a", "inst-1", dir); !errors.Is(err, errCheckoutQuarantined) {
+				t.Fatalf("non-empty/symlink non-git workdir must be refused (quarantine), got %v", err)
+			}
+			if tc.name == "symlink-to-empty-dir" {
+				fi, err := os.Lstat(dir)
+				if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+					t.Fatalf("symlink workdir must be preserved as a symlink: %v %v", fi, err)
+				}
+				entries, err := os.ReadDir(keepPath)
+				if err != nil || len(entries) != 0 {
+					t.Fatalf("symlink target must stay empty (not followed/overwritten): entries=%v err=%v", entries, err)
+				}
+				return
+			}
+			if b, err := os.ReadFile(keepPath); err != nil || string(b) != keepBody {
+				t.Fatalf("untracked file must be preserved byte-for-byte: %q %v", b, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+				t.Fatalf("repair must not create .git inside a non-empty non-git dir")
+			}
+		})
+	}
+}
+
+
+// Metadata-only directory (.pi / manifest, no project entries): probe
+// counts it empty, but it is physically non-empty, so this round must not
+// enter clone repair (the script would dir_nonempty-refuse and quarantine
+// a lease that today is allow_empty) and must not delete the metadata.
+// Physical-empty repair is the scope; metadata shape keeps status quo.
+func TestCheckoutGateMetadataOnlyDirRetainsAllowEmpty(t *testing.T) {
+	for _, name := range []string{".pi", ".bridge-workspace-manifest.json"} {
+		t.Run(name, func(t *testing.T) {
+			_, dir, _, r, fc, st := emptyWorkspaceRepairFixture(t)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			meta := filepath.Join(dir, name)
+			if name == ".pi" {
+				if err := os.MkdirAll(meta, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(meta, "keep"), []byte("meta\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(meta, []byte("{}\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.ensureCheckoutReadyFor(context.Background(), fc, "colab-a", "inst-1", dir); err != nil {
+				t.Fatalf("metadata-only dir must retain allow_empty status quo, got %v", err)
+			}
+			if _, err := os.Stat(meta); err != nil {
+				t.Fatalf("metadata must be preserved: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+				t.Fatalf("metadata-only dir must not be clone-repaired this round")
+			}
+			for _, call := range fc.calls {
+				if strings.Contains(call, "wsync-clone") {
+					t.Fatalf("metadata-only dir must not enter clone repair")
+				}
+			}
+			st.Reload()
+			if h := st.Health["colab-a"]; h.CheckoutQuarantined {
+				t.Fatalf("metadata-only dir must not be quarantined: %+v", h)
+			}
+		})
 	}
 }
