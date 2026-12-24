@@ -16,6 +16,14 @@ import (
 // not stall admission for longer than one probe.
 const credPlaneProbeTimeout = 300 * time.Millisecond
 
+// 部署窗终局分型（6246）：排队预算在 cred 面仍不可用时耗尽，与普通
+// 无候选耗尽区分，inbox 带 requeue 标记供 successor 补派消费。
+// recoverable 仍为 false——本进程终局不变，只是可被上层补派。
+const (
+	credDeployWindowErrorCode      = "dispatch_queue_exhausted_cred_deploy_window"
+	credDeployWindowClassification = "deploy-window"
+)
+
 // credPlaneDialTransient keeps the deploy hold narrow: only a socket that is
 // absent/refusing/timing out is a deploy window. Permission or path-length
 // errors are configuration bugs and must keep their immediate, explicit
@@ -84,19 +92,44 @@ func (r *acpRunner) credHoldTrace() string {
 // plane is ready (or this runner is not in deferred/queued mode); false means
 // the budget expired or the run was cancelled, and the caller must surface an
 // explicit queue-exhausted error instead of cancelling the spawn silently.
+// Only a deadline expiry with the plane still unavailable sets the typed
+// credDeployWindowExhausted state queueExhausted classifies on; resume and
+// cancellation clear it, so it never sticks across admission rounds.
 func (r *acpRunner) holdForCredPlane(deadline time.Time) bool {
 	if r.dh == nil {
+		r.credDeployWindowExhausted = false
 		return true
 	}
 	reason := r.credPlaneUnavailableReason()
 	if reason == "" {
+		r.credDeployWindowExhausted = false
 		return true
 	}
 	held := time.Now()
 	r.credHoldLogf("DISPATCH-CRED-DEPLOY-HOLD trace=%s reason=%s", r.credHoldTrace(), reason)
 	for {
+		if r.ctx != nil && r.ctx.Err() != nil {
+			// ctx 取消不是部署窗耗尽：清除分型，普通终局。
+			r.credDeployWindowExhausted = false
+			return false
+		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
+			// 到期时复探：cred 面恰已恢复则不算部署窗终局（曾 hold
+			// 后恢复再普通耗尽同理，resume 路径已清除分型）。
+			if r.ctx != nil && r.ctx.Err() != nil {
+				r.credDeployWindowExhausted = false
+				return false
+			}
+			if still := r.credPlaneUnavailableReason(); still == "" {
+				r.credDeployWindowExhausted = false
+				r.credHoldLogf("DISPATCH-CRED-DEPLOY-RESUME trace=%s held=%s",
+					r.credHoldTrace(), time.Since(held).Round(time.Millisecond))
+				return true
+			} else {
+				reason = still
+			}
+			r.credDeployWindowExhausted = true
 			r.credHoldLogf("DISPATCH-CRED-DEPLOY-TIMEOUT trace=%s held=%s reason=%s",
 				r.credHoldTrace(), time.Since(held).Round(time.Millisecond), reason)
 			return false
@@ -109,12 +142,14 @@ func (r *acpRunner) holdForCredPlane(deadline time.Time) bool {
 			select {
 			case <-time.After(wait):
 			case <-r.ctx.Done():
+				r.credDeployWindowExhausted = false
 				return false
 			}
 		} else {
 			time.Sleep(wait)
 		}
 		if r.credPlaneUnavailableReason() == "" {
+			r.credDeployWindowExhausted = false
 			r.credHoldLogf("DISPATCH-CRED-DEPLOY-RESUME trace=%s held=%s",
 				r.credHoldTrace(), time.Since(held).Round(time.Millisecond))
 			return true

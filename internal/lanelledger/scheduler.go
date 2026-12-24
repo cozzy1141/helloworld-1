@@ -83,6 +83,10 @@ type ScheduleResult struct {
 	WouldReclaim  int      `json:"would_reclaim,omitempty"`
 	WouldDispatch int      `json:"would_dispatch,omitempty"`
 	WouldComplete int      `json:"would_complete,omitempty"`
+	// WouldDispatchable/WouldBlocked split would_claim tickets by whether
+	// they could actually dispatch in real mode (prompt_ref present etc).
+	WouldDispatchable int `json:"would_dispatchable,omitempty"`
+	WouldBlocked      int `json:"would_blocked,omitempty"`
 	ShadowLedger  string   `json:"shadow_ledger,omitempty"`
 	Errors        []string `json:"errors,omitempty"`
 }
@@ -101,6 +105,29 @@ type shadowEntry struct {
 	Backend      string `json:"backend,omitempty"`
 	Reason       string `json:"reason,omitempty"`
 	CutoverReady bool   `json:"cutover_ready"`
+	// Cutover rehearsal evidence: target + dispatchability criteria so a
+	// shadow run shows exactly which tickets real mode would dispatch or
+	// the sink would reject. PromptRef is a reference, never prompt text.
+	PromptRef    string          `json:"prompt_ref,omitempty"`
+	WorkingDir   string          `json:"working_dir,omitempty"`
+	Dispatchable bool            `json:"dispatchable"`
+	Criteria     map[string]bool `json:"criteria,omitempty"`
+}
+
+// dispatchCriteria evaluates the conditions real dispatch imposes on a
+// ticket. The sink hard-requires prompt/prompt_ref; working_dir binds the
+// checkout; attempts must be within max (0 max = unlimited).
+func dispatchCriteria(t bridgedb.LaneTicket) (map[string]bool, bool) {
+	c := map[string]bool{
+		"prompt_ref_present":  strings.TrimSpace(t.PromptRef) != "",
+		"working_dir_present": strings.TrimSpace(t.WorkingDir) != "",
+		"attempts_within_max": t.MaxAttempts <= 0 || t.Attempts < t.MaxAttempts,
+	}
+	ok := true
+	for _, v := range c {
+		ok = ok && v
+	}
+	return c, ok
 }
 
 func (o *ScheduleOptions) normalize() (ScheduleMode, error) {
@@ -203,12 +230,22 @@ func (l *Ledger) RunScheduler(ctx context.Context, opts ScheduleOptions, dispatc
 
 	var shadow []shadowEntry
 	addShadow := func(action string, t bridgedb.LaneTicket, reason, backend string) {
+		criteria, dispatchable := dispatchCriteria(t)
+		if action == "would_claim" {
+			if dispatchable {
+				res.WouldDispatchable++
+			} else {
+				res.WouldBlocked++
+			}
+		}
 		shadow = append(shadow, shadowEntry{
 			TS: opts.Now.UnixMilli(), Mode: string(mode), Action: action,
 			TicketID: t.TicketID, DispatchID: t.DispatchID, State: t.State,
 			Authority: t.Authority, Epoch: t.Epoch, Attempts: t.Attempts,
 			Owner: opts.OwnerID, Backend: backend, Reason: reason,
 			CutoverReady: res.CutoverReady,
+			PromptRef: t.PromptRef, WorkingDir: t.WorkingDir,
+			Dispatchable: dispatchable, Criteria: criteria,
 		})
 	}
 

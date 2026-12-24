@@ -82,6 +82,7 @@ func newTestEnv(t *testing.T) *testEnv {
 func (e *testEnv) config(mode string) Config {
 	return Config{
 		Mode:               mode,
+		AllowReal:          true, // explicit allow: real-mode tests opt in (C4 gate)
 		Token:              testDispatchToken,
 		LedgerPath:         e.ledgerPath,
 		ModelsPath:         e.modelsPath,

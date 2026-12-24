@@ -27,6 +27,7 @@ const (
 // supplied by the CLI; tests and embedders may use it directly.
 type Config struct {
 	Mode       string // "shadow" (default, safe) or "real"
+	AllowReal  bool   // explicit real-mode allow (env BRIDGE_LANE_ALLOW_REAL=1)
 	Token      string // inbound Bearer token for lane dispatch; never logged
 	TokenEnv   string // env fallback when Token is empty
 	Paused     bool
@@ -107,6 +108,9 @@ func New(cfg Config) (*Service, error) {
 			env = "CODEG_TOKEN"
 		}
 		cfg.CodegToken = strings.TrimSpace(os.Getenv(env))
+	}
+	if cfg.Mode == "real" && !cfg.AllowReal && strings.TrimSpace(os.Getenv("BRIDGE_LANE_ALLOW_REAL")) != "1" {
+		return nil, errors.New("laneqsink: real mode requires explicit allow (set env BRIDGE_LANE_ALLOW_REAL=1); refusing to run real or silently shadow")
 	}
 	if cfg.Mode == "real" && cfg.CodegToken == "" {
 		return nil, errors.New("laneqsink: real mode requires codeg token (set env CODEG_TOKEN)")

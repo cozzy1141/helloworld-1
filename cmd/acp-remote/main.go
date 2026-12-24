@@ -2227,6 +2227,11 @@ type acpRunner struct {
 	// requeueWanted 由 runTargets 在「所有远端都没绑定成功」时置位：
 	// 延迟绑定模式下这意味着会话还没在任何租约上跑过，可以回到排队态。
 	requeueWanted bool
+	// credDeployWindowExhausted 是类型化的部署窗终局状态（见
+	// cred_deploy_hold.go）：仅 hold 因 deadline 到期且到期时 cred 面仍
+	// 不可用才置位；hold 恢复/ctx 取消/新一轮 awaitAdmission 都清除，
+	// 不跨轮次粘性。queueExhausted 据此分型，禁止字符串匹配 rejected。
+	credDeployWindowExhausted bool
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
@@ -4704,6 +4709,9 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	}
 	gateRemote := src.Remote
 	instanceID = strings.TrimSpace(instanceID)
+	// wsync 四仓 provisioning 接线（默认关，BRIDGE_WSYNC_PROVISION=1 启用）：
+	// 同租约实例只跑一次，失败记行不阻断 checkout 门。
+	r.maybeProvisionWorkspaces(ctx, c, backend, instanceID, gateRemote)
 	now := time.Now()
 	expiredReprobe := false
 	if st := r.colabState(); st != nil {

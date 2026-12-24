@@ -80,6 +80,15 @@ type ReconcileOptions struct {
 	// Schedule runs the owner-driven lane_queue state machine after
 	// materialization. Nil or off keeps every existing caller unchanged.
 	Schedule *ScheduleOptions
+	// SpawnCanaryWindow is the recent-session window for the spawn canary
+	// probe counts. Zero takes DefaultSpawnCanaryWindow.
+	SpawnCanaryWindow int
+	// MaterializeSpawnCanary computes/persists the spawn canary probe
+	// this pass. Opt-in like the Materialize* writers above: default
+	// off, the resident reconciler-owner defaults it on, and CLI
+	// reconcile-lanes/--watch never writes (no竞写 with the owner).
+	// Env BRIDGE_SPAWN_CANARY_PROBE=off remains the kill switch.
+	MaterializeSpawnCanary bool
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -125,6 +134,15 @@ type ReconcileRow struct {
 	DispositionAtMS int64          `json:"disposition_at_ms,omitempty"`
 	Requeued        bool           `json:"requeued,omitempty"`
 	Rating          RatingMaterial `json:"rating"`
+	// PromptOnly marks a spawn-cancelled session whose transcript has no
+	// agent output (bounded-scan evidence; false also means UNKNOWN when
+	// no transcript was scannable).
+	PromptOnly bool `json:"prompt_only,omitempty"`
+	// PromptOnlyChecked marks that the prompt-only determination was
+	// actually made (bounded scan completed). False = UNKNOWN (not
+	// eligible, oversize, unreadable); unchecked sessions never enter
+	// the prompt-only rate denominator.
+	PromptOnlyChecked bool `json:"prompt_only_checked,omitempty"`
 }
 
 // LaneReconcileResult is the API/CLI/export read model for one pass.
@@ -139,8 +157,12 @@ type LaneReconcileResult struct {
 	Schedule    *ScheduleResult `json:"schedule,omitempty"`
 	// TasksReaped counts expired task claims the owner tick reclaimed
 	// before materializing tasks (additive; 0 when MaterializeTasks off).
-	TasksReaped int      `json:"tasks_reaped,omitempty"`
-	Errors      []string `json:"errors,omitempty"`
+	TasksReaped int `json:"tasks_reaped,omitempty"`
+	// SpawnCanary is this pass's spawn health counts over the recent
+	// session window, persisted for keeper/main-session reads. Nil when
+	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
+	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
+	Errors      []string          `json:"errors,omitempty"`
 }
 
 func (o *ReconcileOptions) normalize() {
@@ -229,10 +251,12 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 			addSource(SourceStatus{Name: "lane_queue_legacy", Path: opts.LegacyQueueDB, Available: true, Rows: 0, Reason: "deprecated read-only compatibility; empty"})
 		}
 	}
+	dispatchUnavailable := ""
 	if !opts.SkipDispatchSync {
 		n, err := l.syncDispatchLedger(ctx, opts.DispatchLedger)
 		st := SourceStatus{Name: "dispatch_ledger", Path: opts.DispatchLedger, Available: true, Rows: n}
 		if err != nil {
+			dispatchUnavailable = err.Error()
 			st.Available = false
 			st.Reason = err.Error()
 			res.Errors = append(res.Errors, "dispatch ledger: "+err.Error())
@@ -314,6 +338,20 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		return res.Rows[i].LaneID < res.Rows[j].LaneID
 	})
 	res.Counts = deriveCountsFromRows(res.Rows)
+	if opts.MaterializeSpawnCanary && !spawnCanaryProbeDisabled() {
+		probe := ComputeSpawnCanary(spawnCanarySamplesFromRows(res.Rows, opts.Now.UnixMilli()),
+			opts.SpawnCanaryWindow, opts.Now.UnixMilli())
+		if dispatchUnavailable != "" {
+			probe.MarkPartial("dispatch_ledger unavailable: " + dispatchUnavailable)
+		}
+		if len(lanes) >= 5000 {
+			probe.MarkPartial("lane List truncated at 5000; window may miss sessions")
+		}
+		res.SpawnCanary = &probe
+		if err := l.WriteSpawnCanary(ctx, probe); err != nil {
+			res.Errors = append(res.Errors, "spawn canary probe: "+err.Error())
+		}
+	}
 	if opts.MaterializeQueueBindings {
 		res.Errors = append(res.Errors, l.materializeQueueBindings(ctx, opts, lanes, res.Rows)...)
 	}
@@ -549,17 +587,16 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	// A terminal abandoned lane whose transcript never produced agent
 	// output (prompt-only, e.g. cancelled after queue exhaustion) is a
 	// spawn that never ran, even though it has an external id and a
-	// transcript. The streaming scan is the evidence; operator cancels
+	// transcript. The bounded scan is the evidence; operator cancels
 	// with agent output stay terminal.
-	promptOnly := false
-	if trPath != "" && CanonicalState(lane.State) == StateAbandoned {
-		// Transcript evidence alone decides: error text is not
-		// guaranteed to carry a spawn/queue needle, so the scan must
-		// not be gated on it. The verdict cache bounds repeat scans.
-		promptOnly = transcriptPromptOnly(trPath)
+	promptOnly, promptOnlyChecked := false, false
+	if trPath != "" && CanonicalState(lane.State) == StateAbandoned && spawnCancellationEvidence(lane) {
+		promptOnly, promptOnlyChecked = transcriptPromptOnlyChecked(trPath)
 	}
 	class, reason, wantState, failure := classifyLaneFull(lane, tail, tailOK, trPath != "", promptOnly, prevBytes, size, stopped, nowMS, opts)
 	row.Class, row.Reason = class, reason
+	row.PromptOnly = promptOnly
+	row.PromptOnlyChecked = promptOnlyChecked
 	if failure != "" {
 		row.State = firstNonEmpty(wantState, row.State)
 	}
@@ -643,20 +680,12 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 	if !terminal && size >= oversize {
 		return "oversize", fmt.Sprintf("transcript bytes %d >= %d", size, oversize), "", "oversize"
 	}
-	if terminal && state == StateAbandoned && hasTranscript && promptOnly {
+	if terminal && state == StateAbandoned && hasTranscript && promptOnly && spawnCancellationEvidence(l) {
 		// Decisive over first-observation transcript growth: the session
-		// ended before producing any agent output (8554-8563
+		// was cancelled before producing any agent output (8554-8563
 		// queue-exhaustion shape), so a successor must be requeued via
 		// the spawn-cancelled path instead of reporting live/terminal.
-		// Prompt-only transcript evidence is sufficient on its own; no
-		// error-text needle is required. Sessions with agent output
-		// (operator cancel included) are not prompt-only and stay
-		// terminal below.
-		summary := spawnCancellationSummary(l)
-		if summary == "" {
-			summary = firstNonEmpty(strings.TrimSpace(l.LastError), l.FailureClass, "no error text")
-		}
-		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(summary, 200)), "", "spawn_no_ext"
+		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
 	}
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
@@ -676,16 +705,16 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		return "gateway_504_429", fmt.Sprintf("upstream gateway interruption stop=%q error=%q status=%d", tail.StopReason, tail.StopError, tail.StopStatus), "", "gateway_504_429"
 	}
 	if tailOK && tail.RepeatedToolCalls >= 3 && !terminal {
-		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), stalledWantState(state, stopped, opts), "repetition"
+		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), StateStalled, "repetition"
 	}
 	if tailOK && tail.Silent && !terminal {
-		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), stalledWantState(state, stopped, opts), "silent_length"
+		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), StateStalled, "silent_length"
 	}
 	if !terminal && stopped >= opts.ZombieAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), stalledWantState(state, stopped, opts), "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), StateStalled, "stall_zombie"
 	}
 	if !terminal && stopped >= opts.StallAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), stalledWantState(state, stopped, opts), "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), StateStalled, "stall_zombie"
 	}
 	if (state == StateSettled || state == StateMerged) && l.SettledAt > 0 && !isDeliveredState(state) {
 		over := nowMS - l.SettledAt
@@ -789,13 +818,6 @@ func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string
 		return false, nil
 	}
 	promptRef := l.lanePromptRef(ctx, lane)
-	if promptRef == "" {
-		// The sink rejects tickets without prompt/prompt_ref; enqueueing
-		// one only burns attempts behind a queued-looking row. Fail
-		// visible instead (marker + one event), and let a later pass
-		// enqueue once a prompt_ref appears.
-		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, reason, nowMS)
-	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_no_ext", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
@@ -867,56 +889,6 @@ func (l *Ledger) lanePromptRef(ctx context.Context, lane Lane) string {
 	return strings.TrimSpace(ref)
 }
 
-// noteSpawnRequeueBlockedNoPromptRef records, exactly once per lane, that a
-// spawn successor could not be enqueued because prompt_ref resolved empty at
-// every level. The evidence marker dedups the event across reconcile passes;
-// it does not block a later enqueue once a prompt_ref appears.
-func (l *Ledger) noteSpawnRequeueBlockedNoPromptRef(ctx context.Context, lane Lane, reason string, nowMS int64) error {
-	if evidenceString(lane.Evidence, "spawn_requeue_blocked_no_prompt_ref") != "" {
-		return nil
-	}
-	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
-		x.Evidence = mergeMap(x.Evidence, map[string]any{
-			"spawn_requeue_blocked_no_prompt_ref":       reason,
-			"spawn_requeue_blocked_no_prompt_ref_at_ms": nowMS,
-		})
-		return nil
-	}); err != nil {
-		return err
-	}
-	_, err := l.AppendLaneEvent(ctx, LaneEvent{
-		LaneID: lane.LaneID, Kind: "requeue_blocked", FromState: lane.State, ToState: lane.State,
-		Source: "reconciler", ExternalID: lane.ExternalID,
-		Reason: "spawn successor not enqueued: prompt_ref empty at metadata/evidence/ticket levels",
-		Payload: map[string]any{
-			"class": "spawn_no_ext", "detail": reason, "blocked_at_ms": nowMS,
-		},
-		CreatedAt: nowMS,
-	})
-	return err
-}
-
-// stalledWantState maps a "quiet/stopped" classification to the state the
-// reconciler may actually request. blocked->stalled is deliberately illegal
-// (blocked is an explicit failure/operator state, stronger than stalled, and
-// resumable via blocked->running); requesting it every pass appended one
-// illegal_transition row per blocked lane per pass (207 lanes, 1.5M rows in
-// production). So a blocked lane is never demoted to stalled: before the
-// zombie threshold it stays blocked with no transition requested (stop-retry,
-// disposition still persisted by class), and at/after the zombie threshold it
-// goes straight to the terminal abandoned state (blocked->abandoned is legal),
-// matching the stall_zombie disposition=abandon. Legalizing blocked->stalled
-// instead would only park those lanes in a non-terminal state forever.
-func stalledWantState(state string, stopped int64, opts ReconcileOptions) string {
-	if state != StateBlocked {
-		return StateStalled
-	}
-	if stopped >= opts.ZombieAfter.Milliseconds() {
-		return StateAbandoned
-	}
-	return ""
-}
-
 // transcriptAgentKinds is the needle table: discriminator values that
 // prove a session produced agent output.
 var transcriptAgentKinds = map[string]bool{
@@ -964,6 +936,7 @@ type promptOnlyVerdict struct {
 	size      int64
 	mtimeNano int64
 	verdict   bool
+	checked   bool
 }
 
 var promptOnlyCache = struct {
@@ -980,18 +953,25 @@ var promptOnlyCache = struct {
 // requeue on missing evidence; a true verdict is only reached after
 // reading to EOF (which also validates a .gz stream's checksum).
 func transcriptPromptOnly(path string) bool {
+	po, _ := transcriptPromptOnlyChecked(path)
+	return po
+}
+
+// transcriptPromptOnlyChecked: tri-state over streaming unlimited scan;
+// checked=false UNKNOWN, excluded from prompt-only denominator.
+func transcriptPromptOnlyChecked(path string) (bool, bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return false
+		return false, false
 	}
 	promptOnlyCache.Lock()
 	if v, ok := promptOnlyCache.m[path]; ok && v.size == fi.Size() && v.mtimeNano == fi.ModTime().UnixNano() {
 		promptOnlyCache.Unlock()
-		return v.verdict
+		return v.verdict, v.checked
 	}
 	promptOnlyCache.Unlock()
 
-	verdict := scanTranscriptPromptOnly(path)
+	verdict, checked := scanTranscriptPromptOnly(path)
 
 	// Cache only if the file stood still during the scan.
 	if fi2, err := os.Stat(path); err == nil && fi2.Size() == fi.Size() && fi2.ModTime().UnixNano() == fi.ModTime().UnixNano() {
@@ -999,23 +979,23 @@ func transcriptPromptOnly(path string) bool {
 		if len(promptOnlyCache.m) >= promptOnlyCacheMax {
 			promptOnlyCache.m = map[string]promptOnlyVerdict{}
 		}
-		promptOnlyCache.m[path] = promptOnlyVerdict{size: fi.Size(), mtimeNano: fi.ModTime().UnixNano(), verdict: verdict}
+		promptOnlyCache.m[path] = promptOnlyVerdict{size: fi.Size(), mtimeNano: fi.ModTime().UnixNano(), verdict: verdict, checked: checked}
 		promptOnlyCache.Unlock()
 	}
-	return verdict
+	return verdict, checked
 }
 
-func scanTranscriptPromptOnly(path string) bool {
+func scanTranscriptPromptOnly(path string) (bool, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer f.Close()
 	var r io.Reader = f
 	if strings.HasSuffix(path, ".gz") {
 		zr, err := gzip.NewReader(f)
 		if err != nil {
-			return false
+			return false, false
 		}
 		defer zr.Close()
 		r = zr
@@ -1033,7 +1013,7 @@ func scanTranscriptPromptOnly(path string) bool {
 		for {
 			frag, rerr := br.ReadSlice('\n')
 			if rerr != nil && rerr != bufio.ErrBufferFull && rerr != io.EOF {
-				return false
+				return false, false
 			}
 			if len(frag) > 0 {
 				lineHasBytes = true
@@ -1052,7 +1032,7 @@ func scanTranscriptPromptOnly(path string) bool {
 				// Prefix-decisive non-agent record: drop slices unread.
 			case needles != nil:
 				if needles.feed(frag) {
-					return false
+					return false, true
 				}
 			case !oversize && len(lineBuf)+len(frag) <= transcriptMaxLineBytes:
 				lineBuf = append(lineBuf, frag...)
@@ -1066,14 +1046,14 @@ func scanTranscriptPromptOnly(path string) bool {
 				if objectLine || !objectKnown {
 					agent, decisive := transcriptPrefixDiscriminators(lineBuf)
 					if agent {
-						return false
+						return false, true
 					}
 					if decisive && objectLine {
 						discard = true
 					} else {
 						needles = &transcriptNeedleScanner{}
 						if needles.feed(lineBuf) || needles.feed(frag) {
-							return false
+							return false, true
 						}
 					}
 				}
@@ -1090,14 +1070,14 @@ func scanTranscriptPromptOnly(path string) bool {
 					if json.Unmarshal(bytes.TrimSpace(lineBuf), &obj) == nil {
 						for _, kind := range transcriptKinds(obj) {
 							if transcriptAgentKinds[kind] {
-								return false
+								return false, true
 							}
 						}
 					}
 				}
 			}
 			if rerr == io.EOF {
-				return lines > 0
+				return lines > 0, lines > 0
 			}
 			break
 		}
@@ -1246,6 +1226,9 @@ func (s *transcriptNeedleScanner) feed(chunk []byte) bool {
 
 // transcriptKinds collects the discriminator values a transcript record may
 // carry, mirroring lanequeue's normalizedKind shapes.
+
+// transcriptKinds collects the discriminator values a transcript record may
+// carry, mirroring lanequeue's normalizedKind shapes.
 func transcriptKinds(obj map[string]any) []string {
 	var kinds []string
 	add := func(m map[string]any, keys ...string) {
@@ -1294,12 +1277,6 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 	}
 	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
 	promptRef := l.lanePromptRef(ctx, lane)
-	if promptRef == "" {
-		// Same fail-visible rule as requeueSpawnNoExt: never enqueue a
-		// successor the sink must reject. The spawn_cancelled_requeue
-		// marker stays unset, so recovery remains possible.
-		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, reason, nowMS)
-	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
