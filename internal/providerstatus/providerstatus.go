@@ -156,6 +156,7 @@ type wireStatus struct {
 	UpdatedAt int64         `json:"updated_at,omitempty"`
 	Backends  []wireBackend `json:"backends"`
 	Events    []Event       `json:"events"`
+	Error     string        `json:"error,omitempty"`
 }
 
 type wireBackend struct {
@@ -171,6 +172,7 @@ type wireBackend struct {
 	Size       string   `json:"size,omitempty"`
 	InstanceID string   `json:"instance_id,omitempty"`
 	Priority   int      `json:"priority,omitempty"`
+	Error      string   `json:"error,omitempty"`
 }
 
 // AtomicWriteFile writes st to path with 0600 permissions via temp+rename in
@@ -198,6 +200,7 @@ func AtomicWriteFile(path string, st Status) error {
 			Load: b.Load, MemPct: b.MemPct, Sessions: b.Sessions,
 			Lease: b.Lease, Balance: b.Balance, Region: b.Region,
 			Size: b.Size, InstanceID: b.InstanceID, Priority: b.Priority,
+			Error: strings.TrimSpace(b.Error),
 		})
 	}
 	events := st.Events
@@ -207,6 +210,7 @@ func AtomicWriteFile(path string, st Status) error {
 	wire := wireStatus{
 		Provider: st.Provider, Kind: strings.TrimSpace(st.Kind),
 		UpdatedAt: st.UpdatedAt, Backends: backends, Events: events,
+		Error: strings.TrimSpace(st.Error),
 	}
 	raw, err := json.MarshalIndent(wire, "", "  ")
 	if err != nil {
@@ -362,6 +366,10 @@ type MirrorStats struct {
 	History     int `json:"history"`
 	Events      int `json:"events"`
 	StateEvents int `json:"state_events"`
+	// FastDeath 是本快照事件里分类出的 onboard 快死数（starting 后
+	// ≤5s 终局失败），ByReason 缺原因显式记 "unknown"。
+	FastDeath         int            `json:"fast_death"`
+	FastDeathByReason map[string]int `json:"fast_death_by_reason,omitempty"`
 }
 
 type backendPayload struct {
@@ -372,6 +380,7 @@ type backendPayload struct {
 	Region    string   `json:"region,omitempty"`
 	Size      string   `json:"size,omitempty"`
 	Priority  int      `json:"priority,omitempty"`
+	Error     string   `json:"error,omitempty"`
 	UpdatedAt int64    `json:"updated_at,omitempty"`
 }
 
@@ -466,6 +475,39 @@ func Mirror(ctx context.Context, store *bridgedb.Store, st Status, opts MirrorOp
 		}
 		stats.Events++
 	}
+
+	// onboard 快死分类：合成 provider_status.fast_death 真行入 DB，
+	// dedupe 按 backend+起止 ts，重复 mirror 不双计。
+	fd := ClassifyFastDeaths(st.Events)
+	stats.FastDeath = fd.Total
+	if fd.Total > 0 {
+		stats.FastDeathByReason = fd.ByReason
+	}
+	for _, d := range fd.Deaths {
+		payload, err := json.Marshal(struct {
+			Provider string `json:"provider"`
+			Backend  string `json:"backend"`
+			StartTS  int64  `json:"start_ts"`
+			EndTS    int64  `json:"end_ts"`
+			DeltaS   int64  `json:"delta_s"`
+			Reason   string `json:"reason"`
+		}{provider, d.Backend, d.StartTS, d.EndTS, d.DeltaS, d.Reason})
+		if err != nil {
+			return stats, err
+		}
+		ev := bridgedb.EventInput{
+			OccurredAt: d.EndTS * 1000, Source: source, Level: "error",
+			Kind: "provider_status.fast_death", Backend: d.Backend,
+			Message: ClipText(fmt.Sprintf("%s/%s onboard fast_death in %ds: %s",
+				provider, d.Backend, d.DeltaS, d.Reason), maxEventMessageBytes),
+			PayloadJSON: string(payload),
+			DedupeKey: fmt.Sprintf("provider-status-fast-death:%s:%s:%s:%d:%d",
+				source, provider, d.Backend, d.StartTS, d.EndTS),
+		}
+		if _, err := store.AppendEvent(ctx, ev); err != nil {
+			return stats, fmt.Errorf("provider-status mirror fast_death %s/%s: %w", provider, d.Backend, err)
+		}
+	}
 	return stats, nil
 }
 
@@ -477,7 +519,8 @@ func backendPayloadJSON(st Status, b Backend, updatedAtMS int64) (string, error)
 	payload := backendPayload{
 		Kind: strings.TrimSpace(st.Kind), State: strings.TrimSpace(b.State),
 		Lease: b.Lease, Balance: b.Balance, Region: b.Region,
-		Size: b.Size, Priority: b.Priority, UpdatedAt: updated,
+		Size: b.Size, Priority: b.Priority,
+		Error: ClipText(SanitizeText(strings.TrimSpace(b.Error)), 512), UpdatedAt: updated,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -537,7 +580,14 @@ func lifecycleEventInput(source, provider string, st Status, event Event, fallba
 		occurred = toMillis(event.TS)
 	}
 	detail := ClipText(SanitizeText(event.Detail), maxEventMessageBytes)
+	errText := ClipText(SanitizeText(strings.TrimSpace(event.Error)), maxEventMessageBytes)
 	msg := detail
+	if errText != "" && !strings.Contains(msg, errText) {
+		if msg != "" {
+			msg += ": "
+		}
+		msg += errText
+	}
 	if strings.TrimSpace(msg) == "" {
 		msg = strings.TrimSpace(name + " " + backend)
 	}
@@ -559,8 +609,9 @@ func lifecycleEventInput(source, provider string, st Status, event Event, fallba
 		Backend   string `json:"backend,omitempty"`
 		TS        int64  `json:"ts,omitempty"`
 		Detail    string `json:"detail,omitempty"`
+		Error     string `json:"error,omitempty"`
 		UpdatedAt int64  `json:"updated_at,omitempty"`
-	}{provider, name, backend, event.TS, detail, st.UpdatedAt})
+	}{provider, name, backend, event.TS, detail, errText, st.UpdatedAt})
 	if err != nil {
 		return bridgedb.EventInput{}, fmt.Errorf("provider-status mirror encode event: %w", err)
 	}
