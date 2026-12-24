@@ -27,7 +27,9 @@ import (
 	"github.com/stickland1101/bridge/internal/auth"
 	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
+	"github.com/stickland1101/bridge/internal/execcap"
 	"github.com/stickland1101/bridge/internal/metrics"
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
@@ -477,10 +479,17 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 		// 子进程 HOME 与 pi 实际读写的目录：控制面 shim 必须把 auth/models
 		// 和会话文件同步到这里，不能再用固定的 /tmp 假设。旧客户端忽略。
-		"child_home":     s.cfg.ChildHome,
-		"pi_agent_dir":   piAgentDirFor(s.cfg.ChildHome),
-		"pi_session_dir": piSessionDirFor(piAgentDirFor(s.cfg.ChildHome)),
-		"os":             runtime.GOOS,
+		"child_home":      s.cfg.ChildHome,
+		"pi_agent_dir":    piAgentDirFor(s.cfg.ChildHome),
+		"pi_session_dir":  piSessionDirFor(piAgentDirFor(s.cfg.ChildHome)),
+		"os":              string(platform.Current().Info().OS),
+		"arch":            execcap.Local().Arch,
+		"shell":           execcap.Local().Shell,
+		"path_style":      execcap.Local().PathStyle,
+		"process_model":   execcap.Local().ProcessModel,
+		"signals":         execcap.Local().Signals,
+		"service_manager": execcap.Local().ServiceManager,
+		"env_type":        execcap.Local().EnvType,
 
 		// —— 资源水位：调度器/路由的准入依据（旧客户端忽略）——
 		// cgroup_readable=false 时下面四个 mem_*_mb 不可信（执行端容器里

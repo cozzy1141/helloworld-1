@@ -22,6 +22,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/metrics"
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/procutil"
 	"github.com/stickland1101/bridge/internal/proto"
 	lifecycle "github.com/stickland1101/bridge/internal/session"
@@ -1340,8 +1341,8 @@ func (s *Server) serve(sess *session, a *attachment, idle, pingEvery time.Durati
 				sess.closeStdin()
 			}
 			if c.Signal != "" {
-				if sig := signalByName(c.Signal); sig > 0 {
-					_ = procutil.SignalGroup(sess.p.pid, sig)
+				if sig, ok := signalByName(c.Signal); ok {
+					_ = platform.Current().Process().Signal(sess.p.pid, sig, true)
 				}
 			}
 			if c.Close {

@@ -61,11 +61,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/metrics"
-	"github.com/stickland1101/bridge/internal/procutil"
+	"github.com/stickland1101/bridge/internal/platform"
 )
 
 const (
@@ -306,12 +305,12 @@ func killOrphanPID(pid int, starttime uint64) {
 	if pid <= 0 {
 		return
 	}
-	_ = procutil.SignalPID(pid, syscall.SIGTERM)
+	_ = platform.Current().Process().Signal(pid, platform.SignalTerm, false)
 	go func() {
 		time.Sleep(orphanKillPIDGrace)
 		pe, ok := readProcEntry(pid)
 		if ok && !isZombie(pe.state) && pe.starttime == starttime {
-			_ = procutil.SignalPID(pid, syscall.SIGKILL)
+			_ = platform.Current().Process().Signal(pid, platform.SignalKill, false)
 		}
 	}()
 }

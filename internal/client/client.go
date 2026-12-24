@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/stickland1101/bridge/internal/execcap"
 	"github.com/stickland1101/bridge/internal/proto"
 	"github.com/stickland1101/bridge/internal/telemetry"
 
@@ -77,9 +78,18 @@ type Backend struct {
 	// Provider 是厂商名（如 prized）；apply 仅对显式 provider 的策略写入，
 	// legacy 条目没有这个键（字节级零回归）。
 	Provider string `json:"provider,omitempty"`
+	// Capabilities 是注册声明（executor policy apply 写入）：执行端自报
+	// （health os/arch/shell/path_style）缺失时的兜底。全空=unknown，
+	// 派发匹配按兼容放行（见 execcap.Match）。
+	Capabilities execcap.Capability `json:"capabilities,omitempty"`
 	// Aliases 是同 endpoint 被折叠的别名条目名（router 选择层填充，
 	// 不落盘）：want/only/order 按任一别名匹配都落到本候选。
 	Aliases []string `json:"-"`
+}
+
+// EffectiveCapability 合并注册声明与 health 自报（自报逐字段优先）。
+func (b Backend) EffectiveCapability(h Health) execcap.Capability {
+	return execcap.Merge(b.Capabilities, h.Capability())
 }
 
 // Client 绑定一个远端后端。
@@ -268,10 +278,17 @@ type Health struct {
 	// 子进程 HOME 与 pi 的实际配置目录。旧执行端不报，调用方回退 /tmp。
 	// shim 用它决定 auth/models 推送目标与会话文件远端根，避免 -child-home
 	// 改动后与固定路径假设漂移（2026-11-22 Pi auth_required 事故）。
-	ChildHome    string `json:"child_home,omitempty"`
-	PiAgentDir   string `json:"pi_agent_dir,omitempty"`
-	PiSessionDir string `json:"pi_session_dir,omitempty"`
-	OS           string `json:"os,omitempty"` // 执行端 GOOS；旧执行端不报
+	ChildHome      string   `json:"child_home,omitempty"`
+	PiAgentDir     string   `json:"pi_agent_dir,omitempty"`
+	PiSessionDir   string   `json:"pi_session_dir,omitempty"`
+	OS             string   `json:"os,omitempty"`              // 执行端 GOOS；旧执行端不报
+	Arch           string   `json:"arch,omitempty"`            // 执行端 GOARCH；旧执行端不报
+	Shell          string   `json:"shell,omitempty"`           // posix/bash/powershell/cmd；旧执行端不报
+	PathStyle      string   `json:"path_style,omitempty"`      // posix/windows；旧执行端不报
+	ProcessModel   string   `json:"process_model,omitempty"`   // posix-process-group/job-object/single
+	Signals        []string `json:"signals,omitempty"`         // 支持的信号集 term/kill/ctrl-c…
+	ServiceManager string   `json:"service_manager,omitempty"` // systemd/launchd/scm/none
+	EnvType        string   `json:"env_type,omitempty"`        // container/leased/resident/vm/host
 
 	// —— 凭据面就绪度（CRED-DISPATCH-LANE-ENV-20261214）——
 	// 旧执行端一律不报：BridgeVersion 为空串、CredPlane 为 nil。控制面在
@@ -330,6 +347,12 @@ type Health struct {
 	// 避免上层去匹配错误字符串。成功时两者均为零值。
 	StatusCode int    `json:"-"`
 	Failure    string `json:"-"`
+}
+
+// Capability 返回 health 自报的能力声明（旧执行端全空=unknown）。
+func (h Health) Capability() execcap.Capability {
+	return execcap.Capability{OS: h.OS, Arch: h.Arch, Shell: h.Shell, PathStyle: h.PathStyle,
+		ProcessModel: h.ProcessModel, Signals: h.Signals, ServiceManager: h.ServiceManager, EnvType: h.EnvType}.Normalize()
 }
 
 // MemTelemetryStale reports whether this health row's telemetry has an

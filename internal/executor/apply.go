@@ -335,6 +335,40 @@ func desiredBackend(p Policy, existing map[string]any) map[string]any {
 	} else {
 		delete(e, "provider")
 	}
+	if !p.Capabilities.Empty() {
+		caps := map[string]any{}
+		if v := p.Capabilities.OS; v != "" {
+			caps["os"] = v
+		}
+		if v := p.Capabilities.Arch; v != "" {
+			caps["arch"] = v
+		}
+		if v := p.Capabilities.Shell; v != "" {
+			caps["shell"] = v
+		}
+		if v := p.Capabilities.PathStyle; v != "" {
+			caps["path_style"] = v
+		}
+		if v := p.Capabilities.ProcessModel; v != "" {
+			caps["process_model"] = v
+		}
+		if len(p.Capabilities.Signals) > 0 {
+			sigs := make([]any, 0, len(p.Capabilities.Signals))
+			for _, sig := range p.Capabilities.Signals {
+				sigs = append(sigs, sig)
+			}
+			caps["signals"] = sigs
+		}
+		if v := p.Capabilities.ServiceManager; v != "" {
+			caps["service_manager"] = v
+		}
+		if v := p.Capabilities.EnvType; v != "" {
+			caps["env_type"] = v
+		}
+		e["capabilities"] = caps
+	} else {
+		delete(e, "capabilities")
+	}
 	delete(e, "local")
 	return e
 }

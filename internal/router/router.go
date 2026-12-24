@@ -21,6 +21,7 @@ import (
 	"github.com/stickland1101/bridge/internal/channelhealth"
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/envsep"
+	"github.com/stickland1101/bridge/internal/execcap"
 	"github.com/stickland1101/bridge/internal/pathmap"
 	"github.com/stickland1101/bridge/internal/remotepath"
 	"github.com/stickland1101/bridge/internal/sched"
@@ -153,6 +154,11 @@ type Request struct {
 	// 每次失败探测是 HealthDebounce 次请求，黑洞后端会放大成探活风暴。
 	// 空=不过滤（保持旧行为）。
 	Only []string
+	// Require 是任务能力需求（os/arch/shell/path_style）：已知不匹配的
+	// 执行端不进候选（如需 posix shell 的任务不落 Windows 端）；全空时
+	// 回落 BRIDGE_REQUIRE_* 环境变量，再空则无要求。旧端不报=unknown
+	// 兼容放行（execcap.Match）。
+	Require execcap.Capability
 }
 
 // onlyMatches 报告后端是否在 Only 里；Only 为空时全部匹配。
@@ -996,6 +1002,7 @@ func (r *Router) BalanceKey(b client.Backend, h client.Health, req Request) floa
 //   - balance：全体按 BalanceMetric 打分；local 默认不参与均衡
 //     （除非 IncludeLocal=true），只做兜底；Order 只过滤远端后端。
 func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backend {
+	req.Require = execcap.ResolveRequirement(req.Require)
 	rp := routingOf(req)
 	dynamic := rp.DynamicEnabled()
 	balance := rp.IsBalance()
@@ -1053,6 +1060,10 @@ func (r *Router) CandidatesFor(ctx context.Context, req Request) []client.Backen
 		// “放进来、远端工件准备才 403、还触发冷却”（trace a2d919bf）。
 		if !r.adapterFitsFor(b, h, req.AdapterPath) {
 			Logf("router: backend %s skipped: adapter %s outside allowed roots", b.Name, req.AdapterPath)
+			continue
+		}
+		if ok, reason := execcap.Match(b.EffectiveCapability(h), req.Require); !ok {
+			Logf("router: backend %s skipped: %s", b.Name, reason)
 			continue
 		}
 		out = append(out, routingCandidate{b: b, h: h, score: r.score(b, h, req), key: r.BalanceKey(b, h, req)})
@@ -1541,6 +1552,7 @@ func (r *Router) QueuedCandidates(ctx context.Context, needSession bool) []clien
 // 内存已经不够的不要排队：排队等到槽位也不会变出内存。
 // Order 非空时只对 Order 里的后端排队（未列出的后端不参与派发）。
 func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.Backend {
+	req.Require = execcap.ResolveRequirement(req.Require)
 	rp := routingOf(req)
 	dynamic := rp.DynamicEnabled()
 	var eligible []client.Backend
@@ -1573,6 +1585,9 @@ func (r *Router) QueuedCandidatesFor(ctx context.Context, req Request) []client.
 		h, ok := probes[i].h, probes[i].ok
 		if !ok {
 			continue // 不健康的不排队：排队也轮不到它
+		}
+		if ok, _ := execcap.Match(b.EffectiveCapability(h), req.Require); !ok {
+			continue // 能力不匹配的不排队：等到槽位也跑不了
 		}
 		if saturated(h, req.NeedSession) && r.resourceFits(h, req) {
 			out = append(out, b)

@@ -741,13 +741,13 @@ func installVerifiedMCPWrapper(ctx context.Context, exec mcpExecFunc, wrapperPat
 		return err
 	}
 	code, err := exec(ctx, client.ExecReq{
-		Argv: []string{"/bin/sh", "-c", "test -x " + shQuote(wrapperPath)}, Cwd: "/tmp", TimeoutS: 10,
+		Argv: []string{"/bin/sh", "-c", "test -x " + shQuote(wrapperPath) + " && " + shQuote(wrapperPath) + " --self-check >/dev/null"}, Cwd: "/tmp", TimeoutS: 15,
 	}, nil)
 	if err != nil {
 		return fmt.Errorf("验证 %s 可执行: %w", wrapperPath, err)
 	}
 	if code != 0 {
-		return fmt.Errorf("验证 %s 可执行: exit=%d (wrapper missing or not executable after install)", wrapperPath, code)
+		return fmt.Errorf("验证 %s 可执行: exit=%d (wrapper missing, not executable, or python3 self-check failed after install)", wrapperPath, code)
 	}
 	return nil
 }
@@ -809,6 +809,19 @@ func installVerifiedWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wra
 	if code != 0 {
 		return fmt.Errorf("验证 %s: exit=%d (wrapper missing after install)", wrapperPath, code)
 	}
+	// Existence is not runnable: unicom-win passed Test-Path while python
+	// was absent from the SYSTEM PATH, so the .cmd exited at MCP initialize
+	// on every lane (mcp_tunnel failures=42). Execute the wrapper.
+	code, err = exec(ctx, client.ExecReq{
+		Argv: []string{"cmd.exe", "/d", "/s", "/c", wrapperPath, "--self-check"},
+		Cwd:  windowsExistingRoot(wrapperPath), TimeoutS: 15,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("验证 %s 可运行 (--self-check): %w", wrapperPath, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("验证 %s 可运行 (--self-check): exit=%d (python/py missing or wrapper broken; install machine-level Python)", wrapperPath, code)
+	}
 	return nil
 }
 
@@ -816,7 +829,7 @@ func installVerifiedWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wra
 // launcher. Dynamic paths are positional arguments, never script text.
 func installWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wrapperPath string) error {
 	b64 := base64.StdEncoding.EncodeToString([]byte(mcpbridge.ClientScript()))
-	const ps = `$ErrorActionPreference='Stop'; $cmd=$args[0]; $b64=$args[1]; $dir=Split-Path -Parent $cmd; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $py=Join-Path $dir ((Split-Path -Leaf $cmd) -replace '\.cmd$','.py'); [IO.File]::WriteAllBytes($py,[Convert]::FromBase64String($b64)); $line='@echo off' + [Environment]::NewLine + 'python "%~dp0' + (Split-Path -Leaf $py) + '" %*' + [Environment]::NewLine; [IO.File]::WriteAllText($cmd,$line,[Text.Encoding]::ASCII)`
+	const ps = `$ErrorActionPreference='Stop'; $cmd=$args[0]; $b64=$args[1]; $dir=Split-Path -Parent $cmd; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $py=Join-Path $dir ((Split-Path -Leaf $cmd) -replace '\.cmd$','.py'); [IO.File]::WriteAllBytes($py,[Convert]::FromBase64String($b64)); $pyLeaf=Split-Path -Leaf $py; $lines=@('@echo off','set PYTHONUNBUFFERED=1','python -u "%~dp0' + $pyLeaf + '" %*','if not %ERRORLEVEL%==9009 exit /b %ERRORLEVEL%','py -3 -u "%~dp0' + $pyLeaf + '" %*','exit /b %ERRORLEVEL%'); $line=($lines -join [Environment]::NewLine) + [Environment]::NewLine; [IO.File]::WriteAllText($cmd,$line,[Text.Encoding]::ASCII)`
 	code, err := exec(ctx, client.ExecReq{
 		Argv: []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps, wrapperPath, b64},
 		Cwd:  windowsExistingRoot(wrapperPath), TimeoutS: 30,

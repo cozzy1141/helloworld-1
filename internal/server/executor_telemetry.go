@@ -13,6 +13,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/execmodel"
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 
@@ -115,7 +116,7 @@ func (s *Server) executorDescriptor(now time.Time) execmodel.Descriptor {
 	d := execmodel.Descriptor{
 		Name:         s.cfg.Name,
 		Host:         hostname(),
-		OS:           runtime.GOOS,
+		OS:           string(platform.Current().Info().OS),
 		Version:      s.cfg.BridgeVersion,
 		Source:       execmodel.SourceResident,
 		Sessions:     i64ptr(atomic.LoadInt64(&s.sessions)),

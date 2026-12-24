@@ -11,11 +11,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
-	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/auth"
@@ -23,6 +20,7 @@ import (
 	"github.com/stickland1101/bridge/internal/credgate"
 	"github.com/stickland1101/bridge/internal/credtools"
 	"github.com/stickland1101/bridge/internal/logx"
+	"github.com/stickland1101/bridge/internal/platform"
 	"github.com/stickland1101/bridge/internal/relay"
 	"github.com/stickland1101/bridge/internal/selfuninstall"
 	"github.com/stickland1101/bridge/internal/server"
@@ -187,7 +185,7 @@ func cmdServe(args []string) {
 		AllowSession:       *session,
 		ReadOnly:           *readOnly,
 		ChildHome:          *childHome,
-		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode, config.EnvPushShadow, config.EnvWorkspacePushIncr, config.EnvSessionGitDedupZstd),
+		EnvPassthrough:     appendUniqueEnv(splitComma(*envPass), config.EnvWorkspacePushMode, config.EnvPushShadow),
 		SessionDetachGrace: *sessionGrace,
 		SessionSuspendTTL:  *sessionSuspendTTL,
 		SessionReplayBytes: *replayBytes,
@@ -247,7 +245,7 @@ func cmdServe(args []string) {
 				os.Exit(1)
 			}
 			log.Printf("preflight ok: session runtimes %v", bins)
-		} else if runtime.GOOS == "windows" {
+		} else if platform.Current().Info().OS == platform.OSWindows {
 			// Windows 云桌面没有 WSL：给出原生探测与安装指引，但不拒绝挂载
 			// （有些设备只跑 exec，或 agent 路径由 serve.cmd 的 PATH 提供）。
 			warnWindowsAgentPrereqs(exec.LookPath, log.Printf)
@@ -264,7 +262,7 @@ func cmdServe(args []string) {
 	defer srv.Close()
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	platform.Notify(sig) // Int+Term everywhere, Hup on Unix; no syscall constants here
 
 	log.Printf("bridge serve [reverse] name=%s relay=%s roots=%v session=%v read_only=%v max_jobs=%d max_sessions=%d session_idle=%s",
 		cfg.Name, registerURL, rootList, cfg.AllowSession, cfg.ReadOnly, cfg.MaxJobs, cfg.MaxSessions, cfg.SessionIdle)
@@ -608,7 +606,19 @@ func warnWindowsAgentPrereqs(look func(string) (string, error), logf func(string
 	for _, p := range []struct{ bin, hint string }{
 		{"node", "winget install OpenJS.NodeJS.LTS（或 nodejs.org 的 MSI，装到机器级 PATH）"},
 		{"pi", "npm install -g @earendil-works/pi-coding-agent（SYSTEM 计划任务看不到用户级 %APPDATA% 安装）"},
+		// codeg-mcp wrapper (.cmd) runs the embedded Python client; without a
+		// machine-level python/py the wrapper exits before MCP initialize and
+		// every lane on this executor fails mcp_tunnel (unicom failures=42).
+		{"python", "winget install Python.Python.3.12（机器级 PATH；或 py launcher，二者缺一 wrapper 即 exit）"},
 	} {
+		if p.bin == "python" {
+			if _, err := look("python"); err == nil {
+				continue
+			}
+			if _, err := look("py"); err == nil {
+				continue
+			}
+		}
 		if _, err := look(p.bin); err != nil {
 			logf("WINDOWS-AGENT-PREREQ missing %s：会话启动会失败；安装：%s", p.bin, p.hint)
 		}

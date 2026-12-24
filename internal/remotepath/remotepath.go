@@ -13,13 +13,95 @@ import (
 	"strings"
 )
 
-// IsWindowsAbs 判断 Windows 盘符绝对路径（C:\ 或 C:/）或 UNC（\\server\share）。
-func IsWindowsAbs(p string) bool {
-	if len(p) >= 3 && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
-		c := p[0]
-		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+// Shape 是路径形态分类（patch-spec-xplatform-paths-fs §4.2）。
+// Classify 是纯函数：只看字符串形状，不依赖宿主 filepath.IsAbs，
+// Linux/Windows/darwin 上同输入同结果，调用方按目标端 path_style 处置
+// （如 Windows 语境下 ShapePosixAbs 是伪绝对、须拒绝作根）。
+type Shape int
+
+const (
+	ShapeEmpty Shape = iota
+	ShapeRelative
+	ShapePosixAbs      // /work
+	ShapeDriveAbs      // C:\work、C:/work
+	ShapeDriveRelative // C:foo、C:（依赖每盘 cwd，拒绝）
+	ShapeRootRelative  // \work（依赖当前盘，拒绝）
+	ShapeUNC           // \\server\share\dir、//server/share/dir
+	ShapeExtended      // \\?\C:\...（仅平台层内部，协议/配置层拒绝）
+	ShapeDevice        // \\.\pipe\...（仅命名管道等机制内部，拒绝）
+)
+
+func (s Shape) String() string {
+	switch s {
+	case ShapeEmpty:
+		return "empty"
+	case ShapeRelative:
+		return "relative"
+	case ShapePosixAbs:
+		return "posix-abs"
+	case ShapeDriveAbs:
+		return "drive-abs"
+	case ShapeDriveRelative:
+		return "drive-relative"
+	case ShapeRootRelative:
+		return "root-relative"
+	case ShapeUNC:
+		return "unc"
+	case ShapeExtended:
+		return "extended"
+	case ShapeDevice:
+		return "device"
 	}
-	return strings.HasPrefix(p, `\\`) && len(p) > 2
+	return "unknown"
+}
+
+func isDriveLetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// Classify 按形状分类路径字符串，不做任何宿主平台推导。
+func Classify(p string) Shape {
+	switch {
+	case p == "":
+		return ShapeEmpty
+	case strings.HasPrefix(p, `\\?\`) || strings.HasPrefix(p, `//?/`):
+		return ShapeExtended
+	case strings.HasPrefix(p, `\\.\`) || strings.HasPrefix(p, `//./`):
+		return ShapeDevice
+	case strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`):
+		return ShapeUNC
+	case len(p) >= 2 && p[1] == ':' && isDriveLetter(p[0]):
+		if len(p) >= 3 && (p[2] == '\\' || p[2] == '/') {
+			return ShapeDriveAbs
+		}
+		return ShapeDriveRelative
+	case p[0] == '\\':
+		return ShapeRootRelative
+	case p[0] == '/':
+		return ShapePosixAbs
+	}
+	return ShapeRelative
+}
+
+// uncHasShare 报告 UNC 路径是否带非空 server 与 share 两段。
+func uncHasShare(p string) bool {
+	rest := strings.TrimLeft(strings.ReplaceAll(p, "/", `\`), `\`)
+	parts := strings.Split(rest, `\`)
+	return len(parts) >= 2 && parts[0] != "" && parts[1] != ""
+}
+
+// IsWindowsAbs 判断可作根/目录的 Windows 绝对路径：盘符绝对，或带
+// server+share 的 UNC。扩展长路径（\\?\）、设备路径（\\.\）、无 share
+// 的 \\server、盘符相对与根相对一律 false——它们曾被 \\ 前缀误判为
+// 绝对路径，协议/配置层须拒绝（§4.2）。
+func IsWindowsAbs(p string) bool {
+	switch Classify(p) {
+	case ShapeDriveAbs:
+		return true
+	case ShapeUNC:
+		return uncHasShare(p)
+	}
+	return false
 }
 
 // IsAbs 接受宿主平台绝对路径和 Windows 绝对路径。

@@ -5,7 +5,7 @@ import (
 	"strconv"
 	"strings"
 
-	"golang.org/x/sys/unix"
+	"github.com/stickland1101/bridge/internal/fsinfo"
 )
 
 // collectControl reads control-plane pressure from /proc and statfs. Paths are
@@ -41,11 +41,12 @@ func (c *Collector) collectControl() ControlMetrics {
 	}
 	dfPath := c.DFPath
 	if dfPath == "" {
-		dfPath = "/"
+		// No POSIX root default: "." is the volume the process runs on
+		// (Linux control plane, Windows drive, macOS volume alike).
+		dfPath = "."
 	}
-	var st unix.Statfs_t
-	if err := unix.Statfs(dfPath, &st); err == nil {
-		out.DFFreeBytes = ptrInt64(int64(st.Bavail) * int64(st.Bsize))
+	if total, used, ok := fsinfo.DiskUsage(dfPath); ok {
+		out.DFFreeBytes = ptrInt64(total - used)
 	}
 	known := 0
 	if out.MemAvailableMB != nil {
