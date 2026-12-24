@@ -233,6 +233,7 @@ func (c *Client) sign(req *http.Request, bodyHash string) error {
 	for k, v := range hdr {
 		req.Header[k] = v
 	}
+	applyStreamKind(req)
 	return nil
 }
 
@@ -443,6 +444,7 @@ func (c *Client) Health(ctx context.Context) Health {
 	if err != nil {
 		return Health{ErrText: err.Error(), Failure: FailUnreachable}
 	}
+	applyStreamKind(req)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return Health{ErrText: err.Error(), Failure: classifyConnFailure(err),
@@ -823,6 +825,7 @@ func (c *Client) sessionWithQuery(ctx context.Context, cwd string, argv []string
 	if c.StickyTrace != "" {
 		hdr.Set("X-Bridge-Sticky", c.StickyTrace)
 	}
+	hdr.Set(StreamKindHeader, StreamKindACP)
 
 	d := websocket.Dialer{
 		HandshakeTimeout: 20 * time.Second,

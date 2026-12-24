@@ -111,6 +111,26 @@ func transcriptToolMax() (int, string) {
 	return n, "env:BRIDGE_TRANSCRIPT_MAX_TOOL_BYTES"
 }
 
+// transcriptFullPullIntervalFromEnv 读全量 fallback 降频间隔：
+// BRIDGE_TRANSCRIPT_FULL_PULL_INTERVAL（Go duration 或纯秒数；"0"=关
+// 降频逃生；缺省/非法=0 交 Puller 用 DefaultFullPullInterval）。
+func transcriptFullPullIntervalFromEnv(getenv func(string) string) time.Duration {
+	v := strings.TrimSpace(getenv("BRIDGE_TRANSCRIPT_FULL_PULL_INTERVAL"))
+	if v == "" {
+		return 0
+	}
+	if v == "0" {
+		return -1
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	if n, err := strconv.Atoi(v); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return 0
+}
+
 // transcriptToolBreaker 返回实测熔断阈值及其来源。默认 0 = 关：
 // 熔断值必须来自实测/显式配置，不能由代码估算。
 func transcriptToolBreaker() (int64, string) {
@@ -167,7 +187,8 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 		local = filepath.Join(sessionfile.DefaultDir(r.cfg.localCwd),
 			fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), sid))
 	}
-	puller := &sessionfile.Puller{LocalPath: local, LocalCwd: r.cfg.localCwd, MaxBytes: 32 << 20}
+	puller := &sessionfile.Puller{LocalPath: local, LocalCwd: r.cfg.localCwd, MaxBytes: 32 << 20,
+		FullPullInterval: transcriptFullPullIntervalFromEnv(os.Getenv)}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_ZSTD"))); v == "1" || v == "on" || v == "true" {
 		puller.Zstd = true
 		if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_PLAINTEXT"))); !(v == "0" || v == "off" || v == "false") {
@@ -332,6 +353,7 @@ func (s *sessionSyncer) pull(ctx context.Context, c *client.Client, reason strin
 	if s.sid == "" {
 		return
 	}
+	ctx = client.WithStreamKind(ctx, client.StreamKindSessionSync)
 	remote := s.remotePathFor(ctx, c, false)
 	if remote == "" {
 		return
@@ -356,6 +378,12 @@ func (s *sessionSyncer) pull(ctx context.Context, c *client.Client, reason strin
 		s.r.logf("SESSION-SYNC-TRUNC sid=%s reason=%s truncated=%d deduped=%d delta=%d breaker=%d omitted=%d tool_in=%d tool_out=%d saved=%d review_needed=%t",
 			s.sid, reason, st.Truncated, st.Deduped, st.Delta, st.BreakerTrips, st.OmittedBytes,
 			st.ToolInBytes, st.ToolOutBytes, st.SavedBytes(), st.ReviewNeeded)
+	}
+	if res.Fallback && !res.FallbackSkipped {
+		// 全量 fallback 机器行：定型旧执行端是否在触发全量拉、降频
+		// 跳过多少轮、全量实际传多少（full_bytes）vs 新增多少。
+		s.r.logf("SESSION-SYNC-FALLBACK sid=%s reason=%s full_bytes=%d new_bytes=%d skipped=%d hash=%s wrote=%t",
+			s.sid, reason, res.FullBytes, res.NewBytes, res.FallbackSkips, short12(res.FallbackHash), res.Wrote)
 	}
 	if !res.Wrote {
 		return
@@ -470,6 +498,7 @@ func (s *sessionSyncer) pushSessionForLoad(ctx context.Context, c *client.Client
 // 写完重置拉取游标并缓存远端路径：新租约上这是一份新文件。
 // 调用方须持 s.pullMu（pushSession / pushData 已持）。
 func (s *sessionSyncer) putSessionFile(ctx context.Context, c *client.Client, remoteCwd, root string, data []byte) (string, error) {
+	ctx = client.WithStreamKind(ctx, client.StreamKindPush)
 	dir := filepath.Join(root, sessionfile.EncodeCwd(remoteCwd))
 	name := filepath.Base(s.localPath)
 	if name == "." || name == "/" || name == "" {
@@ -613,9 +642,19 @@ func (s *sessionSyncer) gitSync(ctx context.Context, c *client.Client, reason st
 	if due {
 		// 独立超时：会话文件 pull 已经用掉同一轮 30s 预算时仍尽量抓完；
 		// 失败只记日志，下个周期重试。
-		gctx, cancel := context.WithTimeout(context.Background(), remoteGitSnapshotTimeout)
-		snap, err := captureRemoteGitSnapshot(gctx, c, s.r.cfg.trace, s.sid,
-			explicitPreserveDirs(s.r.envPairs), s.r.startedAt)
+		gctx, cancel := context.WithTimeout(
+			client.WithStreamKind(context.Background(), client.StreamKindSessionSync),
+			remoteGitSnapshotTimeout)
+		// hash-only 上限：prev 超过 sessionGitHashOnlyMaxAge 未全量核对
+		// 时强制全量（兜未跟踪文件同 size+mtime 内容变更的盲区）。
+		s.mu.Lock()
+		prev := s.lastGit
+		if prev != nil && time.Since(time.Unix(prev.At, 0)) > sessionGitHashOnlyMaxAge {
+			prev = nil
+		}
+		s.mu.Unlock()
+		snap, err := captureRemoteGitSnapshotPrev(gctx, c, s.r.cfg.trace, s.sid,
+			explicitPreserveDirs(s.r.envPairs), s.r.startedAt, prev)
 		cancel()
 		s.mu.Lock()
 		s.lastRemoteGitAt = time.Now()
@@ -626,6 +665,10 @@ func (s *sessionSyncer) gitSync(ctx context.Context, c *client.Client, reason st
 		case snap == nil:
 			s.r.logf("SESSION-GIT-REMOTE-EMPTY sid=%s reason=%s（尚未发现本会话隔离目录，下周期重试）", s.sid, reason)
 		default:
+			if n, saved, hash := hashOnlySummary(snap); n > 0 {
+				s.r.logf("SESSION-GIT-HASHONLY sid=%s reason=%s repos=%d hash=%s saved_est=%d",
+					s.sid, reason, n, short12(hash), saved)
+			}
 			// dirty 快照先在周期内自动推 checkpoint 分支，再落控制面快照。
 			s.maybePushCheckpoint(c, snap, reason)
 			// 节流周期从整轮（含 checkpoint push）完成时起算，避免推送耗时
@@ -660,6 +703,9 @@ func (s *sessionSyncer) recordGitSnapshot(snap *gitSnapshot, reason, source stri
 	prev := s.lastGit
 	carryCheckpointMetadata(prev, snap)
 	if snapshotsEqual(prev, snap) {
+		if prev != nil {
+			prev.At = snap.At // 刷新 hash-only 强制全量核对的时钟
+		}
 		s.mu.Unlock()
 		return
 	}

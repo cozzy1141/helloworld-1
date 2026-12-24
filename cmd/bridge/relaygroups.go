@@ -703,6 +703,13 @@ func allPortsListening(ports []int) bool {
 // Kept as a pure function so the relay-status.json -> bridgedb path is unit
 // tested without spinning a relay group.
 func wireStatus(w relay.WireStats) *relayctl.WireStats {
+	var byKind map[string]relayctl.KindStats
+	if len(w.ByKind) > 0 {
+		byKind = make(map[string]relayctl.KindStats, len(w.ByKind))
+		for k, v := range w.ByKind {
+			byKind[k] = relayctl.KindStats{Streams: v.Streams, In: v.In, Out: v.Out}
+		}
+	}
 	return &relayctl.WireStats{
 		Mode: w.Mode, ControlIn: w.ControlIn, ControlOut: w.ControlOut,
 		TunnelIn: w.TunnelIn, TunnelOut: w.TunnelOut,
@@ -714,6 +721,6 @@ func wireStatus(w relay.WireStats) *relayctl.WireStats {
 		DecodeErrors: w.DecodeErrors, Truncated: w.Truncated,
 		ShadowCompressedIn: w.ShadowCompressedIn, ShadowCompressedOut: w.ShadowCompressedOut,
 		SkippedAlreadyCompressed: w.SkippedAlreadyCompressed, ZstdStreams: w.ZstdStreams,
-		Streams: w.Streams,
+		Streams: w.Streams, ByKind: byKind,
 	}
 }

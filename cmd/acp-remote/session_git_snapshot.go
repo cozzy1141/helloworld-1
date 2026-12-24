@@ -76,6 +76,12 @@ const (
 	// deploy/disk-retention-policy.json session_git.history_max_bytes 对齐。
 	gitSnapshotHistoryMaxBytes int64 = 64 << 20
 	gitSnapshotVersion               = 2
+	// sessionGitHashOnlyMaxAge 是 hash-only 连续复用的上限：未跟踪文件
+	// fingerprint 用 path+size+mtime（不哈希内容，避免凭据文件内容进
+	// hash），同 size+mtime 的内容变更是盲区；30min 强制全量核对一次
+	// 兜底。来源：2026-12-24 流量去重；复审触发：fingerprint 改内容
+	// 哈希或实测盲区命中。
+	sessionGitHashOnlyMaxAge = 30 * time.Minute
 )
 
 // snapshotSkipped 记录被跳过内容（只记路径/原因/大小，不记内容）。
@@ -110,6 +116,12 @@ type snapshotRepo struct {
 	Skipped            []snapshotSkipped `json:"skipped,omitempty"`
 	IsWorktree         bool              `json:"is_worktree,omitempty"`
 	GitDir             string            `json:"git_dir,omitempty"`
+	// Fingerprint 是远端算的内容指纹（HEAD+status+diff hash+未跟踪
+	// path/size/mtime 的 sha256）：无变更时只传它，不重传 diff/内容。
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// HashOnly 表示本轮只传了 fingerprint，Diff/UntrackedContents
+	// 复用上一份快照（内容经 fingerprint 证明未变）。
+	HashOnly bool `json:"hash_only,omitempty"`
 	// 周期 checkpoint 自动推支状态（由 session_checkpoint.go 写入）。
 	CheckpointRef         string `json:"checkpoint_ref,omitempty"`
 	CheckpointCommit      string `json:"checkpoint_commit,omitempty"`
@@ -262,6 +274,7 @@ type snapshotRepoMeta struct {
 	Head        string
 	Branch      string
 	GitDir      string
+	Fingerprint string
 	StatusLines int
 	Status      []string
 	Untracked   []string
@@ -293,6 +306,15 @@ git diff --name-only HEAD 2>/dev/null | while IFS= read -r f; do
   printf '%s\t%s\n' "$sz" "$f"
 done
 echo "@NUMSTAT"; git diff --numstat HEAD 2>/dev/null
+echo "@FINGERPRINT"
+{ git rev-parse HEAD 2>/dev/null
+  git status --porcelain=v1 --untracked-files=normal 2>/dev/null
+  git diff HEAD 2>/dev/null | sha256sum 2>/dev/null
+  git ls-files --others --exclude-standard 2>/dev/null | while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    stat -c '%n %s %y' -- "$f" 2>/dev/null
+  done
+} | sha256sum 2>/dev/null | cut -d' ' -f1
 echo "@END"`
 
 func parseSnapshotRepoMeta(out string) *snapshotRepoMeta {
@@ -306,7 +328,7 @@ func parseSnapshotRepoMeta(out string) *snapshotRepoMeta {
 		line = strings.TrimRight(line, "\r")
 		switch line {
 		case "@HEAD", "@BRANCH", "@GITDIR", "@STATUS", "@UNTRACKED", "@UNTRACKED_SIZES",
-			"@TRACKED", "@TRACKED_SIZES", "@NUMSTAT", "@END":
+			"@TRACKED", "@TRACKED_SIZES", "@NUMSTAT", "@FINGERPRINT", "@END":
 			section = line
 			continue
 		}
@@ -322,6 +344,10 @@ func parseSnapshotRepoMeta(out string) *snapshotRepoMeta {
 		case "@GITDIR":
 			if meta.GitDir == "" && strings.TrimSpace(line) != "" {
 				meta.GitDir = strings.TrimSpace(line)
+			}
+		case "@FINGERPRINT":
+			if meta.Fingerprint == "" && strings.TrimSpace(line) != "" {
+				meta.Fingerprint = strings.TrimSpace(line)
 			}
 		case "@STATUS":
 			if strings.TrimSpace(line) != "" {
@@ -398,7 +424,11 @@ done`, "sh", dir}, "/tmp", 15)
 	return repos, nil
 }
 
-func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath string) (*snapshotRepo, error) {
+// captureRemoteRepoSnapshot 抓单个仓库快照。prev 非 nil 且远端
+// fingerprint 与 prev 一致时走 hash-only：只传了 meta+hash，diff 与
+// 未跟踪内容复用 prev，不再发内容抓取 exec（90s 周期下这是第三遍重复
+// 传输的主体）。fingerprint 缺失（旧端无 sha256sum 等）时 fail-open 全量。
+func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath string, prev *snapshotRepo) (*snapshotRepo, error) {
 	out, code, err := snapshotExec(ctx, ex,
 		[]string{"/bin/sh", "-c", snapshotRepoMetaScript, "sh", repoPath}, "/tmp", 20)
 	if err != nil {
@@ -411,6 +441,16 @@ func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath 
 	if meta.Head == "" {
 		return nil, fmt.Errorf("repo %s has no HEAD", repoPath)
 	}
+	if prev != nil && prev.Path == repoPath && meta.Fingerprint != "" &&
+		prev.Fingerprint == meta.Fingerprint {
+		reused := *prev
+		reused.Head = meta.Head
+		reused.Branch = meta.Branch
+		reused.StatusLines = meta.StatusLines
+		reused.GitDir = meta.GitDir
+		reused.HashOnly = true
+		return &reused, nil
+	}
 	repo := &snapshotRepo{
 		Path:        repoPath,
 		Head:        meta.Head,
@@ -419,6 +459,7 @@ func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath 
 		Dirty:       meta.StatusLines > 0,
 		IsWorktree:  strings.Contains(meta.GitDir, "/worktrees/") || strings.Contains(meta.GitDir, ".git/worktrees"),
 		GitDir:      meta.GitDir,
+		Fingerprint: meta.Fingerprint,
 	}
 	// 已跟踪改动：先按排除清单/二进制/大文件筛选，再只对允许路径拿 diff。
 	var diffPaths []string
@@ -602,8 +643,14 @@ func fetchUntrackedContents(ctx context.Context, ex snapshotExecer, repoPath str
 	return files, skipped
 }
 
-// captureRemoteGitSnapshot 是本会话隔离目录的远端快照入口。
+// captureRemoteGitSnapshot 是本会话隔离目录的远端快照入口（无 prev，全量）。
 func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time) (*gitSnapshot, error) {
+	return captureRemoteGitSnapshotPrev(ctx, ex, trace, sid, explicit, sessionStart, nil)
+}
+
+// captureRemoteGitSnapshotPrev 同上，但带上一份快照：fingerprint 未变的
+// 仓库走 hash-only（只传 hash，内容复用 prev）。
+func captureRemoteGitSnapshotPrev(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time, prev *gitSnapshot) (*gitSnapshot, error) {
 	if ex == nil {
 		return nil, fmt.Errorf("nil executor")
 	}
@@ -635,7 +682,16 @@ func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid
 			repos = repos[:maxIsolationReposPerDir]
 		}
 		for _, rp := range repos {
-			repo, cerr := captureRemoteRepoSnapshot(ctx, ex, rp)
+			var prevRepo *snapshotRepo
+			if prev != nil {
+				for i := range prev.Repos {
+					if prev.Repos[i].Path == rp {
+						prevRepo = &prev.Repos[i]
+						break
+					}
+				}
+			}
+			repo, cerr := captureRemoteRepoSnapshot(ctx, ex, rp, prevRepo)
 			if cerr != nil {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("repo %s: %v", rp, cerr))
 				continue
@@ -1252,16 +1308,50 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 	return best, bestPath
 }
 
+// hashOnlySummary 汇总 hash-only 仓库数、省下的内容传输估算字节
+// （复用的 diff+未跟踪内容长度）与首个 fingerprint，供机器行日志。
+func hashOnlySummary(snap *gitSnapshot) (repos int, savedEst int64, hash string) {
+	if snap == nil {
+		return 0, 0, ""
+	}
+	for _, r := range snap.Repos {
+		if !r.HashOnly {
+			continue
+		}
+		repos++
+		savedEst += int64(len(r.Diff) + len(r.DiffStat))
+		for _, f := range r.UntrackedContents {
+			savedEst += f.Size
+		}
+		if hash == "" {
+			hash = r.Fingerprint
+		}
+	}
+	return repos, savedEst, hash
+}
+
 func snapshotsEqual(a, b *gitSnapshot) bool {
 	if a == nil || b == nil {
 		return a == b
+	}
+	// HashOnly 只是本轮传输方式标记，内容经 fingerprint 证明相同，
+	// 不构成快照变更（否则每周期重写盘）。
+	norm := func(repos []snapshotRepo) []snapshotRepo {
+		if repos == nil {
+			return nil
+		}
+		out := append([]snapshotRepo(nil), repos...)
+		for i := range out {
+			out[i].HashOnly = false
+		}
+		return out
 	}
 	return a.Head == b.Head && a.Dirty == b.Dirty && a.DiffStat == b.DiffStat &&
 		a.Diff == b.Diff && a.Branch == b.Branch && a.Truncated == b.Truncated &&
 		a.UntrackedTruncated == b.UntrackedTruncated &&
 		reflect.DeepEqual(a.Untracked, b.Untracked) &&
 		reflect.DeepEqual(a.UntrackedContents, b.UntrackedContents) &&
-		reflect.DeepEqual(a.Repos, b.Repos) &&
+		reflect.DeepEqual(norm(a.Repos), norm(b.Repos)) &&
 		reflect.DeepEqual(a.Skipped, b.Skipped) &&
 		reflect.DeepEqual(a.Dirs, b.Dirs)
 }
