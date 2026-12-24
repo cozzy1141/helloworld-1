@@ -776,6 +776,13 @@ func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string
 		return false, nil
 	}
 	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		// The sink rejects tickets without prompt/prompt_ref; enqueueing
+		// one only burns attempts behind a queued-looking row. Fail
+		// visible instead (marker + one event), and let a later pass
+		// enqueue once a prompt_ref appears.
+		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, reason, nowMS)
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_no_ext", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
@@ -845,6 +852,35 @@ func (l *Ledger) lanePromptRef(ctx context.Context, lane Lane) string {
 		return ""
 	}
 	return strings.TrimSpace(ref)
+}
+
+// noteSpawnRequeueBlockedNoPromptRef records, exactly once per lane, that a
+// spawn successor could not be enqueued because prompt_ref resolved empty at
+// every level. The evidence marker dedups the event across reconcile passes;
+// it does not block a later enqueue once a prompt_ref appears.
+func (l *Ledger) noteSpawnRequeueBlockedNoPromptRef(ctx context.Context, lane Lane, reason string, nowMS int64) error {
+	if evidenceString(lane.Evidence, "spawn_requeue_blocked_no_prompt_ref") != "" {
+		return nil
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"spawn_requeue_blocked_no_prompt_ref":       reason,
+			"spawn_requeue_blocked_no_prompt_ref_at_ms": nowMS,
+		})
+		return nil
+	}); err != nil {
+		return err
+	}
+	_, err := l.AppendLaneEvent(ctx, LaneEvent{
+		LaneID: lane.LaneID, Kind: "requeue_blocked", FromState: lane.State, ToState: lane.State,
+		Source: "reconciler", ExternalID: lane.ExternalID,
+		Reason: "spawn successor not enqueued: prompt_ref empty at metadata/evidence/ticket levels",
+		Payload: map[string]any{
+			"class": "spawn_no_ext", "detail": reason, "blocked_at_ms": nowMS,
+		},
+		CreatedAt: nowMS,
+	})
+	return err
 }
 
 // transcriptPromptOnly reports whether a transcript contains no agent
@@ -948,6 +984,12 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 	}
 	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
 	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		// Same fail-visible rule as requeueSpawnNoExt: never enqueue a
+		// successor the sink must reject. The spawn_cancelled_requeue
+		// marker stays unset, so recovery remains possible.
+		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, reason, nowMS)
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
