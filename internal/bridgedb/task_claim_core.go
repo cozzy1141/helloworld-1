@@ -200,6 +200,7 @@ func (s *Store) AdmitTaskClaims(ctx context.Context, opts TaskClaimOptions) (Tas
 		return res, nil
 	}
 
+	var pending []shadowTransitionCheck
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		if opts.DedupKey != "" {
 			var payload string
@@ -237,7 +238,7 @@ func (s *Store) AdmitTaskClaims(ctx context.Context, opts TaskClaimOptions) (Tas
 			if err != nil {
 				return err
 			}
-			c, err := s.claimTaskTx(ctx, tx, t.TaskID, opts.Owner, opts.TTL, token, hash)
+			c, err := s.claimTaskTx(ctx, tx, t.TaskID, opts.Owner, opts.TTL, token, hash, &pending)
 			if errors.Is(err, ErrConflict) {
 				res.Skipped++
 				res.Decisions = append(res.Decisions, TaskClaimDecision{
@@ -273,6 +274,9 @@ func (s *Store) AdmitTaskClaims(ctx context.Context, opts TaskClaimOptions) (Tas
 		}
 		return nil
 	})
+	if err == nil {
+		s.runShadowTransitionChecks(ctx, pending)
+	}
 	return res, err
 }
 
