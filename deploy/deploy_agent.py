@@ -928,6 +928,66 @@ def desired_services(spec: dict, service_override=None, existing=None):
     return [n for n in spec["order"] if n in set(base)]
 
 
+def healthy_dependencies(rec: dict) -> list:
+    """Service names this service waits on with condition=service_healthy.
+
+    Compose list form (depends_on: [x]) means service_started only; spec
+    order already covers that, so it introduces no health wait. Only the
+    long form with an explicit service_healthy condition waits.
+    """
+    deps = (rec.get("definition") or {}).get("depends_on")
+    if not isinstance(deps, dict):
+        return []
+    return [name for name, cfg in deps.items()
+            if isinstance(cfg, dict) and cfg.get("condition") == "service_healthy"]
+
+
+def docker_health_probe(docker: Docker):
+    """health_probe(container_name) -> bool from docker inspect Health."""
+    def probe(container_name: str) -> bool:
+        cur = docker.inspect_container(container_name)
+        if not cur:
+            return False
+        health = ((cur.get("raw") or {}).get("State") or {}).get("Health") or {}
+        return str(health.get("Status") or "").lower() == "healthy"
+    return probe
+
+
+def wait_for_healthy_dependencies(name: str, rec: dict, spec: dict, health_probe,
+                                  timeout_s: float = 120.0, poll_s: float = 2.0,
+                                  sleep=time.sleep, clock=time.monotonic) -> list:
+    """Block until every service_healthy dependency of `name` is healthy.
+
+    Returns the waited dependency names ([] when none declared, probe never
+    called). Fail closed: unknown dependency or timeout raises GateRefused
+    and the caller must not start the dependent.
+    """
+    waited = []
+    for dep in healthy_dependencies(rec):
+        dep_rec = (spec.get("services") or {}).get(dep)
+        if dep_rec is None:
+            raise GateRefused(
+                "dependency_unhealthy",
+                f"{name} depends_on unknown service {dep} (service_healthy); refusing to start",
+                {"service": name, "dependency": dep})
+        cname = dep_rec["container_name"]
+        deadline = clock() + max(0.0, float(timeout_s))
+        while True:
+            if health_probe(cname):
+                break
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise GateRefused(
+                    "dependency_unhealthy",
+                    f"{name} dependency {dep} ({cname}) not healthy within "
+                    f"{timeout_s}s; refusing to start {name}",
+                    {"service": name, "dependency": dep, "container": cname,
+                     "timeout_s": timeout_s})
+            sleep(min(float(poll_s), remaining))
+        waited.append(dep)
+    return waited
+
+
 def effective_spec_hash(rec: dict, spec: dict, image_ref: str) -> str:
     # container hash is over the declarative runtime definition.  image ref is
     # the candidate-wide image; definition includes Compose image expression
@@ -1868,6 +1928,22 @@ def execute_deploy(args, spec, request_sha=None, request_min_agent_version=None,
                 report.setdefault("applied", []).append({"service": name, "action": "unchanged"})
                 lock.heartbeat(state)
                 continue
+            # depends_on service_healthy: wait before touching the dependent
+            # (fail closed leaves the old dependent running).
+            try:
+                waited = wait_for_healthy_dependencies(
+                    name, rec, spec, docker_health_probe(docker),
+                    timeout_s=float(getattr(args, "health_wait_timeout", 120.0)),
+                    poll_s=float(getattr(args, "health_wait_poll", 2.0)))
+            except GateRefused as exc:
+                recreate_failures.append(str(exc))
+                report.setdefault("applied", []).append(
+                    {"service": name, "action": "dependency_unhealthy",
+                     "error": str(exc)})
+                break
+            if waited:
+                report.setdefault("dependency_waits", []).append(
+                    {"service": name, "waited_for": waited})
             switch = {"service": name, "container": cname, "action": action,
                       "bak": None, "hash": rec["container_hash"], "rc": None,
                       "new_image_id": image_id, "started_at": utcnow()}
@@ -2342,10 +2418,20 @@ def resume_active_run(args, conn, state, lock, spec):
         except UnknownObservation as exc:
             recreate_failures.append(f"{name} inspect UNKNOWN: {exc}")
             break
+        same_hash = cur is not None and (
+            (cur.get("labels") or {}).get("bridge.deploy.spec_hash") == rec["container_hash"])
+        if same_hash and cur.get("image_id") == image_id and cur.get("running"):
+            continue
+        # Starting/recreating/creating this service: honour service_healthy.
+        try:
+            wait_for_healthy_dependencies(
+                name, rec, spec, docker_health_probe(docker),
+                timeout_s=float(getattr(args, "health_wait_timeout", 120.0)),
+                poll_s=float(getattr(args, "health_wait_poll", 2.0)))
+        except GateRefused as exc:
+            recreate_failures.append(str(exc))
+            break
         if cur is not None:
-            same_hash = (cur.get("labels") or {}).get("bridge.deploy.spec_hash") == rec["container_hash"]
-            if same_hash and cur.get("image_id") == image_id and cur.get("running"):
-                continue
             if same_hash and cur.get("image_id") == image_id and not cur.get("running"):
                 pstart = docker.run(["start", cname], timeout=120)
                 phase_note.append({"service": name, "action": "start", "rc": pstart.returncode})
@@ -2609,6 +2695,8 @@ DEFAULTS = {
     "pull_retries": 26,
     "pull_interval": 60,
     "grace_seconds": 15,
+    "health_wait_timeout": float(os.environ.get("BRIDGE_DEPLOY_HEALTH_WAIT_TIMEOUT_S", "120")),
+    "health_wait_poll": float(os.environ.get("BRIDGE_DEPLOY_HEALTH_WAIT_POLL_S", "2")),
     "lock_ttl": 3600,
     "broker_port": 18996,
     "relay_port": 18881,
@@ -2653,6 +2741,8 @@ def add_common(p):
     opt("--pull-retries", type=int)
     opt("--pull-interval", type=float)
     opt("--grace-seconds", type=float)
+    opt("--health-wait-timeout", type=float)
+    opt("--health-wait-poll", type=float)
     opt("--lock-ttl", type=int)
     opt("--broker-port", type=int)
     opt("--relay-port", type=int)
