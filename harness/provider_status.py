@@ -280,6 +280,14 @@ def normalize_backend(raw: Any, *, now: float | None = None) -> dict[str, Any] |
     migration_gate = _bool_or_none(raw.get("migration_gate"))
     if migration_gate is not None:
         out["migration_gate"] = migration_gate
+    # COLAB-REPLENISH-R8: colab 归属字段（active/creating/failed/lost 按 colab 归属）。
+    for key in ("colab", "colab_account", "colab_attribution", "account"):
+        if key in raw and raw.get(key) is not None:
+            out["colab_attribution"] = str(raw.get(key))
+            break
+    state = str(raw.get("state") or raw.get("status") or "").strip().lower()
+    if state in ("active", "creating", "failed", "lost"):
+        out["colab_state"] = state
     # 可选扩展：executor 遥测快照（bridge 忽略未知字段；这里保留归一化
     # 形态，缺失值恒为 null，不把缺失伪造成 0）。
     telemetry_raw = raw.get("telemetry")
