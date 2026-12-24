@@ -44,6 +44,7 @@ ls-remote beta/main (删后):
 - 删除方式: 逐支执行 `git push origin --delete <branch>`（经 broker 远端；未使用 force、未绕行、未调用管理员旁路）。
 - 真删结果: **130 / 130 成功（rc=0）**；broker 403 次数: **0**（无 403 错误原文需记录）。
 - 删除后远端分支总数: **361** (`git ls-remote --heads origin | wc -l`)；删前 491 − 真删 130 = 361。
+- 注: 上述 361 为清理完成、本报告分支推送前的删后支数；本报告分支 `fix/branch-delete-verify-20261224` 推送后最终远端为 **362**（361 保留 + 1 本报告分支）。
 - 删后复核: 130 个已删分支在 `ls-remote --heads origin` 中仍出现数 = **0**；359 个未合分支 + 2 个 protected 缺失数 = **0**；新增分支数 = **0**；beta/main 头未变。
 - 单支删除日志: `/tmp/branch_delete_log_20261224.tsv`（全量 130 行 rc=0）；完整删除清单见附录 A。
 
