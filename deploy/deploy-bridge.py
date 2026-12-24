@@ -344,12 +344,68 @@ def execute_deploy(plan: dict, args) -> int:
     env["BRIDGE_VERSION"] = plan["image_tag"]
     base = ["docker", "compose", "-f", plan["compose"], "--env-file", str(env_path)]
     for svc in plan["services"]:
-        rc = run_cmd(base + ["up", "-d", "--no-deps", svc["service"]], env=env, cwd=repo_root)
+        rc = run_cmd(base + ["up", "-d", "--no-deps", "--force-recreate", svc["service"]], env=env, cwd=repo_root)
         if rc != 0:
             print(f"ERROR: service {svc['service']} failed rc={rc}; rollback point: {rollback_path}", file=sys.stderr)
             return 1
+    if any(svc["service"] == "dash" for svc in plan["services"]):
+        problems = verify_dash_container()
+        if problems:
+            for prob in problems:
+                print(f"ERROR: post-deploy dash guard: {prob}", file=sys.stderr)
+            print(f"ERROR: deploy NOT complete; dash config stale, rollback point: {rollback_path}", file=sys.stderr)
+            return 1
     print(f"deploy complete: {plan['image_ref']} ({len(plan['services'])} services)", file=sys.stderr)
     return 0
+
+
+DASH_DB_ENV = [
+    "BRIDGE_DASH_DB_READ_ENABLE",
+    "BRIDGE_DASH_DB_READ_DISABLED",
+    "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
+    "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW",
+    "BRIDGE_DASH_DB_READ_MARKER",
+]
+DASH_PROVIDER_MOUNT = "/home/bridge/.local/state/colab-lab/provider-status"
+
+
+def verify_dash_runtime(inspect_doc) -> list:
+    """Post-deploy guard: dash container must carry dash-db env + provider mount.
+
+    Two production deploys (2026-12-25) switched image only and kept stale
+    container config (no BRIDGE_DASH_DB_*, no provider-status mount, no
+    shadow ledger). Fail the deploy loudly instead of reporting complete.
+    """
+    problems = []
+    if not inspect_doc:
+        return ["dash inspect empty"]
+    doc = inspect_doc[0] if isinstance(inspect_doc, list) else inspect_doc
+    env = {}
+    for item in (doc.get("Config") or {}).get("Env") or []:
+        if "=" in item:
+            k, v = item.split("=", 1)
+            env[k] = v
+    for k in DASH_DB_ENV:
+        if k not in env:
+            problems.append(f"dash env missing {k}")
+    mounts = doc.get("Mounts") or []
+    if not any(m.get("Destination") == DASH_PROVIDER_MOUNT and not m.get("RW", True) for m in mounts):
+        problems.append(f"dash provider-status ro mount missing {DASH_PROVIDER_MOUNT}")
+    return problems
+
+
+def verify_dash_container(container: str = "bridge-dash") -> list:
+    try:
+        out = subprocess.run(["docker", "inspect", container],
+                             capture_output=True, text=True, timeout=60)
+    except Exception as exc:
+        return [f"dash inspect failed: {exc}"]
+    if out.returncode != 0:
+        return [f"dash inspect rc={out.returncode}"]
+    try:
+        return verify_dash_runtime(json.loads(out.stdout))
+    except Exception as exc:
+        return [f"dash inspect invalid JSON: {exc}"]
 
 
 def execute_rollback(plan: dict) -> int:
