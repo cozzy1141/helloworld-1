@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -160,6 +161,26 @@ type DoctorOptions struct {
 	GitConfig func(key string) ([]string, error)
 	// HTTPGet does the broker probe. nil uses a short-timeout client.
 	HTTPGet func(string) (*http.Response, error)
+
+	// Expect* assert where this session believes it is. When any is set,
+	// doctor adds a fatal "grant-binding" check: the capability's self DTO
+	// (GET /v1/capability/self) must be consistent with the expectation
+	// (CheckGrantBinding), so a grant bound to another repo/folder fails
+	// here instead of at push time. All unset = no check (back-compat).
+	ExpectRepo     string
+	ExpectWorkdir  string
+	ExpectFolderID int
+	ExpectEntry    string
+	ExpectOp       string
+	ExpectRef      string
+	// SelfFetch supplies the self DTO for the grant-binding check. nil
+	// fetches it from BRIDGE_CRED_URL with BRIDGE_CRED_TOKEN.
+	SelfFetch func() (CapabilitySelf, error)
+}
+
+func (o DoctorOptions) expectGrantBinding() bool {
+	return o.ExpectRepo != "" || o.ExpectWorkdir != "" || o.ExpectFolderID != 0 ||
+		o.ExpectEntry != "" || o.ExpectOp != "" || o.ExpectRef != ""
 }
 
 func (o DoctorOptions) getenv(k string) string {
@@ -480,6 +501,11 @@ func Doctor(opts DoctorOptions) DoctorReport {
 		rep.Checks = append(rep.Checks, probeBroker(opts, u))
 	} else {
 		rep.Checks = append(rep.Checks, DoctorCheck{Name: "broker", OK: false, Detail: "no BRIDGE_CRED_URL"})
+	}
+
+	// 7. Grant binding vs expectation (only when the caller asserted one).
+	if opts.expectGrantBinding() {
+		rep.Checks = append(rep.Checks, grantBindingCheck(opts))
 	}
 
 	rep.Ready = true
@@ -809,7 +835,16 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 		capOnly    bool
 		skipBroke  bool
 		reqVer     string
+		expRepo    string
+		expWorkdir string
+		expFolder  int
+		expEntry   string
+		expOp      string
+		expRef     string
 	)
+	// Dispatch-injected expectation (ExpectEnv) is the default; explicit
+	// -expect-* flags override it coordinate by coordinate.
+	expRepo, expWorkdir, expFolder, _ = expectFromEnv(getenv)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch a {
@@ -830,6 +865,38 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 			}
 			i++
 			reqVer = args[i]
+		case "-expect-repo", "--expect-repo", "-expect-workdir", "--expect-workdir",
+			"-expect-entry", "--expect-entry", "-expect-op", "--expect-op",
+			"-expect-ref", "--expect-ref":
+			if i+1 >= len(args) {
+				fmt.Fprintf(stderr, "cred doctor: %s needs a value\n", a)
+				return 2
+			}
+			i++
+			switch strings.TrimLeft(a, "-") {
+			case "expect-repo":
+				expRepo = args[i]
+			case "expect-workdir":
+				expWorkdir = args[i]
+			case "expect-entry":
+				expEntry = args[i]
+			case "expect-op":
+				expOp = args[i]
+			case "expect-ref":
+				expRef = args[i]
+			}
+		case "-expect-folder", "--expect-folder":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "cred doctor: -expect-folder needs a value")
+				return 2
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n <= 0 {
+				fmt.Fprintf(stderr, "cred doctor: -expect-folder %q is not a positive folder id\n", args[i])
+				return 2
+			}
+			expFolder = n
 		case "-h", "--help":
 			fmt.Fprint(stdout, doctorUsage)
 			return 0
@@ -844,12 +911,24 @@ func RunDoctor(args []string, version string, getenv func(string) string, stdout
 			capOnly = true
 		}
 	}
+	if expWorkdir != "" {
+		// Auto-inject folder from workdir; contradicting coordinates are
+		// a usage error, named, never silently overridden.
+		want, err := ExpectFromDispatch(expWorkdir, expFolder, expRepo)
+		if err != nil {
+			fmt.Fprintf(stderr, "cred doctor: %v\n", err)
+			return 2
+		}
+		expFolder = want.FolderID
+	}
 	rep := Doctor(DoctorOptions{
 		Version: version, RequireVersion: reqVer,
 		CapabilityOnly: capOnly, Strict: strict,
 		RequireCapability: requireCap || strict,
 		SkipBroker:        skipBroke, Getenv: getenv,
 		ReadFile: os.ReadFile, Stat: os.Stat,
+		ExpectRepo: expRepo, ExpectWorkdir: expWorkdir, ExpectFolderID: expFolder,
+		ExpectEntry: expEntry, ExpectOp: expOp, ExpectRef: expRef,
 	})
 	if asJSON {
 		enc := json.NewEncoder(stdout)
@@ -888,7 +967,11 @@ func orDash(s string) string {
 	return s
 }
 
-const doctorUsage = `usage: bridge cred doctor [-json] [-strict] [-require-capability] [-capability-only] [-no-broker] [-require-version V]
+const doctorUsage = `usage: bridge cred doctor [-json] [-strict] [-require-capability] [-capability-only] [-no-broker] [-require-version V] [-expect-repo R] [-expect-workdir D] [-expect-folder N] [-expect-entry E] [-expect-op OP] [-expect-ref REF]
+
+  -expect-* assert the grant binding (repo/folder/workdir); defaults come
+  from dispatch-injected BRIDGE_EXPECT_* env, folder auto-derives
+  from workdir, contradicting coordinates are a usage error.
 
   Reports whether this lane can do capability-only git right now:
   the seven BRIDGE_CRED_* keys, the credential helper + lease tools,
