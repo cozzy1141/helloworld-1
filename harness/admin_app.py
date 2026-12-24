@@ -516,6 +516,10 @@ class App:
         # 不会因为升级后台就自动烧 Colab 配额。
         self.ensure_leases = [s.strip() for s in (ensure_leases or []) if s.strip()]
         self.ensure_interval_s = max(5.0, float(ensure_interval_s))
+        #: public-release bootstrap 退避计数（确定性失败后 ensure 不立即重建）。
+        self._bootstrap_backoff: dict[str, int] = {}
+        self._bootstrap_backoff_total: int = 0
+        self._bootstrap_backoff_version: str = ""
         # rotation.json enabled=false 期间的抑制状态：只在进入/退出暂停时各记
         # 一条日志，避免每个 tick 刷屏；恢复时把累计计数带出来。
         self._ensure_paused = False
@@ -858,6 +862,7 @@ class App:
                 "bridge_bin": bool(self.bridge_bin),
                 "bridge_sha256": self.bridge_sha256,
                 "bridge_url_configured": bool(self.bridge_url),
+                "bootstrap_backoff_count": self.bootstrap_backoff_count(),
             },
         }
 
@@ -938,7 +943,64 @@ class App:
                 if fresh and len(fresh) >= 24:
                     self.relay_token = fresh
                     self.leases.relay_token = fresh
+            # public-release bootstrap 退避：同 version 确定性失败后不立即重建。
+            if self._bootstrap_backoff:
+                return None, False
             return self.leases.ensure(account, ttl_s=ttl_s, async_=True)
+
+    # —— public-release bootstrap 退避 (E2) ——
+    def record_bootstrap_failure(
+        self,
+        version: str | None = None,
+        error_code: str | None = None,
+        *,
+        deterministic: bool | None = None,
+    ) -> int:
+        ver = str(version or self._bootstrap_backoff_version or "").strip()
+        if not ver:
+            ver = "unknown"
+        if deterministic is None:
+            deterministic = str(error_code or "") in (
+                "bootstrap_download_http_404",
+                "bootstrap_sha_mismatch",
+            )
+        if deterministic:
+            self._bootstrap_backoff[ver] = self._bootstrap_backoff.get(ver, 0) + 1
+            self._bootstrap_backoff_total += 1
+            self._bootstrap_backoff_version = ver
+            try:
+                self.leases.record_bootstrap_failure(ver, error_code, deterministic=True)
+            except Exception:
+                pass
+        return self._bootstrap_backoff.get(ver, 0)
+
+    def bootstrap_backoff_count(self, version: str | None = None) -> int:
+        if version is None:
+            return int(self._bootstrap_backoff_total)
+        return int(self._bootstrap_backoff.get(str(version).strip(), 0))
+
+    @property
+    def bootstrap_backoff_total(self) -> int:
+        return int(self._bootstrap_backoff_total)
+
+    def clear_bootstrap_backoff(self, version: str | None = None) -> None:
+        if version is None:
+            self._bootstrap_backoff.clear()
+            self._bootstrap_backoff_total = 0
+            self._bootstrap_backoff_version = ""
+        else:
+            ver = str(version).strip()
+            cnt = self._bootstrap_backoff.pop(ver, 0)
+            self._bootstrap_backoff_total = max(0, self._bootstrap_backoff_total - cnt)
+            if self._bootstrap_backoff_version == ver:
+                self._bootstrap_backoff_version = ""
+        try:
+            self.leases.clear_bootstrap_backoff(version)
+        except Exception:
+            pass
+
+    def on_bootstrap_version_change(self, new_version: str | None) -> None:
+        self.clear_bootstrap_backoff()
 
     # —— 租约池区（kaggle / modelscope / survival）——
 
