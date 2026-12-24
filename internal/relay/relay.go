@@ -12,6 +12,7 @@
 package relay
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2529,10 +2530,14 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	}
 	defer st.Close()
 
+	// stream kind 分账：读首包请求头分类，已读字节原样回放进上行。
+	head, kind := peekStreamHead(conn)
+
 	// 数据面编解码：on+已协商才真正压缩；shadow 只估算不改线；其余
 	// （含 flag=off）只计数。每种包装都保留 net.Conn 语义与 CloseWrite。
 	var stream net.Conn = st
 	s.wire.streams.Add(1)
+	s.wire.noteKindStream(kind)
 	switch {
 	case s.wire.mode == ZstdOn && ag.zstd:
 		s.wire.zstdStreams.Add(1)
@@ -2551,8 +2556,10 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 		defer close(upDone)
 		// control 面增量计数：整连接结束才 Add 会让 WireStats 在连接
 		// 存活期（及刚结束的竞态窗）少报 control_in，keeper 双快照与
-		// 验收 face 对账都会读到 0/滞后值。
-		_, _ = s.copyBuf(stream, &countingReader{r: conn, n: &s.wire.controlIn})
+		// 验收 face 对账都会读到 0/滞后值。kind 分账同走增量（extra），
+		// 保 Σkind.in==control_in 在存活期快照亦成立；head 为分类已读
+		// 首包，原样回放进上行且只计一次。
+		_, _ = s.copyBuf(stream, &countingReader{r: io.MultiReader(bytes.NewReader(head), conn), n: &s.wire.controlIn, extra: &s.wire.kinds[kindIndex(kind)].in})
 		_ = closeWriteConn(stream)
 	}()
 
@@ -2561,7 +2568,7 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	if ds, ok := stream.(interface{ DecodeErrors() uint64 }); ok {
 		decErrBefore = ds.DecodeErrors()
 	}
-	n, _ := s.copyBuf(&countingWriter{w: conn, n: &s.wire.controlOut}, stream)
+	n, _ := s.copyBuf(&countingWriter{w: conn, n: &s.wire.controlOut, extra: &s.wire.kinds[kindIndex(kind)].out}, stream)
 	if ds, ok := stream.(interface{ DecodeErrors() uint64 }); ok {
 		if after := ds.DecodeErrors(); after > decErrBefore {
 			// fail-open 已经保住字节与隧道；这里只告警，绝不主动断开。

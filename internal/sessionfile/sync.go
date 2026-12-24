@@ -18,10 +18,19 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/blobcaswire"
 	"github.com/stickland1101/bridge/internal/transcriptz"
 )
+
+// DefaultFullPullInterval 是不支持 offset 的旧执行端全量 fallback 的默认
+// 降频间隔。来源：2026-12-24 流量去重（relay payload 构成调查）——20s
+// 同步周期下每轮 ReadAll 整份 JSONL（且 client 侧经父目录 tar，实际更大），
+// MB 级转录即数 MiB/min 纯重复。5min 把该面压到 1/15，代价是旧执行端
+// 转录副本最长滞后 5min；env BRIDGE_TRANSCRIPT_FULL_PULL_INTERVAL 可调
+// （0=关降频逃生），复审触发：旧执行端全部升级到 /v1/fs/file 后删除本路径。
+const DefaultFullPullInterval = 5 * time.Minute
 
 // RemoteReader 是增量拉取远端会话文件所需的最小接口。
 //
@@ -36,10 +45,17 @@ type RemoteReader interface {
 type PullResult struct {
 	Action   MergeAction // 本次合并结论（no_new 时为空）
 	Lines    int         // 合并后本地的总行数
-	NewBytes int         // 本次实际从远端新增传输的字节数
+	NewBytes int         // 本次新增内容字节数（fallback 全量时只计尾部新增）
 	Wrote    bool        // 是否写回本地会话仓
 	Offset   int64       // 同步后远端偏移（下一轮从这里继续）
 	Cursor   Cursor      // 同步后的远端内容指纹
+
+	// 以下为全量 fallback 机器行字段（supported 增量路径全零值）：
+	Fallback        bool   // 本轮走不支持 offset 的全量 fallback
+	FallbackSkipped bool   // 降频窗口内跳过全量拉（零传输）
+	FallbackSkips   int    // 本窗口内累计跳过轮数（全量拉时带出后清零）
+	FullBytes       int    // 本轮全量拉实际传输字节（跳过/增量为 0）
+	FallbackHash    string // 最近一次全量内容的 cursor hash
 }
 
 // Puller 是单个会话文件的增量同步游标。
@@ -70,8 +86,18 @@ type Puller struct {
 	// p.remote 始终保留未抽取原文，offset 语义不变。
 	BlobCAS *blobcaswire.Wire
 
+	// FullPullInterval 限制不支持 offset 时全量 fallback 的频率：
+	// 0=DefaultFullPullInterval，<0=不降频（逃生开关）。
+	FullPullInterval time.Duration
+	// Now 可注入时钟（测试）；nil=time.Now。
+	Now func() time.Time
+
 	off    int64
 	remote []byte
+
+	lastFullAt    time.Time
+	lastFullHash  string
+	fallbackSkips int
 
 	store       *transcriptz.Log
 	proc        *transcriptz.Processor
@@ -203,6 +229,24 @@ func (p *Puller) Close() error {
 func (p *Puller) Reset() {
 	p.off = 0
 	p.remote = nil
+	// 换租约/新文件：fallback 降频与 hash 一并清，下一轮立即允许全量拉。
+	p.lastFullAt = time.Time{}
+	p.lastFullHash = ""
+	p.fallbackSkips = 0
+}
+
+func (p *Puller) now() time.Time {
+	if p.Now != nil {
+		return p.Now()
+	}
+	return time.Now()
+}
+
+func (p *Puller) fullPullInterval() time.Duration {
+	if p.FullPullInterval == 0 {
+		return DefaultFullPullInterval
+	}
+	return p.FullPullInterval
 }
 
 // Offset 返回当前远端偏移（已同步到的字节数）。
@@ -239,7 +283,7 @@ func (p *Puller) Pull(ctx context.Context, rr RemoteReader, remotePath string) (
 		return res, err
 	}
 
-	chunk, err := p.readNew(ctx, rr, remotePath)
+	chunk, err := p.readNew(ctx, rr, remotePath, &res)
 	if err != nil {
 		return res, err
 	}
@@ -345,7 +389,11 @@ func (p *Puller) appendStore(chunk []byte) error {
 	return p.writeSource()
 }
 
-func (p *Puller) readNew(ctx context.Context, rr RemoteReader, remotePath string) ([]byte, error) {
+// readNew 取本轮新增字节。增量端点可用时只传 offset 后尾部；不支持
+// offset 的旧执行端禁止每周期全量 fallback：降频窗口内零传输跳过，
+// 窗口后全量拉一次但只把新增尾部作为 chunk（hash 未变零新增，内容
+// 分叉才整份替换游标）。机器行字段写入 res 供调用方落日志。
+func (p *Puller) readNew(ctx context.Context, rr RemoteReader, remotePath string, res *PullResult) ([]byte, error) {
 	if rr == nil {
 		return nil, fmt.Errorf("sessionfile: nil RemoteReader")
 	}
@@ -353,17 +401,39 @@ func (p *Puller) readNew(ctx context.Context, rr RemoteReader, remotePath string
 	if err != nil {
 		return nil, err
 	}
-	if !supported {
-		// 旧执行端没有单文件端点：整份拉，游标归零后按整份内容继续增量。
-		all, rerr := rr.ReadAll(ctx, remotePath)
-		if rerr != nil {
-			return nil, rerr
-		}
-		p.off = 0
-		p.remote = nil
-		return all, nil
+	if supported {
+		return data, nil
 	}
-	return data, nil
+	res.Fallback = true
+	now := p.now()
+	if iv := p.fullPullInterval(); iv > 0 && !p.lastFullAt.IsZero() && now.Sub(p.lastFullAt) < iv {
+		p.fallbackSkips++
+		res.FallbackSkipped = true
+		res.FallbackSkips = p.fallbackSkips
+		res.FallbackHash = p.lastFullHash
+		return nil, nil
+	}
+	all, rerr := rr.ReadAll(ctx, remotePath)
+	if rerr != nil {
+		return nil, rerr
+	}
+	p.lastFullAt = now
+	hash := ComputeCursor(all).Hash
+	res.FullBytes = len(all)
+	res.FallbackHash = hash
+	res.FallbackSkips = p.fallbackSkips
+	p.fallbackSkips = 0
+	if hash == p.lastFullHash && len(all) == len(p.remote) {
+		return nil, nil // 内容未变：零新增、不重写
+	}
+	p.lastFullHash = hash
+	if len(p.remote) > 0 && bytes.HasPrefix(all, p.remote) {
+		return all[len(p.remote):], nil // 只消费新增尾部，游标不归零
+	}
+	// 首拉或内容分叉/回缩：整份作为 chunk，游标归零后由 Pull 推进。
+	p.off = 0
+	p.remote = nil
+	return all, nil
 }
 
 func (p *Puller) merge(local []byte, res PullResult) (PullResult, error) {

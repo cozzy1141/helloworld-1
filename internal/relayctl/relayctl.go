@@ -169,6 +169,15 @@ type WireStats struct {
 	ShadowCompressedOut      uint64 `json:"shadow_compressed_out"`
 	SkippedAlreadyCompressed uint64 `json:"skipped_already_compressed"`
 	ZstdStreams              uint64 `json:"zstd_streams"`
+	// ByKind 与 relay.WireStats.ByKind 同形：control 面按 stream kind 分账。
+	ByKind map[string]KindStats `json:"by_kind,omitempty"`
+}
+
+// KindStats 与 relay.KindStats 同形（单 kind 累计 streams/in/out）。
+type KindStats struct {
+	Streams uint64 `json:"streams"`
+	In      uint64 `json:"in"`
+	Out     uint64 `json:"out"`
 }
 
 // ByteFaces returns the byte counters as a face map. Frames, errors, and
@@ -178,13 +187,22 @@ func (w *WireStats) ByteFaces() map[string]uint64 {
 	if w == nil {
 		return nil
 	}
-	return map[string]uint64{
+	faces := map[string]uint64{
 		"control_in": w.ControlIn, "control_out": w.ControlOut,
 		"tunnel_in": w.TunnelIn, "tunnel_out": w.TunnelOut,
 		"payload_in": w.PayloadIn, "payload_out": w.PayloadOut,
 		"shadow_compressed_in":  w.ShadowCompressedIn,
 		"shadow_compressed_out": w.ShadowCompressedOut,
 	}
+	// kind 分账进同一结算面：kind_<kind>_in/out（连字符转下划线合
+	// bridgedb face 名规则）。注意 kind 面是 control 面的子账，汇总时
+	// 不得与 control_in/out 相加（双计）。
+	for kind, ks := range w.ByKind {
+		name := "kind_" + strings.ReplaceAll(kind, "-", "_")
+		faces[name+"_in"] = ks.In
+		faces[name+"_out"] = ks.Out
+	}
+	return faces
 }
 
 // HotReloadStatus 是 relay 进程上报的动态后端热加载计数。

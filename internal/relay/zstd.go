@@ -115,6 +115,10 @@ type WireStats struct {
 	ShadowCompressedOut      uint64 `json:"shadow_compressed_out"`
 	SkippedAlreadyCompressed uint64 `json:"skipped_already_compressed"`
 	ZstdStreams              uint64 `json:"zstd_streams"`
+	// ByKind 是 control 面字节按 stream kind 的分账（见 kind.go）：
+	// 各 kind in/out 之和 == ControlIn/ControlOut，streams 之和 == Streams。
+	// 只出现已观测到的 kind；缺失=未观测，不是 0。
+	ByKind map[string]KindStats `json:"by_kind,omitempty"`
 }
 
 type wireCounters struct {
@@ -124,6 +128,37 @@ type wireCounters struct {
 	controlOut  atomic.Uint64
 	streams     atomic.Uint64
 	zstdStreams atomic.Uint64
+	kinds       [7]kindCounters // 下标见 streamKinds
+}
+
+func (w *wireCounters) noteKindStream(kind string) {
+	w.kinds[kindIndex(kind)].streams.Add(1)
+}
+
+func (w *wireCounters) addKindIn(kind string, n uint64) {
+	w.kinds[kindIndex(kind)].in.Add(n)
+}
+
+func (w *wireCounters) addKindOut(kind string, n uint64) {
+	w.kinds[kindIndex(kind)].out.Add(n)
+}
+
+func (w *wireCounters) byKindSnapshot() map[string]KindStats {
+	out := map[string]KindStats{}
+	for i, k := range streamKinds {
+		ks := KindStats{
+			Streams: w.kinds[i].streams.Load(),
+			In:      w.kinds[i].in.Load(),
+			Out:     w.kinds[i].out.Load(),
+		}
+		if ks.Streams > 0 {
+			out[k] = ks
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func newWireCounters(mode ZstdMode) *wireCounters {
@@ -158,6 +193,7 @@ func (w *wireCounters) snapshot() WireStats {
 		ShadowCompressedOut:      cs.ShadowOut,
 		SkippedAlreadyCompressed: cs.SkippedAlreadyCompressed,
 		ZstdStreams:              w.zstdStreams.Load(),
+		ByKind:                   w.byKindSnapshot(),
 	}
 }
 
@@ -169,12 +205,17 @@ func (s *Server) WireStats() WireStats { return s.wire.snapshot() }
 type countingReader struct {
 	r io.Reader
 	n *atomic.Uint64
+	// extra 为可选第二账（kind 分账），与 n 同步增量。
+	extra *atomic.Uint64
 }
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	if n > 0 {
 		c.n.Add(uint64(n))
+		if c.extra != nil {
+			c.extra.Add(uint64(n))
+		}
 	}
 	return n, err
 }
@@ -182,12 +223,16 @@ func (c *countingReader) Read(p []byte) (int, error) {
 type countingWriter struct {
 	w io.Writer
 	n *atomic.Uint64
+	extra *atomic.Uint64
 }
 
 func (c *countingWriter) Write(p []byte) (int, error) {
 	n, err := c.w.Write(p)
 	if n > 0 {
 		c.n.Add(uint64(n))
+		if c.extra != nil {
+			c.extra.Add(uint64(n))
+		}
 	}
 	return n, err
 }
