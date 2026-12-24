@@ -122,6 +122,7 @@ $SUDO docker run -d --name bridge-dash \
   -e BRIDGE_DASH_DB_READ_MARKER="${BRIDGE_DASH_DB_READ_MARKER:-/home/bridge/.local/state/bridge/dash-db-read-applied.json}" \
   -e CODEG_ACP_TRANSCRIPTS="${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}" \
   -v /home/collin/.local/share/codeg/acp-transcripts:/home/bridge/.local/share/codeg/acp-transcripts:ro \
+  -v /home/collin/.local/state/colab-lab/provider-status:/home/bridge/.local/state/colab-lab/provider-status:ro \
   -v /etc/os-release:/host-os-release:ro \
   -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
   -v /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge \

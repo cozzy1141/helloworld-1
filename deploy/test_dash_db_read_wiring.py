@@ -109,6 +109,21 @@ class TestDashDBReadWiring(unittest.TestCase):
         self.assertIn(CONTAINER_MARKER, text)
         self.assertIn('-e BRIDGE_DASH_DB_READ_ENABLE="${BRIDGE_DASH_DB_READ_ENABLE:-0}"', text)
 
+    def test_provider_status_mount_all_surfaces(self) -> None:
+        # §2.1: health facts live in colab-lab provider-status; without the ro
+        # mount the container view misses them and diff stays UNKNOWN/FAIL.
+        mount = ("/home/collin/.local/state/colab-lab/provider-status:"
+                 "/home/bridge/.local/state/colab-lab/provider-status:ro")
+        self.assertIn(mount, COMPOSE.read_text(encoding="utf-8"),
+                      "compose dash missing provider-status ro mount")
+        spec = json.loads(SPEC.read_text(encoding="utf-8"))
+        vols = ((spec.get("services") or {}).get("dash") or {}).get(
+            "definition", {}).get("volumes") or []
+        self.assertIn(mount, vols,
+                      "containers.spec.json dash missing provider-status ro mount")
+        self.assertIn(f"-v {mount}", RUN_DOCKER.read_text(encoding="utf-8"),
+                      "run-control-docker.sh missing provider-status ro mount")
+
     def test_env_example_documents_evidence_envs(self) -> None:
         text = ENV_EXAMPLE.read_text(encoding="utf-8")
         for name in ENVS:
