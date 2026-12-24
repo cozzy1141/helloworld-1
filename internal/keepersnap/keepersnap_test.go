@@ -204,7 +204,7 @@ func TestCollectInboxMalformedAndTranscriptsCap(t *testing.T) {
 	// 单文件转录根也应可统计。
 	trFile := filepath.Join(root, "one.jsonl")
 	writeTestFile(t, trFile, make([]byte, 42), 0o600)
-	tr, trErrs := collectTranscripts(trFile)
+	tr, _, trErrs := collectTranscripts(trFile, 1700000800)
 	if len(trErrs) != 0 || tr.Bytes != 42 || tr.Files != 1 || tr.Mtime == 0 {
 		t.Fatalf("single-file transcripts = %+v errs=%v", tr, trErrs)
 	}
