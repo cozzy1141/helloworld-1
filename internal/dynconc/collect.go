@@ -26,6 +26,9 @@ type Collector struct {
 	LedgerPath      string
 	KeeperReadyPath string
 	LaneQueuePath   string
+	// Applier is the enforce-mode consumer. Nil in shadow; required when
+	// policy.Applied is true (RunTick fails loudly without it).
+	Applier SlotApplier
 	// Control-plane inputs (tests override them).
 	MeminfoPath string
 	LoadavgPath string

@@ -292,6 +292,11 @@ func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerT
 	}
 	defer db.Close()
 	col := &dynconc.Collector{DB: db, PlanPath: f.plan, LedgerPath: f.dispatchLedger}
+	closeApplier, err := dynconcWireApplier(ctx, db, col, f.legacyDB)
+	if err != nil {
+		return sum, fmt.Errorf("dynconc applier: %w", err)
+	}
+	defer closeApplier()
 	dec, _, _, err := dynconc.RunTick(ctx, db, col)
 	if err != nil {
 		return sum, fmt.Errorf("dynconc tick: %w", err)

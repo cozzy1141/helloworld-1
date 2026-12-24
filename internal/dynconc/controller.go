@@ -40,10 +40,13 @@ const (
 	ReasonAIMDDecrease    = "aimd_decrease"
 	ReasonBaselineRestore = "baseline_restore"
 	ReasonNoSignal        = "no_signal_hold"
+	ReasonApplied         = "applied_lanequeue_slots"
+	ReasonApplyFailed     = "apply_failed"
 )
 
-// Decide computes one shadow decision and the next cross-tick state. It is a
-// pure function: no I/O, no dispatch, no lane mutation.
+// Decide computes one decision and the next cross-tick state. It is a pure
+// function: no I/O, no dispatch, no lane mutation. In enforce mode RunTick
+// applies the decision to the consumer and only then marks Applied.
 func Decide(obs Observation, pol Policy, st State, nowMS int64) (Decision, State) {
 	pol = pol.Normalize()
 	if nowMS <= 0 {
@@ -181,10 +184,14 @@ func Decide(obs Observation, pol Policy, st State, nowMS int64) (Decision, State
 
 	modelPlan := modelSuggestions(obs.Inflight, pol)
 	summary := inputSummary(obs, pol, old, desired, clamped)
+	mode := "shadow"
+	if pol.Applied {
+		mode = "enforce"
+	}
 	dec := Decision{
 		TickID:         tickID(nowMS, summary),
 		AtMS:           nowMS,
-		Mode:           "shadow",
+		Mode:           mode,
 		OldTarget:      old,
 		Desired:        desired,
 		Clamped:        clamped,

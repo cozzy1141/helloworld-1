@@ -178,7 +178,10 @@ class FakeDocker:
         if not ref:
             return None
         iid = self._image_id(ref)
-        digest = "sha256:" + hashlib.sha256(str(ref).encode()).hexdigest()
+        if "@sha256:" in str(ref):
+            digest = "sha256:" + str(ref).split("@sha256:", 1)[1]
+        else:
+            digest = "sha256:" + hashlib.sha256(str(ref).encode()).hexdigest()
         return {"id": iid, "digest": digest, "repo_digests": [f"{ref}@{digest}"]}
 
     def run(self, args, timeout=600, input_text=None):
@@ -269,7 +272,9 @@ class FakeDocker:
             }
             self.images[iid] = {
                 "id": iid,
-                "digest": "sha256:" + hashlib.sha256(image_ref.encode()).hexdigest(),
+                "digest": ("sha256:" + image_ref.split("@sha256:", 1)[1]
+                           if "@sha256:" in image_ref else
+                           "sha256:" + hashlib.sha256(image_ref.encode()).hexdigest()),
                 "repo_digests": [],
             }
             return types.SimpleNamespace(returncode=0, stdout=cid, stderr="")
@@ -670,6 +675,166 @@ class PreconditionsTest(unittest.TestCase):
                 self.assertIsNone(claim)
 
 
+class ClaimFencingTest(unittest.TestCase):
+    """Auto-claim precondition B: claim CAS + epoch fencing (fail-first)."""
+
+    def test_claim_after_done_refused_payload_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            FakeDocker.reset()
+            spec = make_spec(tmp)
+            db = tmp / "bridge.db"
+            create_db(db)
+            sha = "9" * 40
+            done = {"sha": sha, "state": "DONE", "requested_at": da.utcnow(),
+                    "requested_by": "test", "run_id": "dep-old"}
+            conn = da.db_connect(str(db))
+            try:
+                da.db_idem_put(conn, da.READY_SCOPE, sha, done)
+            finally:
+                conn.close()
+            args = make_args(tmp, Path(spec["_path"]), sha=sha)
+            with mock.patch.object(da, "Docker", FakeDocker), \
+                    mock.patch.object(da, "check_gates", return_value=([], {"ok": True})):
+                report, rc = da.execute_deploy(args, spec, request_sha=sha)
+            self.assertEqual(rc, 1, report)
+            self.assertEqual(report["status"], "REFUSED")
+            conn = da.db_connect(str(db))
+            try:
+                self.assertEqual(
+                    da.db_idem_get(conn, da.READY_SCOPE, sha)["payload"], done,
+                    "terminal DONE payload must not be rewritten by a claim")
+            finally:
+                conn.close()
+
+    def test_stale_epoch_fenced_save_state_raises_lockbusy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "bridge.db"
+            create_db(db)
+            c1 = da.db_connect(str(db))
+            c2 = da.db_connect(str(db))
+            try:
+                s1 = da.load_state(c1)
+                lock1 = da.AgentLock(c1, ttl=60)
+                self.assertEqual(lock1.acquire(s1), 1)
+                # Lock expires / is stolen: a newer epoch takes over.
+                c1.execute("UPDATE advisory_locks SET expires_at=0")
+                s2 = da.load_state(c2)
+                lock2 = da.AgentLock(c2, ttl=60)
+                self.assertEqual(lock2.acquire(s2), 2)
+                s1["phase"] = "stale-writer"
+                with self.assertRaises(da.LockBusy):
+                    da.save_state(c1, s1, lock=lock1)
+                self.assertNotEqual(da.load_state(c2).get("phase"), "stale-writer")
+                lock2.release()
+            finally:
+                c1.close()
+                c2.close()
+
+    def test_double_connection_claim_exactly_one_wins(self) -> None:
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "bridge.db"
+            create_db(db)
+            sha = "8" * 40
+            conn = da.db_connect(str(db))
+            try:
+                da.db_idem_put(conn, da.READY_SCOPE, sha,
+                               {"sha": sha, "state": "DEPLOY_READY",
+                                "requested_at": da.utcnow(), "requested_by": "test"})
+            finally:
+                conn.close()
+            results = []
+
+            def claim(run_id):
+                c = da.db_connect(str(db))
+                try:
+                    results.append(da.claim_request(c, sha, run_id))
+                finally:
+                    c.close()
+
+            threads = [threading.Thread(target=claim, args=(f"dep-{i}",))
+                       for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+            wins = [p for p, _ in results if p is not None]
+            self.assertEqual(len(results), 2)
+            self.assertEqual(len(wins), 1, results)
+            self.assertEqual(wins[0]["state"], "CLAIMED")
+            self.assertIn("claim_epoch", wins[0])
+            conn = da.db_connect(str(db))
+            try:
+                stored = da.db_idem_get(conn, da.READY_SCOPE, sha)["payload"]
+                self.assertEqual(stored["run_id"], wins[0]["run_id"])
+            finally:
+                conn.close()
+
+    def test_resume_active_run_half_switched_no_recreate(self) -> None:
+        """Crash mid-switch: already-switched service is left alone."""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            FakeDocker.reset()
+            spec = make_spec(tmp, names=("cred-broker", "relay"))
+            db = tmp / "bridge.db"
+            create_db(db)
+            sha = "7" * 40
+            run_id = "dep-" + "7" * 12 + "-1-abcdef"
+            # cred-broker already switched to target before the crash.
+            FakeDocker.containers["bridge-cred-broker"] = {
+                "name": "bridge-cred-broker", "id": "cnt-new",
+                "image_id": "img-c2ca64b0decbf22c", "image_ref": "img:new",
+                "running": True, "status": "running", "restart_count": 0,
+                "started_at": "2026-12-24T00:00:00Z",
+                "labels": {"bridge.deploy.spec_hash":
+                           spec["services"]["cred-broker"]["container_hash"]},
+                "raw": {},
+            }
+            manifest = tmp / "acp-manifest.json"
+            manifest.write_text("{}", encoding="utf-8")
+            args = make_args(tmp, Path(spec["_path"]), sha=sha)
+            conn = da.db_connect(str(db))
+            try:
+                da.db_idem_put(conn, da.READY_SCOPE, sha,
+                               {"sha": sha, "state": "CLAIMED", "run_id": run_id})
+                state = da.load_state(conn)
+                state["active_run"] = {
+                    "run_id": run_id, "sha": sha, "phase": "deploying",
+                    "image_id": "img-c2ca64b0decbf22c", "image_ref": "img:new",
+                    "acp_manifest_path": str(manifest), "acp_binary_sha": "x",
+                    "desired": ["cred-broker", "relay"], "switches": [],
+                    "created": [], "previous_present": [],
+                    "previous_containers": {}, "previous_image_ids": [],
+                    "spec_snapshot": spec["_path"], "spec_hash": spec["_hash"],
+                    "db_backup": None,
+                }
+                lock = da.AgentLock(conn, ttl=60)
+                lock.acquire(state)
+                da.save_state(conn, state, lock=lock)
+                with mock.patch.object(da, "Docker", FakeDocker), \
+                        mock.patch.object(da, "probe_tcp_port",
+                                          return_value=(True, "")), \
+                        mock.patch.object(da, "check_db_opens",
+                                          return_value={"status": "PASS"}), \
+                        mock.patch.object(da, "check_acp_manifest",
+                                          return_value={"status": "PASS"}):
+                    result = da.resume_active_run(args, conn, state, lock, spec)
+                lock.release()
+                self.assertEqual(result["status"], "PASS", result)
+                argv = [e["argv"] for e in FakeDocker.logs]
+                self.assertFalse(
+                    any(a[:1] in (["stop"], ["rename"]) and
+                        "bridge-cred-broker" in a for a in argv),
+                    f"already-switched service must not be recreated: {argv}")
+                self.assertIn("bridge-relay", FakeDocker.containers)
+                self.assertIsNone(da.load_state(conn)["active_run"])
+                req = da.db_idem_get(conn, da.READY_SCOPE, sha)["payload"]
+                self.assertEqual(req["state"], "DONE")
+            finally:
+                conn.close()
+
+
 class Layer1AndRollbackTest(unittest.TestCase):
     def _pass_patches(self):
         return (
@@ -684,7 +849,7 @@ class Layer1AndRollbackTest(unittest.TestCase):
             FakeDocker.reset()
             spec = make_spec(tmp)
             args = make_args(tmp, Path(spec["_path"]))
-            image_id = "img-new"
+            image_id = "img-c2ca64b0decbf22c"
             expected = {spec["services"][n]["container_name"]: image_id for n in spec["default_order"]}
             digest_map = {image_id: "sha256:" + "1" * 64}
             for n in spec["default_order"]:
@@ -772,7 +937,7 @@ class Layer1AndRollbackTest(unittest.TestCase):
                     mock.patch.object(da, "run_acp_sync", side_effect=fake_sync), \
                     mock.patch.object(da, "run_acp_rollback", return_value=(0, "ok")), \
                     p_port, p_db, p_acp:
-                report, rc = da.execute_deploy(args, spec, request_sha="d" * 40)
+                report, rc = da.execute_deploy(args, spec, request_sha="d" * 40, force_manual_claim=True)
             self.assertEqual(rc, 0, report)
             self.assertEqual(report["status"], "PASS")
             self.assertEqual(report["layer1"]["status"], "PASS")
@@ -826,7 +991,7 @@ class Layer1AndRollbackTest(unittest.TestCase):
                     mock.patch.object(da, "run_acp_sync", side_effect=fake_sync), \
                     mock.patch.object(da, "run_acp_rollback", return_value=(0, "ok")), \
                     p_port, p_db, p_acp:
-                report, rc = da.execute_deploy(args, spec, request_sha="e" * 40)
+                report, rc = da.execute_deploy(args, spec, request_sha="e" * 40, force_manual_claim=True)
             self.assertEqual(rc, 1, report)
             self.assertEqual(report["status"], "ROLLED_BACK")
             self.assertTrue(old_snap.exists(), "rollback path must keep snapshots")
@@ -878,7 +1043,7 @@ class Layer1AndRollbackTest(unittest.TestCase):
                     mock.patch.object(da, "check_gates", return_value=([], {"ok": True})), \
                     mock.patch.object(da, "run_acp_sync", side_effect=fake_sync), \
                     mock.patch.object(da, "evaluate_layer1", return_value=unknown) as ev:
-                report, rc = da.execute_deploy(args, spec, request_sha="f" * 40)
+                report, rc = da.execute_deploy(args, spec, request_sha="f" * 40, force_manual_claim=True)
             self.assertEqual(rc, 2, report)
             self.assertEqual(report["status"], "UNKNOWN")
             self.assertFalse(report["rolled_back"])
@@ -914,7 +1079,7 @@ class Layer1AndRollbackTest(unittest.TestCase):
                     mock.patch.object(da, "check_gates", return_value=(["forced gate"], {"forced": True})), \
                     mock.patch.object(da, "run_acp_sync", side_effect=fake_sync), \
                     mock.patch.object(da, "evaluate_layer1", return_value=pass_layer):
-                report, rc = da.execute_deploy(args, spec, request_sha="1" * 40)
+                report, rc = da.execute_deploy(args, spec, request_sha="1" * 40, force_manual_claim=True)
             self.assertEqual(rc, 0, report)
             self.assertEqual(report["status"], "PASS")
             self.assertTrue(report["escape_hatch"]["used"])
@@ -1053,6 +1218,193 @@ else:
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
             self.assertEqual(len(list(snaps.iterdir())), 3)
             self.assertFalse(log.exists())
+
+
+class DigestPinTest(unittest.TestCase):
+    """Auto-claim A: expected_digest pinning (fail-first)."""
+
+    def _acp_patch(self, tmp):
+        manifest = tmp / "acp-manifest.json"
+        def fake_sync(args, image_ref, previous_image_id, run_id):
+            manifest.write_text(json.dumps({
+                "binary_sha256": "a" * 64,
+                "targets": [{"action": "updated", "target": "acp",
+                             "backup_path": "acp.bak"}]}), encoding="utf-8")
+            return {"path": str(manifest),
+                    "data": json.loads(manifest.read_text())}, {"rc": 0}, None
+        return fake_sync
+
+    def _run_deploy(self, tmp, spec, args, **kw):
+        p_port = mock.patch.object(da, "probe_tcp_port", return_value=(True, ""))
+        p_db = mock.patch.object(da, "check_db_opens", return_value={"status": "PASS"})
+        p_acp = mock.patch.object(da, "check_acp_manifest",
+                                  return_value={"status": "PASS"})
+        with mock.patch.object(da, "Docker", FakeDocker), \
+                mock.patch.object(da, "check_gates",
+                                  return_value=([], {"ok": True})), \
+                mock.patch.object(da, "run_acp_sync",
+                                  side_effect=self._acp_patch(tmp)), \
+                mock.patch.object(da, "run_acp_rollback",
+                                  return_value=(0, "ok")), \
+                p_port, p_db, p_acp:
+            return da.execute_deploy(args, spec, **kw)
+
+    def test_digest_mismatch_refuses_before_switch(self) -> None:
+        # Tag re-pushed / registry serves other digest: actual != expected
+        # must FAIL before any container switch.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            FakeDocker.reset()
+            spec = make_spec(tmp)
+            for n in spec["default_order"]:
+                seed_container(spec["services"][n]["container_name"])
+            create_db(tmp / "bridge.db")
+            sha = "2" * 40
+            expected = "sha256:" + "a" * 64
+            pinned_ref = f"ghcr.io/stickland1101/bridge-control@{expected}"
+            FakeDocker.images[pinned_ref] = {
+                "id": "img-repushed", "digest": "sha256:" + "b" * 64,
+                "repo_digests": [f"ghcr.io/stickland1101/bridge-control@sha256:{'b'*64}"]}
+            args = make_args(tmp, Path(spec["_path"]), sha=sha)
+            report, rc = self._run_deploy(
+                tmp, spec, args, request_sha=sha, force_manual_claim=True,
+                request_expected_digest=expected)
+            self.assertEqual(rc, 1, report)
+            self.assertEqual(report["status"], "FAILED", report)
+            self.assertEqual(report["stage"], "digest_mismatch", report)
+            pulls = [e["argv"] for e in FakeDocker.logs if e["argv"][0] == "pull"]
+            self.assertEqual(pulls, [["pull", pinned_ref]],
+                             "pull must use repo@digest, not mutable tag")
+            cmds = [e["argv"][0] for e in FakeDocker.logs]
+            for forbidden in ("stop", "rename", "run"):
+                self.assertNotIn(forbidden, cmds, "no switch on digest mismatch")
+            for n in spec["default_order"]:
+                cname = spec["services"][n]["container_name"]
+                self.assertEqual(FakeDocker.containers[cname]["image_id"], "img-old")
+                self.assertTrue(FakeDocker.containers[cname]["running"])
+
+    def test_request_rejects_invalid_expected_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            spec = make_spec(tmp)
+            create_db(tmp / "bridge.db")
+            for bad in ("sha256:xyz", "sha256:" + "a" * 63,
+                        "ghcr.io/other/repo@sha256:" + "a" * 64,
+                        "latest", "sha256:" + "g" * 64):
+                args = make_args(tmp, Path(spec["_path"]), sha="3" * 40)
+                args.requested_by = "test"
+                args.min_agent_version = None
+                args.expected_digest = bad
+                with mock.patch("sys.stdout"):
+                    rc = da.cmd_request(args)
+                self.assertEqual(rc, 1, bad)
+            conn = da.db_connect(str(tmp / "bridge.db"))
+            try:
+                self.assertIsNone(da.db_idem_get(conn, da.READY_SCOPE, "3" * 40),
+                                  "invalid digest must not write a request")
+            finally:
+                conn.close()
+            # Valid forms accepted + normalized to bare sha256:...
+            for raw in ("sha256:" + "c" * 64,
+                        "ghcr.io/stickland1101/bridge-control@sha256:" + "c" * 64):
+                sha = ("4" if raw.startswith("sha256") else "5") * 40
+                args = make_args(tmp, Path(spec["_path"]), sha=sha)
+                args.requested_by = "test"
+                args.min_agent_version = None
+                args.expected_digest = raw
+                with mock.patch("sys.stdout"):
+                    rc = da.cmd_request(args)
+                self.assertEqual(rc, 0, raw)
+                conn = da.db_connect(str(tmp / "bridge.db"))
+                try:
+                    payload = da.db_idem_get(conn, da.READY_SCOPE, sha)["payload"]
+                finally:
+                    conn.close()
+                self.assertEqual(payload["expected_digest"], "sha256:" + "c" * 64)
+
+    def test_no_expected_digest_legacy_path_warns(self) -> None:
+        # PASS_TO_PASS: no expected -> mutable-tag pull, deploy still PASS,
+        # warning field recorded.
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            FakeDocker.reset()
+            spec = make_spec(tmp)
+            create_db(tmp / "bridge.db")
+            sha = "6" * 40
+            args = make_args(tmp, Path(spec["_path"]), sha=sha)
+            report, rc = self._run_deploy(tmp, spec, args, request_sha=sha,
+                                          force_manual_claim=True)
+            self.assertEqual(rc, 0, report)
+            self.assertEqual(report["status"], "PASS", report)
+            pulls = [e["argv"] for e in FakeDocker.logs if e["argv"][0] == "pull"]
+            self.assertEqual(pulls, [["pull",
+                                      "ghcr.io/stickland1101/bridge-control:sha-6666666"]])
+            self.assertIn("warning", report)
+            self.assertIn("expected_digest", report["warning"])
+
+    def test_expected_digest_pulls_by_digest_and_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            FakeDocker.reset()
+            spec = make_spec(tmp)
+            create_db(tmp / "bridge.db")
+            sha = "7" * 40
+            expected = "sha256:" + "d" * 64
+            args = make_args(tmp, Path(spec["_path"]), sha=sha)
+            report, rc = self._run_deploy(
+                tmp, spec, args, request_sha=sha, force_manual_claim=True,
+                request_expected_digest="ghcr.io/stickland1101/bridge-control@"
+                                        + expected)
+            self.assertEqual(rc, 0, report)
+            self.assertEqual(report["status"], "PASS", report)
+            self.assertEqual(report["expected_digest"], expected)
+            self.assertNotIn("warning", report)
+            pulls = [e["argv"] for e in FakeDocker.logs if e["argv"][0] == "pull"]
+            self.assertEqual(pulls, [["pull",
+                                      f"ghcr.io/stickland1101/bridge-control@{expected}"]])
+            conn = da.db_connect(str(tmp / "bridge.db"))
+            try:
+                state = da.load_state(conn)
+            finally:
+                conn.close()
+            self.assertEqual(state["current"]["digest"], expected)
+            self.assertEqual(state["current"]["expected_digest"], expected)
+
+    def test_layer1_expected_digest_mismatch_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            FakeDocker.reset()
+            spec = make_spec(tmp)
+            args = make_args(tmp, Path(spec["_path"]))
+            image_id = "img-new"
+            expected_by_c = {spec["services"][n]["container_name"]: image_id
+                             for n in spec["default_order"]}
+            for n in spec["default_order"]:
+                cname = spec["services"][n]["container_name"]
+                FakeDocker.containers[cname] = {
+                    "name": cname, "id": "id-" + cname, "image_id": image_id,
+                    "image_ref": "img:new", "running": True, "status": "running",
+                    "restart_count": 0, "labels": {}, "raw": {}}
+            manifest = tmp / "acp-manifest.json"
+            manifest.write_text(json.dumps({"targets": []}), encoding="utf-8")
+            digest_map = {image_id: "sha256:" + "1" * 64}
+            with mock.patch.object(da, "Docker", FakeDocker), \
+                    mock.patch.object(da, "probe_tcp_port",
+                                      return_value=(True, "")), \
+                    mock.patch.object(da, "check_db_opens",
+                                      return_value={"status": "PASS"}), \
+                    mock.patch.object(da, "check_acp_manifest",
+                                      return_value={"status": "PASS"}):
+                res = da.evaluate_layer1(
+                    args, spec, spec["default_order"], expected_by_c,
+                    digest_map, {}, str(manifest), "new", [],
+                    expected_digest="sha256:" + "2" * 64)
+                self.assertEqual(res["status"], "FAIL", res)
+                res = da.evaluate_layer1(
+                    args, spec, spec["default_order"], expected_by_c,
+                    digest_map, {}, str(manifest), "new", [],
+                    expected_digest="sha256:" + "1" * 64)
+                self.assertEqual(res["status"], "PASS", res)
 
 
 class CliTest(unittest.TestCase):
