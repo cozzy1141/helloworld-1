@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // SettleOptions controls automatic/manual settlement.
@@ -341,20 +343,19 @@ func findTranscript(root string, lane Lane) string {
 	for _, n := range names {
 		set[n] = true
 	}
-	var found string
+	// 双读优先级 zst > 明文 > gz（transcriptz.Resolve 口径）。
+	found := ""
+	foundRank := 99
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}
-		name := d.Name()
-		if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".jsonl.gz") {
+		stem, format, _, ok := transcriptz.ParseName(d.Name())
+		if !ok || !set[stem] {
 			return nil
 		}
-		stem := strings.TrimSuffix(name, ".gz")
-		stem = strings.TrimSuffix(stem, ".jsonl")
-		if set[stem] {
-			found = path
-			return filepath.SkipAll
+		if rank := transcriptRank(format); rank < foundRank {
+			found, foundRank = path, rank
 		}
 		return nil
 	})
@@ -370,16 +371,28 @@ func indexTranscripts(root string) map[string]string {
 		if err != nil || d == nil || d.IsDir() {
 			return nil
 		}
-		name := d.Name()
-		if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".jsonl.gz") {
+		stem, format, _, ok := transcriptz.ParseName(d.Name())
+		if !ok {
 			return nil
 		}
-		stem := strings.TrimSuffix(name, ".gz")
-		stem = strings.TrimSuffix(stem, ".jsonl")
-		if _, exists := out[stem]; !exists {
+		if prev, exists := out[stem]; !exists {
+			out[stem] = path
+		} else if _, prevFormat, _, _ := transcriptz.ParseName(filepath.Base(prev)); transcriptRank(format) < transcriptRank(prevFormat) {
 			out[stem] = path
 		}
 		return nil
 	})
 	return out
+}
+
+// transcriptRank 双读优先级：活跃 zst 最优，gz 归档最末。
+func transcriptRank(f transcriptz.Format) int {
+	switch f {
+	case transcriptz.FormatZstd, transcriptz.FormatBRTZ:
+		return 0
+	case transcriptz.FormatPlain:
+		return 1
+	default:
+		return 2
+	}
 }

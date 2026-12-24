@@ -3,14 +3,14 @@ package lanequeue
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // Settlement defaults. The queue settles a dispatched ticket only from
@@ -655,26 +655,20 @@ func (t turnEvidence) normalEnd() bool {
 // append.
 func readTranscriptTail(path string, max int64) (transcriptTail, error) {
 	var out transcriptTail
-	f, err := os.Open(path)
+	// 双读：明文窗口 / .jsonl.zst 解压尾部（max 为解压后口径）。
+	buf, err := transcriptz.TailBytes(path, max)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return out, err
+		}
 		return out, err
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.Size() <= 0 {
+	if len(buf) == 0 {
 		return out, nil
 	}
-	start := info.Size() - max
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, info.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
-		return out, err
-	}
 	lines := strings.Split(string(buf), "\n")
-	if start > 0 && len(lines) > 0 {
-		lines = lines[1:]
+	if int64(len(buf)) >= max && len(lines) > 0 {
+		lines = lines[1:] // 窗口可能从一行中间开始
 	}
 	var cur turnEvidence
 	toolSeen := map[string]int{}
@@ -756,16 +750,21 @@ func (st *Settler) transcriptPath(externalID string) string {
 				return nil
 			}
 			name := d.Name()
-			lower := strings.ToLower(name)
-			if !strings.HasSuffix(lower, ".jsonl") {
-				return nil
+			parsedID, format, active, parsed := transcriptz.ParseName(name)
+			if !parsed || !active {
+				return nil // .jsonl.gz 归档永不入索引
 			}
-			id := strings.ToLower(strings.TrimSuffix(name, filepath.Ext(name)))
+			id := strings.ToLower(parsedID)
 			info, err := d.Info()
 			if err != nil {
 				return nil
 			}
-			if prev, ok := st.index[id]; !ok || info.ModTime().After(prev.MTime) {
+			// 同 id 双格式只认 .jsonl.zst（Resolve 优先级）；同格式取最新。
+			prev, exists := st.index[id]
+			_, prevFormat, _, _ := transcriptz.ParseName(filepath.Base(prev.Path))
+			zstWins := format == transcriptz.FormatZstd && prevFormat == transcriptz.FormatPlain
+			plainLoses := format == transcriptz.FormatPlain && prevFormat == transcriptz.FormatZstd
+			if !exists || zstWins || (!plainLoses && info.ModTime().After(prev.MTime)) {
 				st.index[id] = transcriptIndexEntry{Path: path, MTime: info.ModTime(), Size: info.Size()}
 			}
 			return nil

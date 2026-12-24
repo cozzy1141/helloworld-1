@@ -2,7 +2,6 @@ package dispatch
 
 import (
 	"bufio"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +12,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // Receipt 是完成收据：一份不可变记录，证明某 dispatch 的某一次 turn
@@ -73,41 +74,16 @@ const tailLinesForHash = 64
 // maxUnknownItems 是 unknown 清单的上限。
 const maxUnknownItems = 20
 
-// openTranscript 打开 transcript 内容流：普通文件直读；以 .gz 结尾或
-// 明文不存在但 `<path>.gz` 存在时透明解压读（保留治理的压缩兼容）。
-// 明文与归档都不存在时返回 os.ErrNotExist 包装的错误。
+// openTranscript 打开 transcript 内容流：明文直读；.jsonl.zst 活跃压缩
+// （storage 结构性修复）与 .jsonl.gz 已结算归档透明解压。双读优先级
+// zst > 明文 > gz，见 transcriptz.Resolve。都不存在返回 os.ErrNotExist。
 func openTranscript(path string) (io.ReadCloser, bool, error) {
-	candidates := []string{path}
-	if !strings.HasSuffix(path, ".gz") {
-		candidates = append(candidates, path+".gz")
+	rc, format, err := transcriptz.OpenTranscript(path)
+	if err != nil {
+		return nil, false, err
 	}
-	for _, candidate := range candidates {
-		f, err := os.Open(candidate)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return nil, false, err
-		}
-		if strings.HasSuffix(candidate, ".gz") {
-			zr, err := gzip.NewReader(f)
-			if err != nil {
-				f.Close()
-				return nil, false, err
-			}
-			return &gzipReadCloser{Reader: zr, closer: f}, true, nil
-		}
-		return f, false, nil
-	}
-	return nil, false, os.ErrNotExist
+	return rc, format.Compressed(), nil
 }
-
-type gzipReadCloser struct {
-	io.Reader
-	closer io.Closer
-}
-
-func (g *gzipReadCloser) Close() error { return g.closer.Close() }
 
 // InspectTranscript 检查 transcript 文件：行数、turn_end 累计次数、
 // 最后一条的 kind/stopReason、尾部 64 行 hash、未闭合 turn 的 tool_call。

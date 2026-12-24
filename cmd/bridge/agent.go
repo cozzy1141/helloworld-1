@@ -44,6 +44,7 @@ import (
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/router"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 // agentUsage 是 bridge agent 子命令的用法说明：通用层热装载
@@ -379,11 +380,23 @@ func liveFromTranscripts(dir string, now time.Time, staleAfter time.Duration) ([
 		}
 		return nil, err
 	}
+	// 同 id 明文与 .jsonl.zst 并存（写端切换窗口）只认 zst，与
+	// transcriptz.Resolve 优先级一致，防陈旧明文误判活/误判死。
+	zstIDs := map[string]bool{}
+	for _, e := range entries {
+		if id, format, active, ok := transcriptz.ParseName(e.Name()); ok && active && format == transcriptz.FormatZstd {
+			zstIDs[id] = true
+		}
+	}
 	var out []liveSession
 	for _, e := range entries {
-		// .jsonl.gz 已结算归档绝不判活（后缀检查本就跳过，这里显式写明契约，
-		// 防日后改后缀判断时无意把归档当活会话）。
-		if e.IsDir() || strings.HasSuffix(e.Name(), ".jsonl.gz") || !strings.HasSuffix(e.Name(), ".jsonl") {
+		// .jsonl.gz 已结算归档绝不判活（active=false）；.jsonl.zst 是
+		// 活跃压缩格式，与明文同口径判活。
+		id, format, active, ok := transcriptz.ParseName(e.Name())
+		if e.IsDir() || !ok || !active {
+			continue
+		}
+		if format == transcriptz.FormatPlain && zstIDs[id] {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
@@ -401,29 +414,17 @@ func liveFromTranscripts(dir string, now time.Time, staleAfter time.Duration) ([
 		if kind == "turn_end" {
 			continue
 		}
-		out = append(out, liveSession{ID: strings.TrimSuffix(e.Name(), ".jsonl"), Source: "transcript(" + kind + ")"})
+		out = append(out, liveSession{ID: id, Source: "transcript(" + kind + ")"})
 	}
 	return out, nil
 }
 
 // lastTranscriptKind 读 transcript 最后一条非空记录的 k/kind 字段。
+// 经 transcriptz.TailBytes 双读（明文窗口/.jsonl.zst 解压尾部）。
 func lastTranscriptKind(path string) (string, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", false
-	}
 	const window = 64 << 10
-	start := st.Size() - window
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, st.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && err != io.EOF {
+	buf, err := transcriptz.TailBytes(path, window)
+	if err != nil || len(buf) == 0 {
 		return "", false
 	}
 	lines := strings.Split(strings.TrimSpace(string(buf)), "\n")
@@ -432,7 +433,6 @@ func lastTranscriptKind(path string) (string, bool) {
 		if line == "" {
 			continue
 		}
-		// 窗口可能从一行中间开始，第一条不是合法 JSON 就放弃。
 		var rec struct {
 			K    string `json:"k"`
 			Kind string `json:"kind"`

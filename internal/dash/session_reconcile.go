@@ -3,9 +3,8 @@ package dash
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/transcriptz"
 )
 
 const (
@@ -225,22 +225,10 @@ func (c *Collector) transcriptDir() string {
 // 跳过尾部的 usage_update（仅用量事件不代表新回合）；遇到 turn_end 或
 // 其它事件即返回。返回 ok=false 表示空文件/不可解析。
 func transcriptTailKind(path string) (kind string, ok bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", false
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil || st.Size() <= 0 {
-		return "", false
-	}
+	// 双读：明文窗口 / .jsonl.zst 解压尾部，判定口径不变。
 	const maxTail = 128 * 1024
-	start := st.Size() - maxTail
-	if start < 0 {
-		start = 0
-	}
-	buf := make([]byte, st.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+	buf, err := transcriptz.TailBytes(path, maxTail)
+	if err != nil || len(buf) == 0 {
 		return "", false
 	}
 	lines := strings.Split(string(buf), "\n")
@@ -357,6 +345,17 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 		staleAfter = transcriptFreshAfter
 	}
 	seen := map[string]bool{}
+	// 同 id 明文与 .jsonl.zst 并存只认 zst（transcriptz.Resolve 优先级）。
+	zstIDs := map[string]bool{}
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return nil
+		}
+		if id, format, active, ok := transcriptz.ParseName(d.Name()); ok && active && format == transcriptz.FormatZstd {
+			zstIDs[strings.ToLower(id)] = true
+		}
+		return nil
+	})
 	var maxMtime int64
 	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -371,10 +370,15 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 		}
 		name := d.Name()
 		lower := strings.ToLower(name)
-		if !strings.HasSuffix(lower, ".jsonl") {
+		parsedID, format, active, parsed := transcriptz.ParseName(name)
+		if !parsed || !active {
 			if strings.HasSuffix(lower, ".jsonl.gz") || strings.HasSuffix(lower, ".gz") {
 				out.ArchiveSkipped++
 			}
+			return nil
+		}
+		if format == transcriptz.FormatPlain && zstIDs[strings.ToLower(parsedID)] {
+			out.Deduped++
 			return nil
 		}
 		info, infoErr := d.Info()
@@ -382,7 +386,7 @@ func scanTranscriptSessions(dir string, now time.Time, staleAfter time.Duration,
 			out.Unreadable++
 			return nil
 		}
-		rawID := strings.TrimSuffix(name, filepath.Ext(name))
+		rawID := parsedID
 		key := strings.ToLower(strings.TrimSpace(rawID))
 		if key == "" {
 			out.Unreadable++
