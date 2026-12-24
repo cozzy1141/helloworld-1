@@ -33,5 +33,5 @@ repo=bridge
 无。
 
 ## 5. 支头
-- HEAD: 556efaf8aab32e8fd6080e7c9bed9ee28d6a66c6
+- HEAD: 58d4bf3d4378abcc6547b1e9feada29daf015356
 - branch: fix/public-release-bootstrap-20261224
