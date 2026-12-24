@@ -122,6 +122,13 @@ func printSnapshotText(snap keepersnap.Snapshot) {
 	fmt.Printf("df_free_gb: %.2f\n", snap.DFFreeGB)
 	fmt.Printf("mem_available_mb: %d\n", snap.MemAvailableMB)
 	fmt.Printf("locks_held: %d\n", held)
+	fmt.Printf("session_transcripts: status=%s source=%s path=%s observed_at=%d files=%s bytes=%s latest_mtime=%s\n",
+		snap.SessionTranscripts.Status, snap.SessionTranscripts.Source, snap.SessionTranscripts.Path,
+		snap.SessionTranscripts.ObservedAt, optPtr(snap.SessionTranscripts.Files),
+		optPtr(snap.SessionTranscripts.Bytes), optPtr(snap.SessionTranscripts.LatestMtime))
+	if snap.SessionTranscripts.Error != "" {
+		fmt.Printf("session_transcripts_error: %s\n", snap.SessionTranscripts.Error)
+	}
 	fmt.Printf("transcripts_bytes: %d\n", snap.Transcripts.Bytes)
 	fmt.Printf("transcripts_mtime: %d\n", snap.Transcripts.Mtime)
 	fmt.Printf("inbox_max_seq: %d\n", snap.Inbox.MaxSeq)

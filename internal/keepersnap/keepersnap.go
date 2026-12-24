@@ -80,6 +80,34 @@ type Transcripts struct {
 	Files int    `json:"files"`
 }
 
+// SessionTranscripts 状态口径：ok=目录可达且扫描完整（空目录为真 0）；
+// no_data=转录根不存在；unknown=存在但不可读/扫描不完整（部分计数不可信）。
+// no_data/unknown 时计数指针为 nil 并在 JSON 省略，缺失绝不合成 0。
+const (
+	SessionTranscriptsOK      = "ok"
+	SessionTranscriptsNoData  = "no_data"
+	SessionTranscriptsUnknown = "unknown"
+	// SessionTranscriptsSource 是 session_transcripts 的来源标识。
+	SessionTranscriptsSource = "keepersnap_transcripts_dir_stat"
+)
+
+// SessionTranscripts 是 snapshot payload 里的转录显形字段，与 dash
+// /api/state 的 session_transcripts 同名：恒出现，带 status/来源/观测
+// 时间，keeper 不必再靠鉴权外的猜测或 legacy transcripts 的 0 值判断
+// 转录源是否存在。本字段只做目录 stat 聚合，不判 live（live 须双快照
+// bytes 增长且尾事件非 turn_end/仅 usage_update，见 dash 侧口径）。
+type SessionTranscripts struct {
+	Status      string `json:"status"`
+	Source      string `json:"source"`
+	Path        string `json:"path"`
+	Scope       string `json:"scope"`
+	ObservedAt  int64  `json:"observed_at"`
+	Files       *int   `json:"files,omitempty"`
+	Bytes       *int64 `json:"bytes,omitempty"`
+	LatestMtime *int64 `json:"latest_mtime,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
 // Inbox 是 lane inbox 的聚合统计（只看事件文件名，不读事件内容）。
 type Inbox struct {
 	Path   string `json:"path"`
@@ -110,7 +138,10 @@ type Snapshot struct {
 	MemAvailableMB int64               `json:"mem_available_mb"`
 	Locks          map[string]LockInfo `json:"locks"`
 	Transcripts    Transcripts         `json:"transcripts"`
-	Inbox          Inbox               `json:"inbox"`
+	// SessionTranscripts 恒出现（无 omitempty）：转录源缺失/未知也显形，
+	// status=no_data/unknown 且计数省略，缺失≠0。legacy transcripts 保留兼容。
+	SessionTranscripts SessionTranscripts `json:"session_transcripts"`
+	Inbox              Inbox              `json:"inbox"`
 	// DiskAlert 是 disk-watermark-alerts lane 的单真相源消费视图。
 	// 缺失/不可读证据为 unknown 且数值字段省略，绝不合成 0。
 	DiskAlert     diskalert.Status                `json:"disk_alert"`
@@ -238,8 +269,9 @@ func Collect(cfg Config) Snapshot {
 	}
 
 	// 转录：聚合 bytes 与最新 mtime；不读取文件内容。
-	tr, trErrs := collectTranscripts(cfg.TranscriptsPath)
+	tr, st, trErrs := collectTranscripts(cfg.TranscriptsPath, now)
 	snap.Transcripts = tr
+	snap.SessionTranscripts = st
 	for _, e := range trErrs {
 		addErr("transcripts: %s", e)
 	}
@@ -398,8 +430,15 @@ func probeLock(path string) LockInfo {
 	return info
 }
 
-func collectTranscripts(root string) (Transcripts, []string) {
+func collectTranscripts(root string, observedAt int64) (Transcripts, SessionTranscripts, []string) {
 	out := Transcripts{Path: root}
+	st := SessionTranscripts{
+		Status:     SessionTranscriptsUnknown,
+		Source:     SessionTranscriptsSource,
+		Path:       root,
+		Scope:      "codeg acp-transcripts 目录 stat 聚合（只 stat 不读内容；不判 live，live 须双快照 bytes 增长+尾事件）",
+		ObservedAt: observedAt,
+	}
 	var errs []string
 	addErr := func(format string, args ...any) {
 		if len(errs) >= maxErrors {
@@ -411,20 +450,41 @@ func collectTranscripts(root string) (Transcripts, []string) {
 		}
 		errs = append(errs, s)
 	}
-	st, err := os.Stat(root)
-	if err != nil {
-		addErr("%v", err)
-		return out, errs
+	finish := func() (Transcripts, SessionTranscripts, []string) {
+		if len(errs) > 0 {
+			st.Error = strings.Join(errs, "; ")
+			if len(st.Error) > maxErrLen {
+				st.Error = st.Error[:maxErrLen] + "..."
+			}
+		}
+		if st.Status == SessionTranscriptsOK {
+			files, bytes := out.Files, out.Bytes
+			st.Files, st.Bytes = &files, &bytes
+			if out.Files > 0 && out.Mtime > 0 {
+				mtime := out.Mtime
+				st.LatestMtime = &mtime
+			}
+		}
+		return out, st, errs
 	}
-	if !st.IsDir() {
-		if st.Mode().IsRegular() {
-			out.Bytes = st.Size()
-			out.Mtime = st.ModTime().Unix()
+	stat, err := os.Stat(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			st.Status = SessionTranscriptsNoData
+		}
+		addErr("%v", err)
+		return finish()
+	}
+	if !stat.IsDir() {
+		if stat.Mode().IsRegular() {
+			out.Bytes = stat.Size()
+			out.Mtime = stat.ModTime().Unix()
 			out.Files = 1
+			st.Status = SessionTranscriptsOK
 		} else {
 			addErr("%s is not a regular file or directory", root)
 		}
-		return out, errs
+		return finish()
 	}
 	capped := false
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -460,7 +520,12 @@ func collectTranscripts(root string) (Transcripts, []string) {
 	if capped {
 		addErr("file count exceeds cap %d; totals truncated", maxTranscriptFiles)
 	}
-	return out, errs
+	// 扫描有任何错误/截断时部分计数不可信：status=unknown 且计数省略，
+	// 不把不完整聚合冒充真值（legacy transcripts 仍保留原聚合兼容旧消费）。
+	if len(errs) == 0 {
+		st.Status = SessionTranscriptsOK
+	}
+	return finish()
 }
 
 // eventNameRe 与 deploy/lane_inbox.py 的事件文件名规则一致。
@@ -598,6 +663,8 @@ func revOf(s Snapshot) string {
 	core := s
 	core.TS = 0
 	core.Rev = ""
+	// observed_at 是采集时刻而非内容：不进 rev，否则每轮 rev 必漂移。
+	core.SessionTranscripts.ObservedAt = 0
 	b, err := json.Marshal(core)
 	if err != nil {
 		return ""

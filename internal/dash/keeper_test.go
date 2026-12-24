@@ -74,6 +74,36 @@ func TestKeeperSnapshotEndpoint(t *testing.T) {
 	if snap.Rev == "" || snap.Locks == nil {
 		t.Fatalf("missing rev/locks: %+v", snap)
 	}
+	// 鉴权内回读：session_transcripts 必须在 snapshot payload 显形
+	// （status/来源/观测时间），不再只能靠 /api/state 猜。
+	var raw map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := raw["session_transcripts"].(map[string]any)
+	if !ok || st["status"] != "ok" || st["source"] == nil || st["source"] == "" ||
+		st["files"] != float64(1) || st["bytes"] != float64(12) ||
+		st["observed_at"] != float64(time.Date(2026, 12, 16, 1, 3, 0, 0, time.UTC).Unix()) {
+		t.Fatalf("session_transcripts readback: %v body=%s", st, w.Body.String())
+	}
+	// 转录目录缺失时鉴权回读仍 200，但 status=no_data 且计数省略（缺失≠0）。
+	col.cfg.KeeperSnapshot.TranscriptsPath = filepath.Join(root, "no-transcripts")
+	wm := doReq(h, "GET", "/api/keeper/snapshot", "view", "vpw", "")
+	if wm.Code != http.StatusOK {
+		t.Fatalf("missing-transcripts status=%d body=%s", wm.Code, wm.Body.String())
+	}
+	var rawM map[string]any
+	if err := json.Unmarshal(wm.Body.Bytes(), &rawM); err != nil {
+		t.Fatal(err)
+	}
+	stm, ok := rawM["session_transcripts"].(map[string]any)
+	if !ok || stm["status"] != "no_data" {
+		t.Fatalf("missing session_transcripts: %v body=%s", stm, wm.Body.String())
+	}
+	if _, has := stm["files"]; has {
+		t.Fatalf("no_data must omit files (missing != 0): %v", stm)
+	}
+	col.cfg.KeeperSnapshot.TranscriptsPath = tr
 	// 兼容别名 /api/snapshot。
 	if w2 := doReq(h, "GET", "/api/snapshot", "admin", "apw", ""); w2.Code != http.StatusOK {
 		t.Fatalf("alias status=%d", w2.Code)
