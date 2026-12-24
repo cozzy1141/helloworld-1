@@ -3803,7 +3803,7 @@ class LeaseManager:
                 f"只有 warm/pool 租约能 promote，当前 role 是 {rec.get('role')!r}",
                 "lease_bad_state",
             )
-        if rec.get("status") not in (LEASE_STARTING, LEASE_ACTIVE):
+        if rec.get("status") not in (LEASE_STARTING, LEASE_WARM, LEASE_ACTIVE):
             raise LeaseBadState(
                 f"只有 starting/active 租约能 promote，当前是 {rec.get('status')}",
                 "lease_bad_state",

@@ -1,0 +1,21 @@
+{
+  "trace": "ac8b6fc5",
+  "src_dir": "/work/colab-lab",
+  "mode": "restored-wip-checkpoint",
+  "exported_at_unix": 1798081457,
+  "total_bytes": 7994610,
+  "repos": [
+    {
+      "path": "/work/colab-lab",
+      "head": "9843e60cf3bd95057b3f81241f78061eb80f891d",
+      "branch": "fix/colab-vault-mirror-failopen-r5-20261224",
+      "status_lines": 2,
+      "untracked": [
+        ".bridge-preserve/ac8b6fc5/iso-manifest.json",
+        ".bridge-preserve/ac8b6fc5/recovery.txt",
+        "reports/fix-colab-supply-true-lane-r4-20261224.md"
+      ],
+      "git_dir": "/work/colab-lab/.git"
+    }
+  ]
+}

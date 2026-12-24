@@ -4423,7 +4423,7 @@ class RotationController:
         rows = [
             lease
             for lease in leases
-            if lease.role == rot.ROLE_WARM and lease.status in (rot.STARTING, rot.ACTIVE)
+            if lease.role == rot.ROLE_WARM and lease.status in (rot.STARTING, rot.WARM, rot.ACTIVE)
         ]
         return max(rows, key=lambda lease: lease.created) if rows else None
 

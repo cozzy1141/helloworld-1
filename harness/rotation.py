@@ -979,7 +979,7 @@ def _pick_active(leases: Iterable[LeaseView]) -> LeaseView | None:
 def _pick_warm(leases: Iterable[LeaseView]) -> LeaseView | None:
     # STOPPING 的 warm 已经在收尾，不能拿来当“后继已就绪/正在拉起”的证据。
     rows = [
-        lease for lease in leases if lease.role == ROLE_WARM and lease.status in (STARTING, ACTIVE)
+        lease for lease in leases if lease.role == ROLE_WARM and lease.status in (STARTING, WARM, ACTIVE)
     ]
     return max(rows, key=lambda lease: lease.created) if rows else None
 
@@ -2042,7 +2042,7 @@ def _capacity_actions(
     warm_left = [
         lease
         for lease in live
-        if lease.role == ROLE_WARM and lease.status in (STARTING, ACTIVE)
+        if lease.role == ROLE_WARM and lease.status in (STARTING, WARM, ACTIVE)
         and lease.id not in promoted_ids
     ]
     pending_warm = any(isinstance(a, CreateLease) and a.role == ROLE_WARM for a in out.actions)
@@ -2377,7 +2377,7 @@ def _plan_rotation(
                 status=lease.status,
             )
         )
-    if active.draining and not (warm and warm.status in (STARTING, ACTIVE)):
+    if active.draining and not (warm and warm.status in (STARTING, WARM, ACTIVE)):
         out.actions.append(
             Alert("draining_without_successor", "后继失败，取消 draining，继续使用当前 lease")
         )
