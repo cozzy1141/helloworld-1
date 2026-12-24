@@ -77,6 +77,9 @@ type Backend struct {
 	// Provider 是厂商名（如 prized）；apply 仅对显式 provider 的策略写入，
 	// legacy 条目没有这个键（字节级零回归）。
 	Provider string `json:"provider,omitempty"`
+	// Aliases 是同 endpoint 被折叠的别名条目名（router 选择层填充，
+	// 不落盘）：want/only/order 按任一别名匹配都落到本候选。
+	Aliases []string `json:"-"`
 }
 
 // Client 绑定一个远端后端。

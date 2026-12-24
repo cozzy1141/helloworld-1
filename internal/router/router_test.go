@@ -318,11 +318,17 @@ func TestProbeAllIsConcurrent(t *testing.T) {
 		})
 	}))
 	defer srv.Close()
+	// 三个后端必须不同 endpoint：同 URL 多条目会被别名折叠为一候选
+	// （alias.go），并发意图靠共享 barrier handler 保留。
+	srvB := httptest.NewServer(srv.Config.Handler)
+	defer srvB.Close()
+	srvC := httptest.NewServer(srv.Config.Handler)
+	defer srvC.Close()
 
 	cfg := Config{HealthTTLS: 30, Backends: []client.Backend{
 		{Name: "a", URL: srv.URL, Priority: 30, Session: true},
-		{Name: "b", URL: srv.URL, Priority: 20, Session: true},
-		{Name: "c", URL: srv.URL, Priority: 10, Session: true},
+		{Name: "b", URL: srvB.URL, Priority: 20, Session: true},
+		{Name: "c", URL: srvC.URL, Priority: 10, Session: true},
 	}}
 	rt := &Router{cfg: cfg, cache: map[string]cached{}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
