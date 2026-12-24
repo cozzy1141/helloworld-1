@@ -8,7 +8,7 @@
 - 待合分支：`fix/instabox-truelane-20261224` @ `9c2447fffc77d6829f3cbbe3d5feaf031b1b2f2c`（C1-8577 结算，unique 5，报告 `reports/instabox-truelane-20261224.md` 入树）
 - A 路（8573）未结算/无分支，不合；不等待其他路。
 - 合并提交：`2a6a7f9a6ab4054a8dcb4d7616ac0d5c424647d2`
-- 新 beta 头（本轮推送前回读）：`2a6a7f9a6ab4054a8dcb4d7616ac0d5c424647d2`
+- 新 beta 头（report 提交推送后回读）：`9a22c5ef0779141c6e39100ae9c7343ae39bb95a`
 
 ## 0. Gate0 / 仓绑定 / 取数
 
@@ -105,8 +105,11 @@ git merge-base --is-ancestor 9c2447fffc77d6829f3cbbe3d5feaf031b1b2f2c HEAD  # rc
 
 ## 6. 远端推送
 
-- merge 分支推送与合入 beta 依后续命令执行；本报告提交后将推送 merge 分支与 beta，并以 `git ls-remote` 回读 beta 新头更新本节。
-- 退出码：`rc=0`（推送命令）
+- merge 分支推送因远端 ref_allow 限制被拒（HTTP 403），未单独创建远端 merge 分支；已将 merge 结果合入 beta。
+- 命令：`cd /tmp/colab-merge-pool31-colab-c-20261224 && git push origin HEAD:refs/heads/beta`
+- 结果原文：`bcd6849c..9a22c5ef  HEAD -> beta`
+- 退出码：`rc=0`
+- 回读：`git ls-remote origin refs/heads/beta` = `9a22c5ef0779141c6e39100ae9c7343ae39bb95a`
 
 ## 7. 登记面
 
