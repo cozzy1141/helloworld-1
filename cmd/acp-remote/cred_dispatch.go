@@ -535,7 +535,8 @@ func withoutDispatchEnv(base []string) []string {
 		key, _, _ := strings.Cut(pair, "=")
 		switch key {
 		case credbroker.EnvCredURL, credbroker.EnvCredToken, credbroker.EnvCredExpires, credbroker.EnvCredMaxExpires,
-			credbroker.EnvCredID, credbroker.EnvCredLane, credbroker.EnvCredLease:
+			credbroker.EnvCredID, credbroker.EnvCredLane, credbroker.EnvCredLease,
+			credtools.EnvExpectRepo, credtools.EnvExpectWorkdir, credtools.EnvExpectFolderID:
 		default:
 			out = append(out, pair)
 		}
@@ -652,6 +653,15 @@ func (r *acpRunner) issueDispatchCredentialHandle(ctx context.Context, target pr
 		r.discardDispatchHandle(h, "dispatch-binding-mismatch")
 		return nil, nil, fmt.Errorf("%s: issued capability did not match the selected lane and lease", mode)
 	}
+	// Auto-inject the grant-binding expectation from the dispatch
+	// coordinates actually used (repo selected above, session workdir), so
+	// doctor/preflight in the session checks against truth, not hand-typed
+	// coordinates. Unmapped cwd emits repo only, never an invented folder.
+	expectWorkdir := r.currentSessionCwd()
+	if expectWorkdir == "" {
+		expectWorkdir = r.cfg.localCwd
+	}
+	fresh = append(fresh, credtools.ExpectEnv(spec.Repo, expectWorkdir)...)
 	out := append(append([]string(nil), baseEnv...), fresh...)
 	if d.cfg.credDispatchLeaseMode() {
 		d.logf("CRED-DISPATCH-LEASE trace=%s id=%s shared=%t derived_from=%s lane=%s backend=%s lease=%s repo=%s binding=%s expires=%s max_expires=%s",

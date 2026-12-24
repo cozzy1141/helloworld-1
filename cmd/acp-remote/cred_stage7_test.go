@@ -256,6 +256,7 @@ func TestCredDispatchLeaseModeSharesAndDerives(t *testing.T) {
 		t.Fatalf("same-lane dispatch did not share the lease: %+v", h)
 	}
 	want := credbroker.DispatchEnv(h.Token, cfg.BrokerURL, h.Lane, h.ID, h.ExpiresAt, h.MaxExpiresAt, h.Lease)
+	want = append(want, credtools.ExpectEnv(cfg.Spec.Repo, "")...)
 	if strings.Join(env, "\n") != strings.Join(want, "\n") {
 		t.Fatalf("unexpected lease-lane env: got %v want %v", env, want)
 	}

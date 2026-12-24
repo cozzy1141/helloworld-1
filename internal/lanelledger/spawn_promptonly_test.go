@@ -103,7 +103,7 @@ func TestSpawnPromptOnlyCancelledRequeuedWithPromptRef(t *testing.T) {
 		var promptRef, state string
 		if err := l.store.SQL().QueryRowContext(ctx,
 			`SELECT COALESCE(prompt_ref,''), state FROM lane_queue WHERE dispatch_id=?`,
-			"spawn-cancelled-requeue:"+laneID).Scan(&promptRef, &state); err != nil {
+			"spawn-cancelled-requeue:"+laneID+":g1").Scan(&promptRef, &state); err != nil {
 			t.Fatalf("%s successor ticket: %v", laneID, err)
 		}
 		if promptRef != wantRef || state != "queued" {
@@ -127,7 +127,7 @@ func TestSpawnPromptOnlyCancelledRequeuedWithPromptRef(t *testing.T) {
 		var total int
 		if err := l.store.SQL().QueryRowContext(ctx,
 			`SELECT count(*) FROM lane_queue WHERE dispatch_id=?`,
-			"spawn-cancelled-requeue:"+laneID).Scan(&total); err != nil || total != 1 {
+			"spawn-cancelled-requeue:"+laneID+":g1").Scan(&total); err != nil || total != 1 {
 			t.Fatalf("%s successor count=%d err=%v want 1", laneID, total, err)
 		}
 	}

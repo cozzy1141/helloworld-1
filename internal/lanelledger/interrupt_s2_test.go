@@ -94,7 +94,7 @@ func TestInterruptS2ReconcileRequeueSpawnCancelledOnce(t *testing.T) {
 		"lane-spawn-cancelled").Scan(&total, &state, &dispatchID, &workingDir); err != nil {
 		t.Fatal(err)
 	}
-	if total != 1 || state != "queued" || dispatchID != "spawn-cancelled-requeue:lane-spawn-cancelled" || workingDir != "/work/project" {
+	if total != 1 || state != "queued" || dispatchID != "spawn-cancelled-requeue:lane-spawn-cancelled:g1" || workingDir != "/work/project" {
 		t.Fatalf("requeued ticket total=%d state=%q dispatch=%q workdir=%q", total, state, dispatchID, workingDir)
 	}
 	if err := l.store.SQL().QueryRowContext(ctx,
