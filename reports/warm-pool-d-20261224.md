@@ -17,6 +17,13 @@
 - Serviceable excludes non-active warm status; placement only active (bridge side separate branch).
 - Fail-first tests in tests/test_warm_pool_d_core_20261224.py.
 
+
+## Fail-first
+
+- Red: tests/test_warm_pool_d_core_20261224.py (before constants) -> 1 failed (constants missing)
+- Green: pytest tests/test_warm_pool_d_core_20261224.py -> 6 passed (rc=0)
+- Pass-to-pass: pytest tests/test_rotation.py tests/test_rotation_controller.py -> 335 passed (rc=0)
+
 ## Successor checklist
 
 - Bridge consumer face (provider-status/dash/collect warm split, placement only active): fix/warm-pool-status-20261224 after merge.
