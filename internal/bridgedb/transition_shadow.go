@@ -29,6 +29,52 @@ import (
 //
 // TRANSITION_SHADOW=off disables judging entirely (default on;
 // shadow has no side effects beyond aggregated divergence rows).
+//
+// Divergence classification (K-M): legacy writers carry no evidence
+// fields at any call site (TransitionTask/ClaimTask/... take only
+// owner/token/epoch/reason), so two rejection classes fire on every
+// real legacy run and would consume the shadow>=20 / P0-divergence=0
+// enforce gate: ->merged without tree_hash/gate_tree_hash (legacy
+// chain goes settled->merged directly, skipping merging) and
+// table-legal ->done without done-gate verdict/layers/head. Those
+// aggregate as shadow_divergence_known_legacy; everything else stays
+// shadow_divergence (true divergence). Classification only picks the
+// aggregate reason_code: guard verdicts, main flow, and enforce
+// semantics are untouched (enforce still rejects both classes).
+
+const (
+	shadowDivergenceReason  = "shadow_divergence"
+	shadowKnownLegacyReason = "shadow_divergence_known_legacy"
+)
+
+// shadowReasonCode classifies a shadow rejection. fields is the
+// evidence map handed to Transition (nil from legacy wiring today):
+// known-legacy requires the evidence to be absent, so supplied-but-
+// wrong evidence (WARN verdict, mismatched tree_hash, partial
+// done-gate fields) stays a true divergence once Fields wiring lands.
+func shadowReasonCode(from, to string, fields map[string]string) string {
+	switch to {
+	case "merged":
+		// merging->merged is table-legal and rejects only on missing
+		// tree_hash; settled/evaluating->merged is the legacy
+		// adjacent shortcut past merging with the same missing
+		// evidence. Other froms (queued/running/...) are illegal in
+		// both machines: true divergence.
+		if (from == "settled" || from == "evaluating" || from == "merging") &&
+			(fields["tree_hash"] == "" || fields["gate_tree_hash"] == "") {
+			return shadowKnownLegacyReason
+		}
+	case "done":
+		// Table-legal ->done (settled/evaluating/canary) rejects only
+		// on missing done-gate evidence; table-illegal ->done
+		// (queued/running/...) stays true divergence.
+		if transitionGuards[from]["done"] &&
+			fields["verdict"] == "" && fields["layers"] == "" && fields["head"] == "" {
+			return shadowKnownLegacyReason
+		}
+	}
+	return shadowDivergenceReason
+}
 
 type shadowTransitionCheck struct {
 	taskID string
@@ -71,7 +117,7 @@ func shadowCheckTransition(ctx context.Context, s *Store, taskID, fromState, toS
 		FromState:     from,
 		ToState:       toState,
 		Actor:         actor,
-		ReasonCode:    "shadow_divergence",
+		ReasonCode:    shadowReasonCode(from, toState, nil),
 		AggregateOnly: true,             // divergence truth is the aggregate; keep task_events clean
 		Mode:          TransitionShadow, // forced: never enforce from legacy writers
 	})

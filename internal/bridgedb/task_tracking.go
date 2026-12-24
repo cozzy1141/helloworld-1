@@ -539,6 +539,11 @@ func (s *Store) CreateTask(ctx context.Context, in TaskCreate) (Task, error) {
 		out, err = getTaskWith(ctx, tx, in.TaskID)
 		return err
 	})
+	if err == nil {
+		// Intake shadow (K-N): post-commit only, aggregate-only,
+		// never blocks or mutates the created task.
+		s.shadowCheckIntake(ctx, in)
+	}
 	return out, err
 }
 
