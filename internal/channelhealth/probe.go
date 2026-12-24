@@ -419,8 +419,9 @@ func RequiresObservation(ch Channel) bool {
 // confirmation; transient failures (429/503/timeout/malformed) need two
 // consecutive probes; a success clears the count.
 func failureThreshold(c Classification) int {
-	if c.ErrorClass() == ErrorClassPermanent {
-		return 1
+	// Single classification table (classify.go): auth=1, transient=2.
+	if n := TransferAfterForClassification(c); n > 0 {
+		return n
 	}
 	return 2
 }

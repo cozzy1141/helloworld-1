@@ -624,17 +624,47 @@ func Choose(ctx context.Context, rt *router.Router, mgr *sched.Manager, opts Opt
 			})
 		}
 		plan.Dynamic = true
-		plan.DynamicDecisions = sched.RankDynamic(inputs, nowUnix)
-		dispatched := sched.DynamicDispatchable(plan.DynamicDecisions)
-		old := oldPreflightShadow(original, rt, rp, req, want, autoMode)
-		reordered := make([]Target, 0, len(dispatched))
-		for _, d := range dispatched {
-			reordered = append(reordered, original[d.Input.Index])
+		if pools := rp.DynamicPoolsNormalized(); len(pools) > 0 {
+			// 单池 applied：legacy 序=旧固定序（oldPreflightShadow），池成员
+			// 未被旧白名单收录时排在队尾层；池内动态重排回填，非池不变。
+			oldNames := oldPreflightShadow(original, rt, rp, req, want, autoMode)
+			seen := map[string]bool{}
+			var legacyInputs []sched.DynamicInput
+			for _, name := range oldNames {
+				for _, in := range inputs {
+					if in.Name == name && !seen[name] {
+						legacyInputs = append(legacyInputs, in)
+						seen[name] = true
+					}
+				}
+			}
+			for _, in := range inputs {
+				if !seen[in.Name] && rp.DynamicPoolApplied(in.Source, in.Local) {
+					legacyInputs = append(legacyInputs, in)
+					seen[in.Name] = true
+				}
+			}
+			applied := sched.ApplyDynamicPools(legacyInputs, pools, nowUnix)
+			plan.DynamicDecisions = applied.PoolDecisions
+			reordered := make([]Target, 0, len(applied.Order))
+			for _, idx := range applied.Order {
+				reordered = append(reordered, original[idx])
+			}
+			plan.Ordered = reordered
+			plan.DynamicShadow = applied.Line()
+		} else {
+			plan.DynamicDecisions = sched.RankDynamic(inputs, nowUnix)
+			dispatched := sched.DynamicDispatchable(plan.DynamicDecisions)
+			old := oldPreflightShadow(original, rt, rp, req, want, autoMode)
+			reordered := make([]Target, 0, len(dispatched))
+			for _, d := range dispatched {
+				reordered = append(reordered, original[d.Input.Index])
+			}
+			plan.Ordered = reordered
+			newNames := sched.DynamicNames(dispatched)
+			plan.DynamicShadow = fmt.Sprintf("DYN-SHADOW want=%q order=%v old=%v new=%v changed=%v",
+				want, rp.Order, old, newNames, !sameDynamicNames(old, newNames))
 		}
-		plan.Ordered = reordered
-		newNames := sched.DynamicNames(dispatched)
-		plan.DynamicShadow = fmt.Sprintf("DYN-SHADOW want=%q order=%v old=%v new=%v changed=%v",
-			want, rp.Order, old, newNames, !sameDynamicNames(old, newNames))
 	}
 
 	// 排序与 router.CandidatesFor 保持一致，避免两处选端结果不同：

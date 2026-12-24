@@ -24,11 +24,17 @@ import (
 )
 
 const (
-	DefaultTTL                 = 24 * time.Hour
-	DefaultIsolationGrace      = time.Hour
+	// Design defaults (temp-key-layer-design-20261222): TTL 72h, 401/402
+	// isolate on the first hit, 429/503 transfer after two, auth/quota
+	// isolation removed after 24h, quality isolation after 48h.
+	DefaultTTL                 = 72 * time.Hour
+	DefaultIsolationGrace      = 24 * time.Hour
+	DefaultAuthIsolationGrace  = 24 * time.Hour
+	DefaultQualityGrace        = 48 * time.Hour
 	DefaultProbeFailureLimit   = 3
 	DefaultAuthFailureLimit    = 1
-	DefaultQuotaFailureLimit   = 2
+	DefaultQuotaFailureLimit   = 1
+	DefaultRateFailureLimit    = 2
 	DefaultQualityFailureLimit = 2
 	DefaultMaxShadowWindow     = 24 * time.Hour
 
@@ -54,6 +60,7 @@ const (
 	ReasonTTLExpired       = "ttl_expired"
 	ReasonAuthDisabled     = "auth_disabled"
 	ReasonQuotaExhausted   = "quota_exhausted"
+	ReasonRateLimited      = "rate_limited"
 	ReasonProbeFailures    = "probe_consecutive_failures"
 	ReasonQualityIsolated  = "quality_isolated"
 	ReasonIsolationGrace   = "isolation_grace_expired"
@@ -65,9 +72,13 @@ const (
 // Entry is one pool row plus the gate evidence. Secret material never enters
 // this struct.
 type Entry struct {
-	Name                string
-	EntryRef            string
-	Provider            string
+	Name     string
+	EntryRef string
+	Provider string
+	Model    string
+	// QuotaExhausted is the 402 signal, kept apart from 429 rate limiting:
+	// 402 isolates on the first hit, 429/503 transfer after two.
+	QuotaExhausted      bool
 	CreatedAtMS         int64
 	UpdatedAtMS         int64
 	ExpiresAtMS         int64
@@ -90,7 +101,10 @@ type Policy struct {
 	ProbeFailureLimit   int
 	AuthFailureLimit    int
 	QuotaFailureLimit   int
+	RateFailureLimit    int
 	QualityFailureLimit int
+	AuthGrace           time.Duration
+	QualityGrace        time.Duration
 	Shadow              bool
 	MaxShadow           time.Duration
 }
@@ -101,7 +115,10 @@ func DefaultPolicy() Policy {
 		ProbeFailureLimit:   DefaultProbeFailureLimit,
 		AuthFailureLimit:    DefaultAuthFailureLimit,
 		QuotaFailureLimit:   DefaultQuotaFailureLimit,
+		RateFailureLimit:    DefaultRateFailureLimit,
 		QualityFailureLimit: DefaultQualityFailureLimit,
+		AuthGrace:           DefaultAuthIsolationGrace,
+		QualityGrace:        DefaultQualityGrace,
 		Shadow:              true,
 		MaxShadow:           DefaultMaxShadowWindow,
 	}
@@ -126,6 +143,15 @@ func (p Policy) Normalized() Policy {
 	}
 	if p.QualityFailureLimit <= 0 {
 		p.QualityFailureLimit = DefaultQualityFailureLimit
+	}
+	if p.RateFailureLimit <= 0 {
+		p.RateFailureLimit = DefaultRateFailureLimit
+	}
+	if p.AuthGrace <= 0 {
+		p.AuthGrace = DefaultAuthIsolationGrace
+	}
+	if p.QualityGrace <= 0 {
+		p.QualityGrace = DefaultQualityGrace
 	}
 	if p.MaxShadow <= 0 || p.MaxShadow > HardMaxShadowWindow {
 		p.MaxShadow = HardMaxShadowWindow
@@ -166,7 +192,7 @@ func Evaluate(e Entry, p Policy, now time.Time) Decision {
 		CutoverExitAtMS: ShadowCutoverExitMS(0, nowMS, p.MaxShadow),
 	}
 	expires := e.ExpiresAtMS
-	if expires <= 0 {
+	if expires == 0 {
 		base := e.CreatedAtMS
 		if base <= 0 {
 			base = e.UpdatedAtMS
@@ -185,8 +211,16 @@ func Evaluate(e Entry, p Policy, now time.Time) Decision {
 		if iso <= 0 {
 			iso = e.UpdatedAtMS
 		}
-		d.IsolationUntilMS = iso + p.IsolationGrace.Milliseconds()
-		if p.IsolationGrace <= 0 || nowMS >= d.IsolationUntilMS {
+		grace := p.IsolationGrace
+		switch {
+		case strings.HasPrefix(e.IsolateReason, ReasonQualityIsolated):
+			grace = p.QualityGrace
+		case strings.HasPrefix(e.IsolateReason, ReasonAuthDisabled),
+			strings.HasPrefix(e.IsolateReason, ReasonQuotaExhausted):
+			grace = p.AuthGrace
+		}
+		d.IsolationUntilMS = iso + grace.Milliseconds()
+		if grace <= 0 || nowMS >= d.IsolationUntilMS {
 			return finalize(d, ActionRemove, e.InFlight, p, ReasonIsolationGrace)
 		}
 		reason := e.IsolateReason
@@ -200,22 +234,26 @@ func Evaluate(e Entry, p Policy, now time.Time) Decision {
 		return finalize(d, ActionRemove, e.InFlight, p, ReasonTTLExpired)
 	}
 
+	if e.ConsecutiveFailures >= p.ProbeFailureLimit &&
+		e.Classification != channelhealth.ClassAuthDisabled && !e.QuotaExhausted {
+		return finalize(d, ActionRemove, e.InFlight, p, ReasonProbeFailures)
+	}
+	if e.QuotaExhausted && e.ConsecutiveFailures >= p.QuotaFailureLimit {
+		return finalize(d, ActionIsolate, e.InFlight, p, ReasonQuotaExhausted)
+	}
 	switch e.Classification {
 	case channelhealth.ClassAuthDisabled:
 		if e.ConsecutiveFailures >= p.AuthFailureLimit {
 			return finalize(d, ActionIsolate, e.InFlight, p, ReasonAuthDisabled)
 		}
-	case channelhealth.ClassRateLimited:
-		if e.ConsecutiveFailures >= p.QuotaFailureLimit {
-			return finalize(d, ActionIsolate, e.InFlight, p, ReasonQuotaExhausted)
+	case channelhealth.ClassRateLimited, channelhealth.ClassUpstreamDown:
+		if e.ConsecutiveFailures >= p.RateFailureLimit {
+			return finalize(d, ActionIsolate, e.InFlight, p, ReasonRateLimited)
 		}
 	case channelhealth.ClassMalformed, channelhealth.ClassForbidden:
 		if e.QualityFailures >= p.QualityFailureLimit {
 			return finalize(d, ActionIsolate, e.InFlight, p, ReasonQualityIsolated)
 		}
-	}
-	if e.ConsecutiveFailures >= p.ProbeFailureLimit {
-		return finalize(d, ActionRemove, e.InFlight, p, ReasonProbeFailures)
 	}
 	if e.QualityFailures >= p.QualityFailureLimit {
 		return finalize(d, ActionIsolate, e.InFlight, p, ReasonQualityIsolated)

@@ -1609,106 +1609,122 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 		}
 	}
 	dynamic := m.Policy.Routing.DynamicEnabled()
+	pools := m.Policy.Routing.DynamicPoolsNormalized()
 	// Order 非空时即为候选集全集：未列出的远端后端不参与派发。
 	// 例外：Order 里的通用类别名（colab）也认它当前接棒的具名租约
 	//（colab-i），这样轮转后不必同步改 routing.order，`sched why` 也不会
 	// 因为只剩具名槽位而误报 local fallback。
-	// 动态模式下 Order 只是权重输入，不做白名单过滤。
-	if !dynamic {
-		if order := m.Policy.Routing.Order; len(order) > 0 {
-			kept := make([]Candidate, 0, len(out))
-			for _, c := range out {
-				if m.orderIndexWithRebind(c, order, now) >= 0 {
-					kept = append(kept, c)
-				}
+	// 全池动态下 Order 只是权重输入，不做白名单过滤；单池 applied 下只有
+	// 池成员豁免白名单（动态发现），非池候选仍受固定序白名单约束。
+	if order := m.Policy.Routing.Order; len(order) > 0 && (!dynamic || len(pools) > 0) {
+		kept := make([]Candidate, 0, len(out))
+		for _, c := range out {
+			if dynamic && m.Policy.Routing.DynamicPoolApplied(DynamicSource(c.Kind, c.RuntimeKind), false) {
+				kept = append(kept, c)
+				continue
 			}
-			out = kept
+			if m.orderIndexWithRebind(c, order, now) >= 0 {
+				kept = append(kept, c)
+			}
 		}
+		out = kept
 	}
-	if dynamic {
-		inputs := make([]DynamicInput, 0, len(out))
-		for i, c := range out {
-			remaining := int64(-1)
-			if c.LeaseExpiresAt > 0 {
-				remaining = c.LeaseExpiresAt - now.Unix()
-			}
-			inputs = append(inputs, DynamicInput{
-				Index:           i,
-				Name:            c.Name,
-				Source:          DynamicSource(c.Kind, c.RuntimeKind),
-				Priority:        c.Priority,
-				OrderIndex:      m.orderIndexWithRebind(c, m.Policy.Routing.Order, now),
-				CPUCores:        c.CPU,
-				MemTotalMB:      c.MemTotalMB,
-				MemAvailMB:      c.MemAvailMB,
-				MemBudgetMB:     cgroupBudget(c),
-				Load1:           c.Load1,
-				Sessions:        c.Sessions,
-				MaxSessions:     c.MaxSessions,
-				FreeSessions:    c.FreeSessions,
-				EstMB:           estMB,
-				LeaseRemainingS: remaining,
-				LeaseStartedAt:  c.LeaseStarted,
-				Draining:        c.Draining,
-				SpawnSuccess:    -1,
+	legacyOrder := func() []Candidate {
+		list := append([]Candidate(nil), out...)
+		byScore := func(l []Candidate) {
+			sort.SliceStable(l, func(i, j int) bool {
+				return candidateScore(l[i], estMB, m.Policy) > candidateScore(l[j], estMB, m.Policy)
 			})
 		}
-		decisions := DynamicDispatchable(RankDynamic(inputs, now.Unix()))
-		ordered := make([]Candidate, 0, len(decisions))
-		for _, d := range decisions {
-			ordered = append(ordered, out[d.Input.Index])
+		if m.Policy.Routing.IsBalance() {
+			sort.SliceStable(list, func(i, j int) bool {
+				return balanceLess(list[i], list[j], estMB, m.Policy)
+			})
+			return orderByRuntimeTier(list)
+		}
+		if order := m.Policy.Routing.Order; len(order) > 0 {
+			tierOf := func(c Candidate) int {
+				if idx := m.orderIndexWithRebind(c, order, now); idx >= 0 {
+					return idx
+				}
+				return len(order)
+			}
+			sort.SliceStable(list, func(i, j int) bool {
+				ti, tj := tierOf(list[i]), tierOf(list[j])
+				if ti != tj {
+					return ti < tj
+				}
+				return candidateScore(list[i], estMB, m.Policy) > candidateScore(list[j], estMB, m.Policy)
+			})
+			return orderByRuntimeTier(list)
+		}
+		if m.Policy.Colab.PrefersStable() || m.Policy.Kaggle.PrefersStable() || m.Policy.ModelScope.PrefersStable() {
+			var stable, ephemeral []Candidate
+			for _, c := range list {
+				if c.IsLeasedRuntime() && m.Policy.LeasedRuntime(c.LeaseKind()).PrefersStable() {
+					ephemeral = append(ephemeral, c)
+				} else {
+					stable = append(stable, c)
+				}
+			}
+			byScore(stable)
+			byScore(ephemeral)
+			return orderByRuntimeTier(append(stable, ephemeral...))
+		}
+		byScore(list)
+		return orderByRuntimeTier(list)
+	}
+	if !dynamic {
+		return legacyOrder()
+	}
+	legacy := legacyOrder()
+	inputs := make([]DynamicInput, 0, len(legacy))
+	for i, c := range legacy {
+		remaining := int64(-1)
+		if c.LeaseExpiresAt > 0 {
+			remaining = c.LeaseExpiresAt - now.Unix()
+		}
+		inputs = append(inputs, DynamicInput{
+			Index:           i,
+			Name:            c.Name,
+			Source:          DynamicSource(c.Kind, c.RuntimeKind),
+			Priority:        c.Priority,
+			OrderIndex:      m.orderIndexWithRebind(c, m.Policy.Routing.Order, now),
+			CPUCores:        c.CPU,
+			MemTotalMB:      c.MemTotalMB,
+			MemAvailMB:      c.MemAvailMB,
+			MemBudgetMB:     cgroupBudget(c),
+			Load1:           c.Load1,
+			Sessions:        c.Sessions,
+			MaxSessions:     c.MaxSessions,
+			FreeSessions:    c.FreeSessions,
+			EstMB:           estMB,
+			LeaseRemainingS: remaining,
+			LeaseStartedAt:  c.LeaseStarted,
+			Draining:        c.Draining,
+			SpawnSuccess:    -1,
+		})
+	}
+	if len(pools) > 0 {
+		// 单池 applied：池内动态重排回填 legacy 位置，非池固定序不变；
+		// DYN-ROUTE + DYN-APPLIED 真行落日志（此前 decide 路径无决策日志）。
+		applied := ApplyDynamicPools(inputs, pools, now.Unix())
+		applied.LogApplied(DynamicLogf)
+		ordered := make([]Candidate, 0, len(applied.Order))
+		for _, idx := range applied.Order {
+			ordered = append(ordered, legacy[idx])
 		}
 		return ordered
 	}
-	byScore := func(list []Candidate) {
-		sort.SliceStable(list, func(i, j int) bool {
-			si := candidateScore(list[i], estMB, m.Policy)
-			sj := candidateScore(list[j], estMB, m.Policy)
-			return si > sj
-		})
+	decisions := DynamicDispatchable(RankDynamic(inputs, now.Unix()))
+	for _, d := range decisions {
+		DynamicLogf("%s", d.Line())
 	}
-	if m.Policy.Routing.IsBalance() {
-		sort.SliceStable(out, func(i, j int) bool {
-			return balanceLess(out[i], out[j], estMB, m.Policy)
-		})
-		return orderByRuntimeTier(out)
+	ordered := make([]Candidate, 0, len(decisions))
+	for _, d := range decisions {
+		ordered = append(ordered, legacy[d.Input.Index])
 	}
-	if order := m.Policy.Routing.Order; len(order) > 0 {
-		// 通用分层：Order 的位置就是层，组内仍按 score 排。
-		tierOf := func(c Candidate) int {
-			if idx := m.orderIndexWithRebind(c, order, now); idx >= 0 {
-				return idx
-			}
-			return len(order)
-		}
-		sort.SliceStable(out, func(i, j int) bool {
-			ti, tj := tierOf(out[i]), tierOf(out[j])
-			if ti != tj {
-				return ti < tj
-			}
-			return candidateScore(out[i], estMB, m.Policy) > candidateScore(out[j], estMB, m.Policy)
-		})
-		return orderByRuntimeTier(out)
-	}
-	if m.Policy.Colab.PrefersStable() || m.Policy.Kaggle.PrefersStable() || m.Policy.ModelScope.PrefersStable() {
-		// 分层：常驻执行端是主层，leased-runtime（colab/kaggle/modelscope）
-		// 是溢出层。各类别按自己的 prefer_stable 判定：关掉某类的 prefer_stable
-		// 就让该类候选回到主层参与总分排序（与改动前的 colab 行为一致）。
-		stable := make([]Candidate, 0, len(out))
-		ephemeral := make([]Candidate, 0, len(out))
-		for _, c := range out {
-			if c.IsLeasedRuntime() && m.Policy.LeasedRuntime(c.LeaseKind()).PrefersStable() {
-				ephemeral = append(ephemeral, c)
-			} else {
-				stable = append(stable, c)
-			}
-		}
-		byScore(stable)
-		byScore(ephemeral)
-		return orderByRuntimeTier(append(stable, ephemeral...))
-	}
-	byScore(out)
-	return orderByRuntimeTier(out)
+	return ordered
 }
 
 // orderByRuntimeTier 在既有排序之后做稳定的分级分层：resident > colab >

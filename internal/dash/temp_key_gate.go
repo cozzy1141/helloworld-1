@@ -71,6 +71,9 @@ func tempKeyGatePolicyFromEnv() tempkeygate.Policy {
 	p.ProbeFailureLimit = tempKeyGateIntEnv("BRIDGE_TEMP_KEY_PROBE_FAILURE_LIMIT", p.ProbeFailureLimit)
 	p.AuthFailureLimit = tempKeyGateIntEnv("BRIDGE_TEMP_KEY_AUTH_FAILURE_LIMIT", p.AuthFailureLimit)
 	p.QuotaFailureLimit = tempKeyGateIntEnv("BRIDGE_TEMP_KEY_QUOTA_FAILURE_LIMIT", p.QuotaFailureLimit)
+	p.RateFailureLimit = tempKeyGateIntEnv("BRIDGE_TEMP_KEY_RATE_FAILURE_LIMIT", p.RateFailureLimit)
+	p.AuthGrace = tempKeyGateDurationEnv("BRIDGE_TEMP_KEY_AUTH_GRACE", p.AuthGrace)
+	p.QualityGrace = tempKeyGateDurationEnv("BRIDGE_TEMP_KEY_QUALITY_GRACE", p.QualityGrace)
 	p.QualityFailureLimit = tempKeyGateIntEnv("BRIDGE_TEMP_KEY_QUALITY_FAILURE_LIMIT", p.QualityFailureLimit)
 	p.Shadow = tempKeyGateBoolEnv("BRIDGE_TEMP_KEY_GATE_SHADOW", p.Shadow)
 	p.MaxShadow = tempKeyGateDurationEnv("BRIDGE_TEMP_KEY_SHADOW_MAX", p.MaxShadow)
@@ -138,8 +141,11 @@ func tempKeyGateClassification(row bridgedb.TempKeyPoolEntry) channelhealth.Clas
 		return channelhealth.ClassOK
 	case "auth_disabled":
 		return channelhealth.ClassAuthDisabled
-	case "rate_limited", "quota_exhausted":
+	case "rate_limited":
 		return channelhealth.ClassRateLimited
+	case "quota_exhausted":
+		// 402 is carried by Entry.QuotaExhausted (isolate at 1), not 429.
+		return channelhealth.ClassNoData
 	case "malformed":
 		return channelhealth.ClassMalformed
 	case "forbidden":
@@ -155,8 +161,9 @@ func tempKeyGateClassification(row bridgedb.TempKeyPoolEntry) channelhealth.Clas
 
 func tempKeyGateEntry(row bridgedb.TempKeyPoolEntry) tempkeygate.Entry {
 	return tempkeygate.Entry{
-		Name: row.Name, EntryRef: row.Entry, Provider: row.Provider,
-		CreatedAtMS: row.CreatedAtMS, UpdatedAtMS: row.UpdatedAtMS,
+		Name: row.Name, EntryRef: row.Entry, Provider: row.Provider, Model: row.Model,
+		QuotaExhausted: strings.EqualFold(strings.TrimSpace(row.ProbeStatus), "quota_exhausted"),
+		CreatedAtMS:    row.CreatedAtMS, UpdatedAtMS: row.UpdatedAtMS,
 		ExpiresAtMS: row.ExpiresAtMS, State: row.State,
 		Classification:      tempKeyGateClassification(row),
 		ConsecutiveFailures: row.ConsecutiveFailures,
@@ -449,4 +456,139 @@ func (c *Collector) applyTempKeyGate(ctx context.Context, actor string, rows []b
 		out = append(out, d)
 	}
 	return out, errs
+}
+
+// handleTempKeyOutcome is the S2 evidence inlet: dispatch/probe results land
+// here so the gate sees real 401/402/429/503/504 signals. Without it the pool
+// row's failure counters never move and isolation/transfer never trigger.
+// Classification per design: 401/402 isolate at 1, 429/503 transfer at 2,
+// 504 counts toward probe-failure removal, 400/404 never count, 200 clears
+// (and half-open recovers an isolated member). Evidence always persists;
+// the isolate/remove mutation applies when apply=true or policy is not shadow.
+func (c *Collector) handleTempKeyOutcome(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONStatus(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "只接受 POST"})
+		return
+	}
+	var req struct {
+		Name       string `json:"name"`
+		HTTPStatus int    `json:"http_status"`
+		Apply      bool   `json:"apply"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json"})
+		return
+	}
+	if !c.requireAdmin(w, r, "temp-keys.outcome", strings.TrimSpace(req.Name)) {
+		return
+	}
+	rows, _, err := c.listTempKeyPool(r.Context())
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "读取临时 key 池失败：" + err.Error()})
+		return
+	}
+	var row *bridgedb.TempKeyPoolEntry
+	for i := range rows {
+		if rows[i].Name == strings.TrimSpace(req.Name) {
+			row = &rows[i]
+		}
+	}
+	if row == nil {
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "临时 key 不存在"})
+		return
+	}
+	now := time.Now().UTC()
+	next := *row
+	next.UpdatedAtMS = now.UnixMilli()
+	switch {
+	case req.HTTPStatus == http.StatusOK:
+		next.ConsecutiveFailures, next.QualityFailures = 0, 0
+		next.ProbeStatus, next.ProbeAtMS = "ok", now.UnixMilli()
+		if next.State == bridgedb.TempKeyPoolStateIsolated {
+			next.State, next.IsolatedAtMS, next.IsolateReason = bridgedb.TempKeyPoolStatePooled, 0, ""
+		}
+	case req.HTTPStatus == http.StatusUnauthorized:
+		next.ProbeStatus = "auth_disabled"
+		if next.ConsecutiveFailures < 1 {
+			next.ConsecutiveFailures = 1
+		}
+		next.LastFailureAtMS = now.UnixMilli()
+	case req.HTTPStatus == http.StatusPaymentRequired:
+		next.ProbeStatus = "quota_exhausted"
+		if next.ConsecutiveFailures < 1 {
+			next.ConsecutiveFailures = 1
+		}
+		next.LastFailureAtMS = now.UnixMilli()
+	case req.HTTPStatus == http.StatusTooManyRequests:
+		next.ProbeStatus = "rate_limited"
+		next.ConsecutiveFailures++
+		next.LastFailureAtMS = now.UnixMilli()
+	case req.HTTPStatus == http.StatusServiceUnavailable:
+		next.ProbeStatus = "upstream_down"
+		next.ConsecutiveFailures++
+		next.LastFailureAtMS = now.UnixMilli()
+	case req.HTTPStatus == http.StatusGatewayTimeout || req.HTTPStatus == http.StatusBadGateway:
+		next.ProbeStatus = "timeout"
+		next.ConsecutiveFailures++
+		next.LastFailureAtMS = now.UnixMilli()
+	case req.HTTPStatus == http.StatusBadRequest || req.HTTPStatus == http.StatusNotFound:
+		// Request error: never counts toward the breaker.
+	default:
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "http_status 不在分类表内"})
+		return
+	}
+	st, err := c.openTempKeyDBWrite()
+	if err != nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "统一 DB 不可写：" + err.Error()})
+		return
+	}
+	if _, err := st.UpsertTempKeyPool(r.Context(), next); err != nil {
+		_ = st.Close()
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "证据写入失败：" + err.Error()})
+		return
+	}
+	_ = st.Close()
+	for i := range rows {
+		if rows[i].Name == next.Name {
+			rows[i] = next
+		}
+	}
+	entries := make([]tempkeygate.Entry, 0, len(rows))
+	for _, rw := range rows {
+		entries = append(entries, tempKeyGateEntry(rw))
+	}
+	g := c.tempKeyGate()
+	decision := tempkeygate.Evaluate(tempKeyGateEntry(next), g.Policy(), now)
+	applied := false
+	if (req.Apply || !g.Policy().Shadow) &&
+		(decision.Action == tempkeygate.ActionIsolate || decision.Action == tempkeygate.ActionRemove ||
+			decision.Action == tempkeygate.ActionRetire) {
+		decisions, errs := c.applyTempKeyGate(r.Context(), principalName(r), rows, []tempkeygate.Decision{decision})
+		if len(errs) > 0 {
+			writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "errors": errs})
+			return
+		}
+		decision, applied = decisions[0], decisions[0].Applied
+		rows, _, _ = c.listTempKeyPool(r.Context())
+		entries = entries[:0]
+		for _, rw := range rows {
+			entries = append(entries, tempKeyGateEntry(rw))
+		}
+	} else if req.HTTPStatus == http.StatusOK {
+		_ = c.reconcileTempKeyModels(r.Context())
+	}
+	nextMember := ""
+	if nm, ok := tempkeygate.NextMember(entries, next.Name, now); ok &&
+		(decision.Action == tempkeygate.ActionIsolate || decision.Action == tempkeygate.ActionRemove) {
+		nextMember = nm.Name
+	}
+	c.audit(r, "temp-keys.outcome", next.Entry, true, string(decision.Action)+":"+decision.Reason)
+	writeJSON(w, map[string]any{
+		"ok": true, "name": next.Name, "action": string(decision.Action),
+		"reason": decision.Reason, "applied": applied, "shadow": g.Policy().Shadow,
+		"consecutive_failures": next.ConsecutiveFailures,
+		"next_member":          nextMember,
+		"temp_model":           tempkeygate.TempModelAlias(entries, now),
+		"transfer_chain":       tempkeygate.TransferChain(entries, now),
+	})
 }
