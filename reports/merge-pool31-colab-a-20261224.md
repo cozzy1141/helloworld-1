@@ -81,11 +81,11 @@ git merge --no-ff origin/fix/colab-replenish-r8-20261224 \
 - 命令：`git merge-base --is-ancestor 2b7876d97488c9f5ff4854df97a2cad989402769 HEAD` → rc=0
 - 命令：`git merge-base --is-ancestor a47dfb0ae72a5d0a60a9a9b47fedea089a915fd2 HEAD` → rc=0
 
-## 6. 推送（待执行）
+## 6. 推送结果
 
-- 尝试推送 merge 分支：`git push origin merge/pool31-colab-a-20261224`（预期 broker ref_allow 可能 403）
-- 合入 beta：`git push origin HEAD:beta`
-- ls-remote 回读 beta 新头：待填
+- 尝试推送 merge 分支：`git push origin merge/pool31-colab-a-20261224` → rc=1（403，broker ref_allow 不含 `merge/*`，未创建远端分支）
+- 合入 beta：`git push origin HEAD:beta` → rc=0（`2b7876d..2b4a499  HEAD -> beta`）
+- ls-remote 回读：beta = `2b4a4996eea8c3393ea470d2df64f8c290e69942`；main = `4fe440629ac7b29dc463d5fddb48ba5583e39345`；merge 分支未创建远端 ref。
 
 ## 7. 登记面
 
