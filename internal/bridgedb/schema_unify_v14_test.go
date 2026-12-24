@@ -34,7 +34,15 @@ func TestPartialTimestampLedgerReadOnlyCollision(t *testing.T) {
 
 			// Before the merge: a branch binary has only legacy + this one
 			// timestamp migration. It allocates compatibility version 14.
-			setMigrationRegistry(t, append(append([]migration(nil), legacy...), seed))
+			// A branch binary also carries every earlier timestamp migration;
+		// later ones (e.g. b1 fields) depend on tables they create.
+		seedRegistry := append([]migration(nil), legacy...)
+		for _, m := range timestamps {
+			if m.ID <= seed.ID {
+				seedRegistry = append(seedRegistry, m)
+			}
+		}
+		setMigrationRegistry(t, seedRegistry)
 			branch, err := Open(ctx, Options{Path: path, NoRegister: true})
 			if err != nil {
 				t.Fatalf("seed branch open %s: %v", seed.ID, err)

@@ -556,18 +556,22 @@ func (s *Store) ClaimTask(ctx context.Context, taskID, owner string, ttl time.Du
 		return TaskClaim{}, err
 	}
 	var claim TaskClaim
+	var pending []shadowTransitionCheck
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		c, err := s.claimTaskTx(ctx, tx, taskID, owner, ttl, token, hash)
+		c, err := s.claimTaskTx(ctx, tx, taskID, owner, ttl, token, hash, &pending)
 		claim = c
 		return err
 	})
+	if err == nil {
+		s.runShadowTransitionChecks(ctx, pending)
+	}
 	return claim, err
 }
 
 // claimTaskTx is the single claim CAS shared by ClaimTask and the admission
 // round. It runs inside the caller's transaction so a whole admitted batch and
 // its dedup record commit or roll back together.
-func (s *Store) claimTaskTx(ctx context.Context, tx *sql.Tx, taskID, owner string, ttl time.Duration, token, hash string) (TaskClaim, error) {
+func (s *Store) claimTaskTx(ctx context.Context, tx *sql.Tx, taskID, owner string, ttl time.Duration, token, hash string, pending *[]shadowTransitionCheck) (TaskClaim, error) {
 	if ttl <= 0 {
 		ttl = defaultTaskClaimTTL
 	}
@@ -584,6 +588,7 @@ func (s *Store) claimTaskTx(ctx context.Context, tx *sql.Tx, taskID, owner strin
 				newEpoch, now, taskID, t.State, t.Epoch); err != nil {
 				return TaskClaim{}, err
 			}
+			queueShadowTransition(pending, taskID, t.State, TaskStateQueued, "claim_expired")
 			if err := appendTaskEventTx(ctx, tx, taskID, TaskEventClaimExpired, t.State, TaskStateQueued, t.Source, "expired before claim", taskEventPayload(map[string]any{
 				"owner": t.ClaimOwner, "epoch": t.Epoch, "expires_at": t.ClaimExpiresAt, "new_epoch": newEpoch,
 			}), now); err != nil {
@@ -607,6 +612,7 @@ func (s *Store) claimTaskTx(ctx context.Context, tx *sql.Tx, taskID, owner strin
 	if n != 1 {
 		return TaskClaim{}, fmt.Errorf("%w: task %s claim raced", ErrConflict, taskID)
 	}
+	queueShadowTransition(pending, taskID, TaskStateQueued, TaskStateClaimed, "claim")
 	if err := appendTaskEventTx(ctx, tx, taskID, TaskEventClaimed, TaskStateQueued, TaskStateClaimed, t.Source, "claimed by "+owner, taskEventPayload(map[string]any{
 		"owner": owner, "epoch": newEpoch, "expires_at": expires,
 	}), now); err != nil {
@@ -641,6 +647,7 @@ func (s *Store) StartTask(ctx context.Context, taskID, owner, token string, epoc
 	}
 	now := s.nowMS()
 	var out Task
+	var pending []shadowTransitionCheck
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		t, err := getTaskWith(ctx, tx, taskID)
 		if err != nil {
@@ -668,6 +675,7 @@ func (s *Store) StartTask(ctx context.Context, taskID, owner, token string, epoc
 		if n != 1 {
 			return fmt.Errorf("%w: task %s start raced", ErrConflict, taskID)
 		}
+		queueShadowTransition(&pending, taskID, TaskStateClaimed, TaskStateRunning, "start")
 		if err := appendTaskEventTx(ctx, tx, taskID, TaskEventStarted, TaskStateClaimed, TaskStateRunning, t.Source, "started by "+t.ClaimOwner, taskEventPayload(map[string]any{
 			"owner": t.ClaimOwner, "epoch": t.Epoch,
 		}), now); err != nil {
@@ -676,6 +684,9 @@ func (s *Store) StartTask(ctx context.Context, taskID, owner, token string, epoc
 		out, err = getTaskWith(ctx, tx, taskID)
 		return err
 	})
+	if err == nil {
+		s.runShadowTransitionChecks(ctx, pending)
+	}
 	return out, err
 }
 
@@ -687,6 +698,7 @@ func (s *Store) TransitionTask(ctx context.Context, taskID, toState, owner, toke
 	}
 	now := s.nowMS()
 	var out Task
+	var pending []shadowTransitionCheck
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		t, err := getTaskWith(ctx, tx, taskID)
 		if err != nil {
@@ -732,6 +744,7 @@ func (s *Store) TransitionTask(ctx context.Context, taskID, toState, owner, toke
 		if n != 1 {
 			return fmt.Errorf("%w: task %s transition raced", ErrConflict, taskID)
 		}
+		queueShadowTransition(&pending, taskID, from, toState, "transition_task")
 		kind := toState
 		if toState == TaskStateRunning {
 			kind = TaskEventStarted
@@ -744,6 +757,9 @@ func (s *Store) TransitionTask(ctx context.Context, taskID, toState, owner, toke
 		out, err = getTaskWith(ctx, tx, taskID)
 		return err
 	})
+	if err == nil {
+		s.runShadowTransitionChecks(ctx, pending)
+	}
 	return out, err
 }
 
@@ -789,6 +805,7 @@ func (s *Store) RenewTaskClaim(ctx context.Context, taskID, owner, token string,
 func (s *Store) ReapExpiredTaskClaims(ctx context.Context) ([]TaskClaimReap, error) {
 	now := s.nowMS()
 	var out []TaskClaimReap
+	var pending []shadowTransitionCheck
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `SELECT task_id, COALESCE(state,''), COALESCE(claim_owner,''), COALESCE(claim_expires_at,0), COALESCE(epoch,0), COALESCE(source,'')
 			FROM tasks WHERE task_id IS NOT NULL AND task_id <> '' AND state IN ('claimed','running') AND claim_expires_at > 0 AND claim_expires_at <= ?
@@ -826,6 +843,7 @@ func (s *Store) ReapExpiredTaskClaims(ctx context.Context) ([]TaskClaimReap, err
 			if n != 1 {
 				continue
 			}
+			queueShadowTransition(&pending, r.id, r.state, TaskStateQueued, "reap_expired")
 			if err := appendTaskEventTx(ctx, tx, r.id, TaskEventClaimExpired, r.state, TaskStateQueued, r.source, "claim expired", taskEventPayload(map[string]any{
 				"owner": r.owner, "epoch": r.epoch, "expires_at": r.expires, "new_epoch": newEpoch,
 			}), now); err != nil {
@@ -835,6 +853,9 @@ func (s *Store) ReapExpiredTaskClaims(ctx context.Context) ([]TaskClaimReap, err
 		}
 		return nil
 	})
+	if err == nil {
+		s.runShadowTransitionChecks(ctx, pending)
+	}
 	return out, err
 }
 
