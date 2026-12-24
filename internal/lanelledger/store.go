@@ -407,6 +407,19 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 			if target == StateQueued {
 				target = ""
 			}
+			// blocked is an explicit failure/operator state, stronger than
+			// stalled, and blocked->stalled is deliberately illegal. A
+			// stalled hint against a blocked lane (queue mirror "unknown",
+			// a lagging reconciler) is a demotion, not new information:
+			// ignore it like the queued guard above instead of rejecting
+			// it, which appended an illegal_transition event per pass for
+			// every blocked lane. Terminal disposition of aged blocked
+			// lanes is the reconciler's job (blocked->abandoned at the
+			// zombie threshold); explicit operator moves use
+			// blocked->running/settled/abandoned, which stay legal.
+			if target == StateStalled && x.State == StateBlocked {
+				target = ""
+			}
 		}
 		if target != "" && target != x.State {
 			if !CanTransition(x.State, target) {

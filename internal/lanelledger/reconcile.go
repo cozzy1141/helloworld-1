@@ -663,16 +663,16 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		return "gateway_504_429", fmt.Sprintf("upstream gateway interruption stop=%q error=%q status=%d", tail.StopReason, tail.StopError, tail.StopStatus), "", "gateway_504_429"
 	}
 	if tailOK && tail.RepeatedToolCalls >= 3 && !terminal {
-		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), StateStalled, "repetition"
+		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), stalledWantState(state, stopped, opts), "repetition"
 	}
 	if tailOK && tail.Silent && !terminal {
-		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), StateStalled, "silent_length"
+		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), stalledWantState(state, stopped, opts), "silent_length"
 	}
 	if !terminal && stopped >= opts.ZombieAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), StateStalled, "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), stalledWantState(state, stopped, opts), "stall_zombie"
 	}
 	if !terminal && stopped >= opts.StallAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), StateStalled, "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), stalledWantState(state, stopped, opts), "stall_zombie"
 	}
 	if (state == StateSettled || state == StateMerged) && l.SettledAt > 0 && !isDeliveredState(state) {
 		over := nowMS - l.SettledAt
@@ -687,6 +687,27 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		return "terminal", "terminal state", "", ""
 	}
 	return "unknown", "no decisive evidence", "", ""
+}
+
+// stalledWantState maps a "quiet/stopped" classification to the state the
+// reconciler may actually request. blocked->stalled is deliberately illegal
+// (blocked is an explicit failure/operator state, stronger than stalled, and
+// resumable via blocked->running); requesting it every pass appended one
+// illegal_transition row per blocked lane per pass (207 lanes, 1.5M rows in
+// production). So a blocked lane is never demoted to stalled: before the
+// zombie threshold it stays blocked with no transition requested (stop-retry,
+// disposition still persisted by class), and at/after the zombie threshold it
+// goes straight to the terminal abandoned state (blocked->abandoned is legal),
+// matching the stall_zombie disposition=abandon. Legalizing blocked->stalled
+// instead would only park those lanes in a non-terminal state forever.
+func stalledWantState(state string, stopped int64, opts ReconcileOptions) string {
+	if state != StateBlocked {
+		return StateStalled
+	}
+	if stopped >= opts.ZombieAfter.Milliseconds() {
+		return StateAbandoned
+	}
+	return ""
 }
 
 func leaseMigrationTerminal(l Lane) bool {
