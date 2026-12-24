@@ -2,21 +2,28 @@ package sessionclient
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/stickland1101/bridge/internal/server"
 )
 
-// 端到端冒烟：真实 pump + 执行端 server 跑 cat，回传的大工具结果必须在
-// 隧道前被截断并落盘；连续 usage_update 必须降频；其余行不丢。
+// 端到端冒烟：真实 pump + 执行端 server 跑 cat，大工具结果必须在执行端
+// wire 侧（入环/上隧道前）被截断、全文落执行端 artifact，控制面认
+// [bridge-truncated 标记不重复截；连续 usage_update 必须降频；其余行不丢。
 func TestPumpCapsToolResultEndToEnd(t *testing.T) {
 	tmp := t.TempDir()
 	t.Setenv("BRIDGE_SESSION_TMP", tmp)
 	t.Setenv("BRIDGE_ACP_TOOL_RESULT_MAX_BYTES", "4096")
+	wireArtifacts := filepath.Join(tmp, "wire-artifacts")
+	t.Setenv("BRIDGE_WIRE_TOOL_ARTIFACT_DIR", wireArtifacts)
 
 	h := newHarness(t, server.Config{})
 	in := NewInput(8 << 20)
@@ -39,8 +46,10 @@ func TestPumpCapsToolResultEndToEnd(t *testing.T) {
 	if len(got) >= script.Len()/2 {
 		t.Fatalf("回传未瘦身：in=%d out=%d", script.Len(), len(got))
 	}
-	if !strings.Contains(got, "bridge truncated") {
-		t.Fatalf("缺少截断摘要：%.300q", got)
+	sum := sha256.Sum256([]byte(big))
+	if !strings.Contains(got, "[bridge-truncated") ||
+		!strings.Contains(got, "sha256="+hex.EncodeToString(sum[:])) {
+		t.Fatalf("缺少 wire 截断标记/hash：%.300q", got)
 	}
 	if n := strings.Count(got, `"usage_update"`); n < 1 || n > 2 {
 		t.Fatalf("usage_update 应降频到 1-2 条（首条+末条），got %d", n)
@@ -49,58 +58,21 @@ func TestPumpCapsToolResultEndToEnd(t *testing.T) {
 		t.Fatal("工具结果行本身不应被丢")
 	}
 
-	var spooled []string
-	if err := filepath.WalkDir(tmp, func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() {
-			spooled = append(spooled, p)
-		}
-		return nil
-	}); err != nil {
+	// 全文在执行端 wire artifact（zstd，文件名=sha256），可完整取回；
+	// 控制面 spool 不再持有原文（不重复截的代价/契约）。
+	artPath := filepath.Join(wireArtifacts, hex.EncodeToString(sum[:])+".zst")
+	payload, err := os.ReadFile(artPath)
+	if err != nil {
+		t.Fatalf("wire artifact 不存在：%v", err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spooled) == 0 {
-		t.Fatalf("原文未落盘到 %s", tmp)
-	}
-	raw, err := os.ReadFile(spooled[0])
-	if err != nil || !strings.Contains(string(raw), big) {
-		t.Fatalf("落盘原文不可回取：err=%v len=%d", err, len(raw))
-	}
-	// 落盘摘要里的路径必须真实存在。
-	var upd struct {
-		Params struct {
-			Update map[string]json.RawMessage `json:"update"`
-		} `json:"params"`
-	}
-	line := strings.SplitN(got, "\n", 2)[0]
-	if err := json.Unmarshal([]byte(line), &upd); err == nil {
-		if itemsRaw, ok := upd.Params.Update["content"]; ok {
-			var items []map[string]any
-			_ = json.Unmarshal(itemsRaw, &items)
-			if len(items) > 0 {
-				if inner, _ := items[0]["content"].(map[string]any); inner != nil {
-					if txt, _ := inner["text"].(string); txt != "" {
-						if p := spoolPathFrom(t, txt); p != "" {
-							if _, err := os.Stat(p); err != nil {
-								t.Fatalf("摘要中的 spool 路径不可达：%v", err)
-							}
-							var env map[string]any
-							if err := json.Unmarshal([]byte(txt), &env); err == nil {
-								id, _ := env["artifact_id"].(string)
-								// <root>/<pump>/s1/artifacts/<id>.bin -> root=<pump>
-								root := filepath.Dir(filepath.Dir(filepath.Dir(p)))
-								full, err := fetchToolArtifact(root, "s1", id)
-								if err != nil || string(full) != big {
-									t.Fatalf("pump artifact 取回失败：err=%v len=%d", err, len(full))
-								}
-								if _, err := fetchToolArtifact(root, "s2", id); err == nil {
-									t.Fatal("pump artifact 跨会话取回应被拒绝")
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+	defer dec.Close()
+	full, err := dec.DecodeAll(payload, nil)
+	if err != nil || string(full) != big {
+		t.Fatalf("wire artifact 取回不一致：err=%v len=%d want=%d", err, len(full), len(big))
 	}
 }
 

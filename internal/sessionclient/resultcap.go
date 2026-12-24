@@ -17,6 +17,7 @@ package sessionclient
 // 解析失败、非目标类型一律不改写，绝不丢行。未截断结果与今天逐字节相同。
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -210,7 +211,14 @@ func (c *resultCapper) capUpdate(sessionID string, upd map[string]json.RawMessag
 	before, after := 0, 0
 	changed := false
 
-	if raw, ok := upd["content"]; ok {
+	// wire 侧（执行端）已截断的结果自带 [bridge-truncated 标记与原长/hash，
+	// 全文在执行端 artifact；控制面不再重复截，避免 spool 只剩截断版、
+	// 原文取回契约被静默破坏。
+	wireTruncated := func(raw json.RawMessage) bool {
+		return bytes.Contains(raw, []byte("[bridge-truncated"))
+	}
+
+	if raw, ok := upd["content"]; ok && !wireTruncated(raw) {
 		before += len(raw)
 		var items []json.RawMessage
 		if json.Unmarshal(raw, &items) == nil {
@@ -225,7 +233,7 @@ func (c *resultCapper) capUpdate(sessionID string, upd map[string]json.RawMessag
 		after += len(upd["content"])
 	}
 
-	if raw, ok := upd["rawOutput"]; ok {
+	if raw, ok := upd["rawOutput"]; ok && !wireTruncated(raw) {
 		before += len(raw)
 		if len(raw) > capBytes {
 			if s, isStr := rawString(upd, "rawOutput"); isStr {

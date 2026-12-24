@@ -40,6 +40,10 @@ type TruncateConfig struct {
 	TailBytes      int
 	ArtifactDir    string
 	MarkerTokens   []string
+	// NoDedup 关闭 exact-repeat/delta 引用替代，只做超阈值截断。
+	// wire 侧（执行端 stdout 上隧道前）用它：每条工具结果必须自包含
+	// 头尾+标记，模型/控制面不依赖此前帧里的全文引用。
+	NoDedup bool
 }
 
 func (c TruncateConfig) normalized() TruncateConfig {
@@ -62,7 +66,7 @@ func (c TruncateConfig) normalized() TruncateConfig {
 		c.TailBytes = effective / 4
 	}
 	if len(c.MarkerTokens) == 0 {
-		c.MarkerTokens = []string{"-DONE", "MARKER", "SMOKE"}
+		c.MarkerTokens = []string{"-DONE", "MARKER", "SMOKE", "[bridge-truncated", "bridge truncated"}
 	}
 	return c
 }
@@ -229,7 +233,7 @@ func (p *Processor) ProcessLine(line []byte) ([]byte, error) {
 		}
 		overCap := p.cfg.MaxBytes > 0 && len(s) > p.cfg.MaxBytes
 		overBreaker := p.cfg.BreakerBytes > 0 && int64(len(s)) >= p.cfg.BreakerBytes
-		if !overCap && !overBreaker && !p.maybeRepeat(toolID, s) {
+		if !overCap && !overBreaker && (p.cfg.NoDedup || !p.maybeRepeat(toolID, s)) {
 			return s
 		}
 		rep, err := p.truncate(toolID, s)
@@ -280,7 +284,7 @@ func (p *Processor) truncate(toolID, s string) (string, error) {
 	overBreaker := p.cfg.BreakerBytes > 0 && int64(len(s)) >= p.cfg.BreakerBytes
 	var rep string
 	switch {
-	case prev != nil && prev.hash != hash && prev.full > 0 && len(s) > prev.full && p.hasPrefixArtifact(prev.hash, prev.full, s):
+	case !p.cfg.NoDedup && prev != nil && prev.hash != hash && prev.full > 0 && len(s) > prev.full && p.hasPrefixArtifact(prev.hash, prev.full, s):
 		if _, err := p.writeArtifact(hash, s, toolID); err != nil {
 			return "", err
 		}
@@ -288,7 +292,7 @@ func (p *Processor) truncate(toolID, s string) (string, error) {
 		rep = fmt.Sprintf("[bridge-delta base=%s off=%d sha256=%s bytes=%d ref=artifact:%s]\n%s",
 			prev.hash, prev.full, hash, len(s), hash, p.clip(suffix))
 		p.stats.Delta++
-	case p.seen[hash] != nil && p.seen[hash].count > 0:
+	case !p.cfg.NoDedup && p.seen[hash] != nil && p.seen[hash].count > 0:
 		// Only replace by a reference when it actually saves bytes: a small
 		// tool result stays verbatim (PASS_TO_PASS: small results unchanged).
 		ref := fmt.Sprintf("[bridge-repeat sha256=%s bytes=%d ref=artifact:%s]", hash, len(s), hash)
