@@ -102,6 +102,10 @@ type ReconcileOptions struct {
 	// count computed once per pass (see trailingSpawnCancelledStreak);
 	// >=3 raises requeue backoff one tier.
 	spawnCancelledStreak int
+	// MaterializeFourFail judges four failure classes + stock closeout
+	// and persists metrics_samples source=four-fail. Opt-in default
+	// off; reconciler-owner defaults on. BRIDGE_FOURFAIL=off kills.
+	MaterializeFourFail bool
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -176,6 +180,8 @@ type LaneReconcileResult struct {
 	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
 	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
 	SpawnGuard  *SpawnGuard       `json:"spawn_guard,omitempty"`
+	// FourFail is this pass's four-class + stock verdicts. Nil when off.
+	FourFail *FourFailReport `json:"four_fail,omitempty"`
 	Errors      []string          `json:"errors,omitempty"`
 }
 
@@ -383,6 +389,13 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		res.SpawnGuard = &guard
 		if err := l.WriteSpawnGuard(ctx, guard); err != nil {
 			res.Errors = append(res.Errors, "spawn guard: "+err.Error())
+		}
+	}
+	if opts.MaterializeFourFail && !fourFailDisabled() {
+		rep := ComputeFourFail(res.Rows, opts.Now.UnixMilli(), DefaultFourFailStaleHours)
+		res.FourFail = &rep
+		if err := l.WriteFourFail(ctx, rep); err != nil {
+			res.Errors = append(res.Errors, "four-fail: "+err.Error())
 		}
 	}
 	if opts.MaterializeQueueBindings {
