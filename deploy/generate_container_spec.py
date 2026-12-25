@@ -78,7 +78,9 @@ def normalize_volumes(volumes):
 
 def runtime_definition(service: dict) -> dict:
     # build/VERSION is an image construction input, not container runtime state.
-    skip = {"build", "profiles", "depends_on", "container_name"}
+    # depends_on is runtime ordering data: deploy-agent waits on
+    # condition: service_healthy, so the spec must carry it.
+    skip = {"build", "profiles", "container_name"}
     out = {}
     for key in sorted(service):
         if key in skip:
