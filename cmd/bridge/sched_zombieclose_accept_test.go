@@ -128,7 +128,7 @@ func TestZombieSessionClosedViaOfficialAPI(t *testing.T) {
 	writeOldTranscript(t, home, "pi-remote", "fixture-ext-5663", 36*time.Hour, `{"k":"header"}`+"\n")
 
 	bin := buildBridgeBinary(t)
-	cmd := exec.Command(bin, "sched", "close-zombies", "-apply", "-allow-short-window", "-sample-window", "100ms")
+	cmd := exec.Command(bin, "sched", "close-zombies", "-apply", "-apply-ack", "keeper-reviewed-zombie-dryrun", "-allow-short-window", "-sample-window", "100ms")
 	cmd.Env = append(os.Environ(),
 		"HOME="+home,
 		"CODEG_TOKEN="+token,

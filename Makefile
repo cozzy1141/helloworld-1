@@ -22,6 +22,7 @@ REGRESS_ENV := $(TEST_ENV) RELAY_PORT=$(RELAY_PORT) BACKEND_PORT=$(BACKEND_PORT)
 	lint vuln dist specs sec-check test-lane-notify test-lane-image test-control-image test-transcript-retention \
 	test-session-backups-retention test-session-archive-retention test-disk-watermark-governor test-image-retention \
 	test-disk-retention test-disk-retention-cron test-disk-retention-wiring test-disk-unit-scope \
+	test-zombieclose-wiring \
 	test-disk-retention-apply-gate test-retention-apply-r2 test-retention-enable-r2 \
 	disk-retention-cron-install disk-retention-cron-check \
 	disk-retention-cron-apply-install disk-retention-cron-apply-check \
@@ -167,6 +168,10 @@ test-disk-retention-wiring:
 # disk/retention systemd unit scope 钉：User=/HOME= 防 system 误装 %h=/root。
 test-disk-unit-scope:
 	python3 deploy/test_disk_unit_scope.py
+
+# 僵尸 session 收口调度接线：unit 身份钉/timer 指向/cron 绝对路径/默认 dry-run/apply ack 门。
+test-zombieclose-wiring:
+	python3 deploy/test_zombieclose_wiring.py
 
 # deploy agent：单测 + 冷启接线验收（真 ExecStart/Environment 消费者加载；无 docker 租约时冒烟如实 UNKNOWN）。
 test-deploy-agent:

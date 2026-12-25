@@ -11,6 +11,17 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# Installer deploy/channel-health-probe/deploy-ensure.sh installs into ~/.config/systemd/user and activates via systemctl --user (install.sh copies this template verbatim); the /etc/cron.d twin is the fallback scheduler, never both.
 ExecStart=/bin/sh -c '%h/bridge/deploy/channel-health-probe/run-probe.sh >> %h/.local/state/bridge/channel-health-probe.log 2>&1'
 Nice=10
 IOSchedulingClass=idle

@@ -95,7 +95,7 @@ func TestProviderTelemetryMarksStaleAndSyntheticProjection(t *testing.T) {
 	if v.Complete {
 		t.Fatalf("provider-status projection cannot be complete measured telemetry: %+v", v)
 	}
-	est := providerTelemetryView("colab-a", 0, 0.5, 40, now)
+	est := providerTelemetryView("colab-a", 0, 0.5, 40, nil, nil, nil, nil, now)
 	if !est.Stale || est.StaleReason != "missing_timestamp" || est.Source != telemetry.SourceProviderStatus {
 		t.Fatalf("missing provider timestamp must be stale: %+v", est)
 	}

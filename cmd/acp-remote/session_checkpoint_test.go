@@ -34,6 +34,20 @@ func TestCheckpointPushIntervalFromEnv(t *testing.T) {
 	}
 }
 
+func TestCheckpointPushShadowFromEnv(t *testing.T) {
+	for val, want := range map[string]bool{
+		"": false, "on": false, "live": false,
+		"shadow": true, "SHADOW": true, "dry-run": true,
+	} {
+		if got := checkpointPushShadowFromEnv(func(string) string { return val }); got != want {
+			t.Errorf("BRIDGE_CHECKPOINT_PUSH_MODE=%q got=%v want=%v", val, got, want)
+		}
+	}
+	if checkpointPushShadowFromEnv(nil) {
+		t.Error("nil getenv must not enable shadow")
+	}
+}
+
 func TestCheckpointRefForPrefersLaneAndSanitizes(t *testing.T) {
 	ref, id := checkpointRefFor([]string{"BRIDGE_LANE_ID=lane-ckpt-1"}, "trace/other", "sid")
 	if ref != "refs/heads/wip/lane-ckpt-1" || id != "lane-ckpt-1" {

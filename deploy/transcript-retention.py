@@ -79,6 +79,7 @@ Exit codes: 0 ok (including dry-run), 1 --check found nothing,
 """
 import argparse
 import gzip
+import importlib.util
 import hashlib
 import os
 import stat as statmod
@@ -93,6 +94,22 @@ TAIL_WINDOW = 128 << 10
 ENV_COMPRESS = "BRIDGE_TRANSCRIPT_COMPRESS_DAYS"
 ENV_DELETE = "BRIDGE_TRANSCRIPT_DELETE_DAYS"
 ENV_SETTLE = "BRIDGE_TRANSCRIPT_SETTLE_SECONDS"
+
+def _load_redact():
+    # Sibling load (scripts are loaded by path / run from cron): fail
+    # closed at import time rather than archiving unredacted transcripts.
+    _path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "transcript_redact.py")
+    _spec = importlib.util.spec_from_file_location(
+        "bridge_transcript_redact", _path)
+    if _spec is None or _spec.loader is None:
+        raise RuntimeError("cannot load %s" % _path)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    return _mod
+
+
+REDACT = _load_redact()
 
 
 class Config:
@@ -234,13 +251,14 @@ def compress_file(path, snap):
         with open(path, "rb") as src, \
                 gzip.GzipFile(filename=tmp_path, mode="wb", compresslevel=6,
                               mtime=int(st.st_mtime)) as dst:
-            while True:
-                chunk = src.read(1 << 20)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                dst.write(chunk)
-                bytes_in += len(chunk)
+            # Redact credentials before gzip; bytes_in/hasher describe
+            # the redacted stream actually archived.
+            class _HashingWriter:
+                def write(self, data):
+                    hasher.update(data)
+                    return dst.write(data)
+            bytes_in, _redacted = REDACT.redact_stream(
+                src, _HashingWriter())
         if snapshot(path) != snap:
             raise RuntimeError("changed-during-compress")
         # Verify by decompressing: size + sha256 must match what we read.
