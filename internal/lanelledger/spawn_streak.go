@@ -27,6 +27,8 @@ type StreakVerdict struct {
 	ExcludedPreEpoch int    `json:"excluded_pre_epoch"`
 	ExcludedNoStart  int    `json:"excluded_no_start"`
 	PendingBarrier   int    `json:"pending_barrier"`
+	EpochSource      string `json:"epoch_source,omitempty"`
+	GeneratedAtMS    int64  `json:"generated_at_ms,omitempty"`
 }
 
 // JudgeZeroCancelledStreak counts the trailing run of mature,
