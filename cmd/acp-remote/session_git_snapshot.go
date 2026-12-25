@@ -51,12 +51,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/klauspost/compress/zstd"
-	"github.com/stickland1101/bridge/internal/blobcaswire"
 	"github.com/stickland1101/bridge/internal/client"
 )
 
@@ -76,12 +74,6 @@ const (
 	// deploy/disk-retention-policy.json session_git.history_max_bytes 对齐。
 	gitSnapshotHistoryMaxBytes int64 = 64 << 20
 	gitSnapshotVersion               = 2
-	// sessionGitHashOnlyMaxAge 是 hash-only 连续复用的上限：未跟踪文件
-	// fingerprint 用 path+size+mtime（不哈希内容，避免凭据文件内容进
-	// hash），同 size+mtime 的内容变更是盲区；30min 强制全量核对一次
-	// 兜底。来源：2026-12-24 流量去重；复审触发：fingerprint 改内容
-	// 哈希或实测盲区命中。
-	sessionGitHashOnlyMaxAge = 30 * time.Minute
 )
 
 // snapshotSkipped 记录被跳过内容（只记路径/原因/大小，不记内容）。
@@ -116,12 +108,6 @@ type snapshotRepo struct {
 	Skipped            []snapshotSkipped `json:"skipped,omitempty"`
 	IsWorktree         bool              `json:"is_worktree,omitempty"`
 	GitDir             string            `json:"git_dir,omitempty"`
-	// Fingerprint 是远端算的内容指纹（HEAD+status+diff hash+未跟踪
-	// path/size/mtime 的 sha256）：无变更时只传它，不重传 diff/内容。
-	Fingerprint string `json:"fingerprint,omitempty"`
-	// HashOnly 表示本轮只传了 fingerprint，Diff/UntrackedContents
-	// 复用上一份快照（内容经 fingerprint 证明未变）。
-	HashOnly bool `json:"hash_only,omitempty"`
 	// 周期 checkpoint 自动推支状态（由 session_checkpoint.go 写入）。
 	CheckpointRef         string `json:"checkpoint_ref,omitempty"`
 	CheckpointCommit      string `json:"checkpoint_commit,omitempty"`
@@ -242,10 +228,27 @@ func isBinarySnapshotExt(base string) bool {
 }
 
 // classifySnapshotPath 返回跳过原因；空串表示可以抓内容（仍需过二进制检测）。
+// isSelfPreserveSnapshotPath 识别 bridge 自身的恢复导出目录
+// .bridge-preserve/<trace>/（patch+未跟踪副本）。它若被当未跟踪文件
+// 递归收录进下一份快照，每周期自我膨胀，必须在抓取层排除；
+// 同类自引用还有 .git 内部文件（ls-files 本不列，防御性一并排）。
+func isSelfPreserveSnapshotPath(rel string) bool {
+	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "./")
+	for _, seg := range strings.Split(strings.ToLower(rel), "/") {
+		if seg == ".bridge-preserve" || seg == ".git" {
+			return true
+		}
+	}
+	return false
+}
+
 func classifySnapshotPath(rel string, size int64) string {
 	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "./")
 	low := strings.ToLower(rel)
 	base := path.Base(low)
+	if isSelfPreserveSnapshotPath(rel) {
+		return "self_preserve"
+	}
 	if isCredentialSnapshotPath(low, base) {
 		return "credential"
 	}
@@ -274,7 +277,6 @@ type snapshotRepoMeta struct {
 	Head        string
 	Branch      string
 	GitDir      string
-	Fingerprint string
 	StatusLines int
 	Status      []string
 	Untracked   []string
@@ -306,15 +308,6 @@ git diff --name-only HEAD 2>/dev/null | while IFS= read -r f; do
   printf '%s\t%s\n' "$sz" "$f"
 done
 echo "@NUMSTAT"; git diff --numstat HEAD 2>/dev/null
-echo "@FINGERPRINT"
-{ git rev-parse HEAD 2>/dev/null
-  git status --porcelain=v1 --untracked-files=normal 2>/dev/null
-  git diff HEAD 2>/dev/null | sha256sum 2>/dev/null
-  git ls-files --others --exclude-standard 2>/dev/null | while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    stat -c '%n %s %y' -- "$f" 2>/dev/null
-  done
-} | sha256sum 2>/dev/null | cut -d' ' -f1
 echo "@END"`
 
 func parseSnapshotRepoMeta(out string) *snapshotRepoMeta {
@@ -328,7 +321,7 @@ func parseSnapshotRepoMeta(out string) *snapshotRepoMeta {
 		line = strings.TrimRight(line, "\r")
 		switch line {
 		case "@HEAD", "@BRANCH", "@GITDIR", "@STATUS", "@UNTRACKED", "@UNTRACKED_SIZES",
-			"@TRACKED", "@TRACKED_SIZES", "@NUMSTAT", "@FINGERPRINT", "@END":
+			"@TRACKED", "@TRACKED_SIZES", "@NUMSTAT", "@END":
 			section = line
 			continue
 		}
@@ -344,10 +337,6 @@ func parseSnapshotRepoMeta(out string) *snapshotRepoMeta {
 		case "@GITDIR":
 			if meta.GitDir == "" && strings.TrimSpace(line) != "" {
 				meta.GitDir = strings.TrimSpace(line)
-			}
-		case "@FINGERPRINT":
-			if meta.Fingerprint == "" && strings.TrimSpace(line) != "" {
-				meta.Fingerprint = strings.TrimSpace(line)
 			}
 		case "@STATUS":
 			if strings.TrimSpace(line) != "" {
@@ -424,11 +413,7 @@ done`, "sh", dir}, "/tmp", 15)
 	return repos, nil
 }
 
-// captureRemoteRepoSnapshot 抓单个仓库快照。prev 非 nil 且远端
-// fingerprint 与 prev 一致时走 hash-only：只传了 meta+hash，diff 与
-// 未跟踪内容复用 prev，不再发内容抓取 exec（90s 周期下这是第三遍重复
-// 传输的主体）。fingerprint 缺失（旧端无 sha256sum 等）时 fail-open 全量。
-func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath string, prev *snapshotRepo) (*snapshotRepo, error) {
+func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath string) (*snapshotRepo, error) {
 	out, code, err := snapshotExec(ctx, ex,
 		[]string{"/bin/sh", "-c", snapshotRepoMetaScript, "sh", repoPath}, "/tmp", 20)
 	if err != nil {
@@ -441,16 +426,6 @@ func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath 
 	if meta.Head == "" {
 		return nil, fmt.Errorf("repo %s has no HEAD", repoPath)
 	}
-	if prev != nil && prev.Path == repoPath && meta.Fingerprint != "" &&
-		prev.Fingerprint == meta.Fingerprint {
-		reused := *prev
-		reused.Head = meta.Head
-		reused.Branch = meta.Branch
-		reused.StatusLines = meta.StatusLines
-		reused.GitDir = meta.GitDir
-		reused.HashOnly = true
-		return &reused, nil
-	}
 	repo := &snapshotRepo{
 		Path:        repoPath,
 		Head:        meta.Head,
@@ -459,7 +434,6 @@ func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath 
 		Dirty:       meta.StatusLines > 0,
 		IsWorktree:  strings.Contains(meta.GitDir, "/worktrees/") || strings.Contains(meta.GitDir, ".git/worktrees"),
 		GitDir:      meta.GitDir,
-		Fingerprint: meta.Fingerprint,
 	}
 	// 已跟踪改动：先按排除清单/二进制/大文件筛选，再只对允许路径拿 diff。
 	var diffPaths []string
@@ -504,7 +478,14 @@ printf '\n@ENDDIFF\n'`
 	// 未跟踪清单 + 内容。
 	var fetchPaths []string
 	var total int64
+	preserveSkipped := 0
 	for i, p := range meta.Untracked {
+		if isSelfPreserveSnapshotPath(p) {
+			// 自引用导出目录：不进清单/内容，只聚合记一条 skipped，
+			// 避免递归项本身占满 512 清单上限。
+			preserveSkipped++
+			continue
+		}
 		if i >= maxPreservedUntracked {
 			repo.UntrackedTruncated = true
 			repo.Skipped = append(repo.Skipped, snapshotSkipped{Path: "*", Reason: "untracked_list_truncated_at_512"})
@@ -522,6 +503,10 @@ printf '\n@ENDDIFF\n'`
 		}
 		total += sz
 		fetchPaths = append(fetchPaths, p)
+	}
+	if preserveSkipped > 0 {
+		repo.Skipped = append(repo.Skipped, snapshotSkipped{
+			Path: ".bridge-preserve", Reason: "self_preserve", Size: int64(preserveSkipped)})
 	}
 	if len(fetchPaths) > 0 {
 		contents, skipped := fetchUntrackedContents(ctx, ex, repoPath, fetchPaths, meta.UntrackedSz)
@@ -643,14 +628,8 @@ func fetchUntrackedContents(ctx context.Context, ex snapshotExecer, repoPath str
 	return files, skipped
 }
 
-// captureRemoteGitSnapshot 是本会话隔离目录的远端快照入口（无 prev，全量）。
+// captureRemoteGitSnapshot 是本会话隔离目录的远端快照入口。
 func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time) (*gitSnapshot, error) {
-	return captureRemoteGitSnapshotPrev(ctx, ex, trace, sid, explicit, sessionStart, nil)
-}
-
-// captureRemoteGitSnapshotPrev 同上，但带上一份快照：fingerprint 未变的
-// 仓库走 hash-only（只传 hash，内容复用 prev）。
-func captureRemoteGitSnapshotPrev(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time, prev *gitSnapshot) (*gitSnapshot, error) {
 	if ex == nil {
 		return nil, fmt.Errorf("nil executor")
 	}
@@ -682,16 +661,7 @@ func captureRemoteGitSnapshotPrev(ctx context.Context, ex snapshotExecer, trace,
 			repos = repos[:maxIsolationReposPerDir]
 		}
 		for _, rp := range repos {
-			var prevRepo *snapshotRepo
-			if prev != nil {
-				for i := range prev.Repos {
-					if prev.Repos[i].Path == rp {
-						prevRepo = &prev.Repos[i]
-						break
-					}
-				}
-			}
-			repo, cerr := captureRemoteRepoSnapshot(ctx, ex, rp, prevRepo)
+			repo, cerr := captureRemoteRepoSnapshot(ctx, ex, rp)
 			if cerr != nil {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("repo %s: %v", rp, cerr))
 				continue
@@ -925,10 +895,17 @@ type snapshotWriteStats struct {
 	DedupHit            bool
 	ShadowLine          string
 	Fallback            string
+	// Blob* 是 blob 接线账（session_git_blob.go）：mode/抽取字段数/字节。
+	BlobMode  snapshotBlobMode
+	BlobRefs  int
+	BlobBytes int64
 }
 
-// snapshotRef 是 v3 引用文件：真正的快照在同目录 objects/<sha256>.json.zst。
-// 引用文件保持明文 JSON，reader 与 retention 至少能安全识别/保守保留。
+// snapshotRef 是 v3 引用文件：真正的快照在全局 CAS
+// <session-git>/objects/<sha256>.json.zst（旧版在会话目录 objects/ 下，
+// reader 双兼容）。引用文件保持明文 JSON，reader 与 retention 至少能
+// 安全识别/保守保留。全局对象跨 session 去重；孤儿回收归 retention
+// 认 v3 引用后全量扫引用再删，writer 不删全局对象（怕误删他人引用）。
 type snapshotRef struct {
 	Version     int    `json:"v"`
 	Encoding    string `json:"enc"`
@@ -938,10 +915,17 @@ type snapshotRef struct {
 	StoredBytes int64  `json:"stored_bytes"`
 	Trace       string `json:"trace,omitempty"`
 	SID         string `json:"sid,omitempty"`
+	// Blob 表示对象 payload 内含 $blob 引用，读端须 Expand 还原。
+	Blob bool `json:"blob,omitempty"`
 }
 
 func snapshotObjectPath(histDir, ref string) string {
 	return filepath.Join(histDir, "objects", ref+".json.zst")
+}
+
+// snapshotGlobalObjectPath 是全局 CAS 对象路径（dir 为 session-git 根）。
+func snapshotGlobalObjectPath(dir, ref string) string {
+	return filepath.Join(dir, "objects", ref+".json.zst")
 }
 
 func zstdEncode(data []byte) ([]byte, error) {
@@ -962,11 +946,14 @@ func zstdDecode(data []byte) ([]byte, error) {
 	return dec.DecodeAll(data, nil)
 }
 
-// canonicalSnapshotPayload 把易变的 At 清零后序列化：相同工作区内容跨周期
-// 复用同一个对象；At 由引用文件携带。
+// canonicalSnapshotPayload 把易变的 At 与会话身份 Trace/SID 清零后
+// 序列化：相同工作区内容跨周期、跨 session 复用同一个全局 CAS 对象；
+// At/Trace/SID 由引用文件携带，reader 恢复。
 func canonicalSnapshotPayload(snap *gitSnapshot) ([]byte, string, error) {
 	clone := *snap
 	clone.At = 0
+	clone.Trace = ""
+	clone.SID = ""
 	data, err := json.Marshal(&clone)
 	if err != nil {
 		return nil, "", err
@@ -1023,21 +1010,44 @@ func writeLegacyGitSnapshot(dir, trace, sid string, data []byte) (string, int64,
 }
 
 func writeDedupZstdGitSnapshot(dir, trace, sid string, snap *gitSnapshot) (snapshotWriteStats, error) {
-	stats := snapshotWriteStats{Mode: snapshotStoreOn}
+	return writeDedupZstdGitSnapshotMode(dir, trace, sid, snap, snapshotBlobOff)
+}
+
+func writeDedupZstdGitSnapshotMode(dir, trace, sid string, snap *gitSnapshot, blobMode snapshotBlobMode) (snapshotWriteStats, error) {
+	stats := snapshotWriteStats{Mode: snapshotStoreOn, BlobMode: blobMode}
 	payload, ref, err := canonicalSnapshotPayload(snap)
 	if err != nil {
 		return stats, err
 	}
-	stats.RawBytes = int64(len(payload))
-	if bw := blobCASWire(); bw != nil {
-		if ext, xerr := bw.ExtractSnapshot(payload); xerr == nil {
-			payload = ext
-		} else {
+	if blobMode == snapshotBlobOn {
+		// 大字段抽进全局 blob CAS，payload 只留 $blob 引用；抽取后
+		// 再哈希，相同内容（含相同引用）仍同 ref、零写入判定不变。
+		extracted, refs, blobBytes, xerr := extractSnapshotPayloadBlobs(dir, payload)
+		if xerr != nil {
 			return stats, xerr
 		}
+		payload = extracted
+		stats.BlobRefs = refs
+		stats.BlobBytes = blobBytes
+		sum := sha256.Sum256(payload)
+		ref = hex.EncodeToString(sum[:])
 	}
+	stats.RawBytes = int64(len(payload))
 	histDir := filepath.Join(dir, sessionSnapshotHistoryKey(trace, sid))
-	objPath := snapshotObjectPath(histDir, ref)
+	objPath := snapshotGlobalObjectPath(dir, ref)
+	latest := filepath.Join(dir, snapshotFileKey(trace, sid)+".json")
+	// 指纹未变零写入：latest 引用已指向同一对象且对象在盘，
+	// 本周期不写对象、不重写引用、不新增历史、不跑 prune。
+	if raw, rerr := os.ReadFile(latest); rerr == nil {
+		if cur, ok := parseSnapshotRef(raw); ok && cur.Ref == ref {
+			if info, statErr := os.Stat(objPath); statErr == nil {
+				stats.DedupHit = true
+				stats.ZstdBytes = info.Size()
+				stats.ProjectedWriteBytes = 0
+				return stats, nil
+			}
+		}
+	}
 	var stored int64
 	if info, statErr := os.Stat(objPath); statErr == nil {
 		stats.DedupHit = true
@@ -1056,14 +1066,13 @@ func writeDedupZstdGitSnapshot(dir, trace, sid string, snap *gitSnapshot) (snaps
 	refDoc := snapshotRef{
 		Version: snapshotRefVersion, Encoding: snapshotRefEncoding, Ref: ref,
 		At: snap.At, RawBytes: int64(len(payload)), StoredBytes: stored,
-		Trace: snap.Trace, SID: snap.SID,
+		Trace: snap.Trace, SID: snap.SID, Blob: stats.BlobRefs > 0,
 	}
 	refData, err := json.Marshal(&refDoc)
 	if err != nil {
 		return stats, err
 	}
 	line := append(refData, '\n')
-	latest := filepath.Join(dir, snapshotFileKey(trace, sid)+".json")
 	if err := writeJSONAtomic(latest, line); err != nil {
 		return stats, err
 	}
@@ -1091,7 +1100,9 @@ func shadowSnapshotStats(dir, trace, sid string, snap *gitSnapshot, legacyBytes 
 	}
 	stats.ZstdBytes = int64(len(compressed))
 	histDir := filepath.Join(dir, sessionSnapshotHistoryKey(trace, sid))
-	if _, err := os.Stat(snapshotObjectPath(histDir, ref)); err == nil {
+	if _, err := os.Stat(snapshotGlobalObjectPath(dir, ref)); err == nil {
+		stats.DedupHit = true
+	} else if _, err := os.Stat(snapshotObjectPath(histDir, ref)); err == nil {
 		stats.DedupHit = true
 	}
 	refDoc := snapshotRef{
@@ -1155,11 +1166,90 @@ func pruneSnapshotObjects(histDir, latestPath string) {
 	}
 }
 
+// —— flag canary 自检（翻 BRIDGE_SESSION_GIT_SNAPSHOT_DEDUP_ZSTD 前置）——
+// 代码内可执行检查，不改 flag 默认值：启用认领方先跑本检查全绿，
+// 再 shadow 一窗看 SESSION-GIT-DEDUP-SHADOW 行，最后翻 on。
+type snapshotCanaryCheck struct {
+	Name   string
+	OK     bool
+	Detail string
+}
+
+type snapshotCanaryReport struct {
+	OK          bool
+	DefaultMode snapshotStoreMode
+	Checks      []snapshotCanaryCheck
+}
+
+func snapshotDedupZstdCanaryCheck() snapshotCanaryReport {
+	rep := snapshotCanaryReport{DefaultMode: snapshotStoreModeFromEnv(func(string) string { return "" })}
+	add := func(name string, ok bool, detail string) {
+		rep.Checks = append(rep.Checks, snapshotCanaryCheck{Name: name, OK: ok, Detail: detail})
+	}
+	add("default_off", rep.DefaultMode == snapshotStoreOff, "env 未设时必须 off")
+	add("preserve_excluded",
+		classifySnapshotPath(".bridge-preserve/tr/work.patch", 10) == "self_preserve" &&
+			classifySnapshotPath("keep.txt", 10) == "",
+		".bridge-preserve 递归排除且正常文件不误排")
+	dir, err := os.MkdirTemp("", "session-git-canary-*")
+	if err != nil {
+		add("reader_roundtrip", false, err.Error())
+		rep.OK = false
+		return rep
+	}
+	defer os.RemoveAll(dir)
+	snap := &gitSnapshot{Head: "canary", Branch: "b", Dirty: true,
+		Diff: strings.Repeat("+canary\n", 256), At: 1700000000, Trace: "tr-canary", SID: "sid-canary"}
+	stats, werr := writeDedupZstdGitSnapshot(dir, "tr-canary", "sid-canary", snap)
+	// reader_roundtrip + restore_decode：引用→全局对象→zstd 解码→内容一致。
+	roundtrip, decode := false, false
+	if werr == nil {
+		raw, rerr := os.ReadFile(filepath.Join(dir, "tr-canary.json"))
+		if rerr == nil {
+			if ref, ok := parseSnapshotRef(raw); ok {
+				if obj, oerr := os.ReadFile(snapshotGlobalObjectPath(dir, ref.Ref)); oerr == nil {
+					if plain, derr := zstdDecode(obj); derr == nil {
+						var back gitSnapshot
+						if json.Unmarshal(plain, &back) == nil {
+							decode = true
+							roundtrip = back.Diff == snap.Diff && back.Head == snap.Head
+						}
+					}
+				}
+			}
+		}
+	}
+	add("reader_roundtrip", roundtrip, fmt.Sprintf("write_err=%v stored=%d", werr, stats.ZstdBytes))
+	add("restore_decode", decode, "全局 CAS 对象 zstd 解码+JSON 还原")
+	// zero_write_unchanged：内容不变第二周期零写入。
+	snap2 := *snap
+	snap2.At += 90
+	stats2, werr2 := writeDedupZstdGitSnapshot(dir, "tr-canary", "sid-canary", &snap2)
+	add("zero_write_unchanged", werr2 == nil && stats2.ProjectedWriteBytes == 0 && stats2.DedupHit,
+		fmt.Sprintf("projected=%d dedup=%t err=%v", stats2.ProjectedWriteBytes, stats2.DedupHit, werr2))
+	// object_reclaim：旧版会话目录孤儿对象可被 prune 回收；
+	// 全局对象回收归 retention 全量扫引用（writer 不删，防误删他人引用）。
+	histDir := filepath.Join(dir, "sid-canary")
+	orphan := snapshotObjectPath(histDir, strings.Repeat("0", 64))
+	_ = writeJSONAtomic(orphan, []byte("orphan"))
+	pruneSnapshotObjects(histDir, filepath.Join(dir, "tr-canary.json"))
+	_, statErr := os.Stat(orphan)
+	add("object_reclaim", os.IsNotExist(statErr), "legacy 孤儿对象 prune 回收；全局 CAS 孤儿待 retention 扫引用")
+	rep.OK = true
+	for _, c := range rep.Checks {
+		if !c.OK {
+			rep.OK = false
+		}
+	}
+	return rep
+}
+
 // writeGitSnapshot 把快照原子写到控制面 session-git。保留旧 <trace>.json
 // 最新文件兼容路径；同时按会话 sid 保留最近 N 份带时间戳历史。
 // 默认（off）行为与旧实现一致；v3 去重/zstd 仅在显式开启时生效。
 func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
-	stats := snapshotWriteStats{Mode: snapshotStoreModeFromEnv(os.Getenv)}
+	blobMode := snapshotBlobModeFromEnv(os.Getenv)
+	stats := snapshotWriteStats{Mode: snapshotStoreModeFromEnv(os.Getenv), BlobMode: blobMode}
 	if snap == nil {
 		return stats
 	}
@@ -1181,24 +1271,30 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		return stats
 	}
 	stats.RawBytes = int64(len(data))
-	// blob-cas session-git 接线（BRIDGE_BLOB_CAS 默认 off=原样）。
-	// legacy 路径在此抽取；dedup-zstd 路径在 writeDedupZstdGitSnapshot
-	// 内对 canonical payload 抽取；shadow 只计数不改落盘。
-	if bw := blobCASWire(); bw != nil && stats.Mode != snapshotStoreOn {
-		if ext, xerr := bw.ExtractSnapshot(data); xerr == nil {
-			data = ext
+	// blob=on 且非 dedup-on 路径：legacy 落盘前同样抽取，读端 Expand
+	// 还原；抽取失败回退内联原文（快照不丢，只是不省）。
+	legacyData := data
+	if blobMode == snapshotBlobOn && stats.Mode != snapshotStoreOn {
+		if extracted, refs, blobBytes, xerr := extractSnapshotPayloadBlobs(dir, data); xerr == nil {
+			legacyData = extracted
+			stats.BlobRefs = refs
+			stats.BlobBytes = blobBytes
 		} else {
-			stats.Fallback = "blobcas extract: " + xerr.Error()
+			stats.Fallback = "blob extract: " + xerr.Error()
 		}
 	}
 	switch stats.Mode {
 	case snapshotStoreOn:
-		res, werr := writeDedupZstdGitSnapshot(dir, trace, sid, snap)
+		res, werr := writeDedupZstdGitSnapshotMode(dir, trace, sid, snap, blobMode)
 		if werr == nil {
+			if blobMode == snapshotBlobShadow {
+				applyBlobShadowObservation(snap, &res)
+			}
 			return res
 		}
-		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, data)
+		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, legacyData)
 		res.Mode = snapshotStoreOn
+		res.BlobMode = blobMode
 		res.Fallback = werr.Error()
 		res.LegacyWriteBytes = written
 		if lerr != nil {
@@ -1206,14 +1302,24 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		}
 		return res
 	case snapshotStoreShadow:
-		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, data)
+		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, legacyData)
 		if lerr != nil {
 			stats.Fallback = lerr.Error()
 			return stats
 		}
-		return shadowSnapshotStats(dir, trace, sid, snap, written)
+		res := shadowSnapshotStats(dir, trace, sid, snap, written)
+		res.BlobMode = blobMode
+		res.BlobRefs = stats.BlobRefs
+		res.BlobBytes = stats.BlobBytes
+		if blobMode == snapshotBlobShadow {
+			applyBlobShadowObservation(snap, &res)
+		}
+		return res
 	default:
-		_, _, _ = writeLegacyGitSnapshot(dir, trace, sid, data)
+		_, _, _ = writeLegacyGitSnapshot(dir, trace, sid, legacyData)
+		if blobMode == snapshotBlobShadow {
+			applyBlobShadowObservation(snap, &stats)
+		}
 		return stats
 	}
 }
@@ -1267,7 +1373,11 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 			if ref.Trace == "" && ref.SID == "" {
 				histKey = sessionSnapshotHistoryKey(trace, sid)
 			}
-			objRaw, oerr := os.ReadFile(snapshotObjectPath(filepath.Join(dir, histKey), ref.Ref))
+			objRaw, oerr := os.ReadFile(snapshotGlobalObjectPath(dir, ref.Ref))
+			if oerr != nil {
+				// 旧版对象在会话目录 objects/ 下，双兼容。
+				objRaw, oerr = os.ReadFile(snapshotObjectPath(filepath.Join(dir, histKey), ref.Ref))
+			}
 			if oerr != nil {
 				continue
 			}
@@ -1282,16 +1392,26 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 			}
 			plain = decoded
 		}
-		if bw := blobCASWire(); bw != nil {
-			expanded, xerr := bw.ExpandSnapshot(plain)
-			if xerr != nil {
-				continue // $blob 展开失败：跳过该候选，绝不拿标记当内容恢复
-			}
+		// blob 引用还原：见 $blob marker 即 Expand（不看 flag，回滚
+		// 后仍可读）；无 marker 的旧内联逐字节原样。blob 缺失则跳过
+		// 本候选，退到更旧一份可用快照。
+		if expanded, xerr := expandSnapshotPayloadBlobs(dir, plain); xerr == nil {
 			plain = expanded
+		} else {
+			continue
 		}
 		var snap gitSnapshot
 		if json.Unmarshal(plain, &snap) != nil {
 			continue
+		}
+		if ref != nil {
+			// canonical 对象不带会话身份，由引用恢复。
+			if snap.SID == "" {
+				snap.SID = ref.SID
+			}
+			if snap.Trace == "" {
+				snap.Trace = ref.Trace
+			}
 		}
 		if ref != nil && ref.At > 0 {
 			snap.At = ref.At
@@ -1308,50 +1428,16 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 	return best, bestPath
 }
 
-// hashOnlySummary 汇总 hash-only 仓库数、省下的内容传输估算字节
-// （复用的 diff+未跟踪内容长度）与首个 fingerprint，供机器行日志。
-func hashOnlySummary(snap *gitSnapshot) (repos int, savedEst int64, hash string) {
-	if snap == nil {
-		return 0, 0, ""
-	}
-	for _, r := range snap.Repos {
-		if !r.HashOnly {
-			continue
-		}
-		repos++
-		savedEst += int64(len(r.Diff) + len(r.DiffStat))
-		for _, f := range r.UntrackedContents {
-			savedEst += f.Size
-		}
-		if hash == "" {
-			hash = r.Fingerprint
-		}
-	}
-	return repos, savedEst, hash
-}
-
 func snapshotsEqual(a, b *gitSnapshot) bool {
 	if a == nil || b == nil {
 		return a == b
-	}
-	// HashOnly 只是本轮传输方式标记，内容经 fingerprint 证明相同，
-	// 不构成快照变更（否则每周期重写盘）。
-	norm := func(repos []snapshotRepo) []snapshotRepo {
-		if repos == nil {
-			return nil
-		}
-		out := append([]snapshotRepo(nil), repos...)
-		for i := range out {
-			out[i].HashOnly = false
-		}
-		return out
 	}
 	return a.Head == b.Head && a.Dirty == b.Dirty && a.DiffStat == b.DiffStat &&
 		a.Diff == b.Diff && a.Branch == b.Branch && a.Truncated == b.Truncated &&
 		a.UntrackedTruncated == b.UntrackedTruncated &&
 		reflect.DeepEqual(a.Untracked, b.Untracked) &&
 		reflect.DeepEqual(a.UntrackedContents, b.UntrackedContents) &&
-		reflect.DeepEqual(norm(a.Repos), norm(b.Repos)) &&
+		reflect.DeepEqual(a.Repos, b.Repos) &&
 		reflect.DeepEqual(a.Skipped, b.Skipped) &&
 		reflect.DeepEqual(a.Dirs, b.Dirs)
 }
@@ -1633,33 +1719,4 @@ func restoreGitSnapshotIsolation(ctx context.Context, tgt isoTarget, snap *gitSn
 	}
 	res.Note = strings.Join(parts, "；")
 	return res, firstErr
-}
-
-// blobCASWire 返回进程级缓存的 blob-cas 接线（env 门控，默认 off 且无
-// root 时返回 nil=零行为变化）。配置错误（shadow/on 无 root）同样返回
-// nil 并只记一次——写端保持内联、读端旧内联兼容；$blob 标记若已存在
-// 而 root 未配置，ExpandSnapshot 会显式报错跳过候选，不静默误恢复。
-var (
-	blobCASOnce sync.Once
-	blobCASInst *blobcaswire.Wire
-)
-
-func blobCASWire() *blobcaswire.Wire {
-	blobCASOnce.Do(func() {
-		bw, err := blobcaswire.FromEnv(nil)
-		if err != nil {
-			return
-		}
-		if bw.Mode() == blobcaswire.Off && bw.Root() == "" {
-			return
-		}
-		// store root 不得落在 session-git 目录内（防快照递归捕获 store）。
-		if dir, derr := sessionGitDirPath(); derr == nil && bw.Root() != "" {
-			if blobcaswire.GuardRootOutside(bw.Root(), dir) != nil {
-				return
-			}
-		}
-		blobCASInst = bw
-	})
-	return blobCASInst
 }

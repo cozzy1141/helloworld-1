@@ -407,19 +407,6 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 			if target == StateQueued {
 				target = ""
 			}
-			// blocked is an explicit failure/operator state, stronger than
-			// stalled, and blocked->stalled is deliberately illegal. A
-			// stalled hint against a blocked lane (queue mirror "unknown",
-			// a lagging reconciler) is a demotion, not new information:
-			// ignore it like the queued guard above instead of rejecting
-			// it, which appended an illegal_transition event per pass for
-			// every blocked lane. Terminal disposition of aged blocked
-			// lanes is the reconciler's job (blocked->abandoned at the
-			// zombie threshold); explicit operator moves use
-			// blocked->running/settled/abandoned, which stay legal.
-			if target == StateStalled && x.State == StateBlocked {
-				target = ""
-			}
 		}
 		if target != "" && target != x.State {
 			if !CanTransition(x.State, target) {
@@ -474,10 +461,17 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 	})
 	if err != nil {
 		if rejectedFrom != "" || rejectedTo != "" {
-			_, _ = l.AppendLaneEvent(ctx, LaneEvent{
-				LaneID: in.LaneID, Kind: "illegal_transition",
-				FromState: rejectedFrom, ToState: rejectedTo, Source: "register",
-				ExternalID: in.ExternalID, Reason: err.Error(),
+			// Unhandled transition (XState semantics): state unchanged, no
+			// audit row; only a counter + last tuple on the lane row. This
+			// is the source-side stop for the blocked->stalled event flood;
+			// aggregate upsert (db-events) remains the stock-side cleanup.
+			_, _ = l.touchLane(ctx, in.LaneID, func(x *Lane) error {
+				x.Evidence = mergeMap(x.Evidence, map[string]any{
+					"illegal_transition_count":   evidenceInt64(x.Evidence, "illegal_transition_count") + 1,
+					"illegal_transition_last":    rejectedFrom + "->" + rejectedTo,
+					"illegal_transition_last_ms": l.nowMS(),
+				})
+				return nil
 			})
 		}
 		return Lane{}, false, false, err

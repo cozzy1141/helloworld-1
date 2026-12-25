@@ -80,7 +80,7 @@ func TestSessionGitSnapshotDedupZstdDiskDelta(t *testing.T) {
 	}
 
 	var objects []string
-	objectsDir := filepath.Join(root, sid, "objects")
+	objectsDir := filepath.Join(root, "objects") // 全局 CAS（storage 2026-12-24）
 	_ = filepath.WalkDir(objectsDir, func(p string, d os.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
 			objects = append(objects, p)

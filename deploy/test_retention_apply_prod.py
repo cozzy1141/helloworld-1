@@ -426,13 +426,13 @@ else:
         self.assertFalse(self.merged_paths[1].exists())
         self.assertTrue(self.merged_paths[2].exists())
         self.assertTrue(self.unmerged_path.exists())
-        self.assertEqual(docker_log.read_text().splitlines(), ["sha256:old1"])
+        self.assertEqual(docker_log.read_text().splitlines(), ["sha256:old1", "sha256:r2"])
         doc = json.loads(apply_ev.read_text(encoding="utf-8"))
         self.assertEqual(doc.get("mode"), "apply")
         self.assertEqual(doc["disk"]["summary"].get("mode"), "apply")
         self.assertGreater(doc["disk"]["summary"].get("reclaimed_bytes"), 0)
         self.assertEqual(doc["disk"]["summary"].get("apply_gate"), "passed")
-        self.assertIn("deleted=1", doc["images"]["summary"])
+        self.assertIn("deleted=2", doc["images"]["summary"])
         self.assertIn("mode=apply", doc["images"]["summary"])
         self.assertEqual(doc["df"]["before"]["path"], str(self.tmp))
         self.assertIsInstance(doc["df"]["after"]["free_bytes"], int)
@@ -453,7 +453,7 @@ else:
         doc2 = json.loads(ev2.read_text(encoding="utf-8"))
         self.assertEqual(doc2["disk"]["summary"].get("reclaimed_bytes"), 0)
         self.assertIn("deleted=0", doc2["images"]["summary"])
-        self.assertEqual(docker_log.read_text().splitlines(), ["sha256:old1"])
+        self.assertEqual(docker_log.read_text().splitlines(), ["sha256:old1", "sha256:r2"])
 
     def test_wrapper_enable_package_installs_dryrun_and_apply_cron(self):
         cron_apply = self.tmp / "cron-apply"

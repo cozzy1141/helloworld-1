@@ -21,6 +21,32 @@ type LaneEvent struct {
 	Reason     string         `json:"reason,omitempty"`
 	Payload    map[string]any `json:"payload,omitempty"`
 	CreatedAt  int64          `json:"created_at"`
+	// Aggregate kinds (illegal_transition, activity_after_terminal) collapse
+	// repeats into one row: RepeatCount occurrences between FirstSeen and
+	// LastSeen (unix ms). Append-only kinds always report 1/CreatedAt/CreatedAt.
+	RepeatCount int64 `json:"repeat_count,omitempty"`
+	FirstSeen   int64 `json:"first_seen,omitempty"`
+	LastSeen    int64 `json:"last_seen,omitempty"`
+}
+
+// aggregateLaneEventKinds are journal kinds reconcile re-emits every pass
+// while the condition holds; they upsert instead of appending (1.486M
+// duplicate rows for 207 lanes in production, 2026-12-24).
+var aggregateLaneEventKinds = map[string]bool{
+	"illegal_transition":      true,
+	"activity_after_terminal": true,
+}
+
+// maxLaneEventsPerLane is the Temporal-style hard ceiling on journal rows
+// per lane. Derived kinds (reconciler bookkeeping) stop appending at the
+// ceiling so a new flood shape cannot regrow the table unbounded; essential
+// lifecycle kinds always record. Stock above the ceiling is the aggregate
+// migration's job, not this breaker.
+var maxLaneEventsPerLane = 10000
+
+var derivedLaneEventKinds = map[string]bool{
+	"illegal_transition": true, "activity_after_terminal": true,
+	"disposition": true, "requeue": true,
 }
 
 // AppendLaneEvent records one lane journal event. Empty lane id/kind is
@@ -34,16 +60,46 @@ func (l *Ledger) AppendLaneEvent(ctx context.Context, e LaneEvent) (int64, error
 	if e.CreatedAt <= 0 {
 		e.CreatedAt = l.nowMS()
 	}
+	if derivedLaneEventKinds[e.Kind] && maxLaneEventsPerLane > 0 {
+		var n int
+		if err := l.store.SQL().QueryRowContext(ctx,
+			`SELECT count(*) FROM lane_events WHERE lane_id=?`, e.LaneID).Scan(&n); err == nil &&
+			n >= maxLaneEventsPerLane {
+			return 0, nil // circuit breaker: derived event dropped at ceiling
+		}
+	}
 	payload := "{}"
 	if len(e.Payload) > 0 {
 		if b, err := json.Marshal(e.Payload); err == nil {
 			payload = string(b)
 		}
 	}
+	if aggregateLaneEventKinds[e.Kind] {
+		_, err := l.store.SQL().ExecContext(ctx, `INSERT INTO lane_events(
+			lane_id,kind,from_state,to_state,source,external_id,reason,payload_json,created_at,repeat_count,first_seen,last_seen)
+			VALUES(?,?,?,?,?,?,?,?,?,1,?,?)
+			ON CONFLICT(lane_id,kind,from_state,to_state)
+			WHERE kind IN ('illegal_transition','activity_after_terminal')
+			DO UPDATE SET repeat_count=repeat_count+1, last_seen=excluded.last_seen,
+				reason=excluded.reason, source=excluded.source,
+				external_id=excluded.external_id, payload_json=excluded.payload_json`,
+			e.LaneID, e.Kind, e.FromState, e.ToState, e.Source, e.ExternalID, e.Reason, payload, e.CreatedAt, e.CreatedAt, e.CreatedAt)
+		if err != nil {
+			return 0, fmt.Errorf("lanelledger: aggregate lane event: %w", err)
+		}
+		var id int64
+		err = l.store.SQL().QueryRowContext(ctx, `SELECT event_id FROM lane_events
+			WHERE lane_id=? AND kind=? AND from_state=? AND to_state=?`,
+			e.LaneID, e.Kind, e.FromState, e.ToState).Scan(&id)
+		if err != nil {
+			return 0, fmt.Errorf("lanelledger: read aggregated lane event: %w", err)
+		}
+		return id, nil
+	}
 	res, err := l.store.SQL().ExecContext(ctx, `INSERT INTO lane_events(
-		lane_id,kind,from_state,to_state,source,external_id,reason,payload_json,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?)`,
-		e.LaneID, e.Kind, e.FromState, e.ToState, e.Source, e.ExternalID, e.Reason, payload, e.CreatedAt)
+		lane_id,kind,from_state,to_state,source,external_id,reason,payload_json,created_at,repeat_count,first_seen,last_seen)
+		VALUES(?,?,?,?,?,?,?,?,?,1,?,?)`,
+		e.LaneID, e.Kind, e.FromState, e.ToState, e.Source, e.ExternalID, e.Reason, payload, e.CreatedAt, e.CreatedAt, e.CreatedAt)
 	if err != nil {
 		return 0, fmt.Errorf("lanelledger: append lane event: %w", err)
 	}
@@ -55,7 +111,7 @@ func (l *Ledger) ListLaneEvents(ctx context.Context, laneID string, limit int) (
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	q := `SELECT event_id,lane_id,kind,from_state,to_state,source,external_id,reason,payload_json,created_at FROM lane_events`
+	q := `SELECT event_id,lane_id,kind,from_state,to_state,source,external_id,reason,payload_json,created_at,repeat_count,first_seen,last_seen FROM lane_events`
 	args := []any{}
 	if strings.TrimSpace(laneID) != "" {
 		q += ` WHERE lane_id=?`
@@ -73,7 +129,8 @@ func (l *Ledger) ListLaneEvents(ctx context.Context, laneID string, limit int) (
 		var e LaneEvent
 		var payload string
 		if err := rows.Scan(&e.EventID, &e.LaneID, &e.Kind, &e.FromState, &e.ToState,
-			&e.Source, &e.ExternalID, &e.Reason, &payload, &e.CreatedAt); err != nil {
+			&e.Source, &e.ExternalID, &e.Reason, &payload, &e.CreatedAt,
+			&e.RepeatCount, &e.FirstSeen, &e.LastSeen); err != nil {
 			return nil, err
 		}
 		e.Payload = unmarshalMap(payload)

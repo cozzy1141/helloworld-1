@@ -483,12 +483,9 @@ func sqliteDSN(path string, readOnly bool) string {
 	} else {
 		q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMS))
 		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Add("_pragma", "foreign_keys(1)")
-		// Cap WAL file growth at 32MiB; checkpoint every 1000 pages
-		// (storage-db-backup 20261224, no reliance on retention).
-		q.Add("_pragma", "journal_size_limit(33554432)")
-		q.Add("_pragma", "wal_autocheckpoint(1000)")
 		q.Add("_pragma", "cache_size(-4096)")
 		q.Set("_txlock", "immediate")
 	}

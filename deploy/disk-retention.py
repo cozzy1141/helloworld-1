@@ -28,9 +28,7 @@ import argparse
 import calendar
 import fcntl
 import gzip
-import hashlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -38,7 +36,6 @@ import shutil
 import stat as statmod
 import subprocess
 import sys
-import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,16 +50,15 @@ DEFAULT_LANE_INBOX_ROOT = "~/.local/state/bridge/lane-inbox"
 DEFAULT_SESSION_GIT_HISTORY_MAX_BYTES = 64 << 20
 # session-git 历史：旧明文 .json 与新 zstd .json.zst 并存（读取端兼容）。
 SNAPSHOT_NAME_RE = re.compile(r"^snapshot-[0-9]+\.json(\.zst)?$")
-# v3 dedup+zstd（BRIDGE_SESSION_GIT_SNAPSHOT_DEDUP_ZSTD=on，见
-# cmd/acp-remote/session_git_snapshot.go snapshotRef）：历史 ref 与 root
-# latest 都是明文 {"v":3,"enc":"zstd","ref":<sha256 hex>,...}，真正的
-# 快照 payload（at 清零的 canonical JSON）在同会话目录
-# objects/<ref>.json.zst。ref 校验与 Go validSnapshotRefHash 同口径：
-# 恰 64 位小写 hex。
-V3_REF_RE = re.compile(r"^[0-9a-f]{64}$")
-V3_OBJECT_NAME_RE = re.compile(r"^([0-9a-f]{64})\.json\.zst$")
-# 与 Go zstdDecode 的 WithDecoderMaxMemory(256<<20) 对齐的解压上限。
-V3_OBJECT_MAX_PLAIN_BYTES = 256 << 20
+# 全局 CAS（§2.3 v3）：<session-git>/objects/<sha256>.json.zst 为跨
+# session 去重对象，<session-git>/packs/pack-*.{pack,idx.json} 为打包
+# 段；两者都不是 session 目录。live 集来自 root latest *.json 与各
+# session snapshot-*.json 的 v3 引用（镜像 Go parseSnapshotRef /
+# scanSnapshotRefs 口径）。删除 fail-closed，见 _plan_session_git_cas。
+CAS_OBJECTS_DIRNAME = "objects"
+CAS_PACKS_DIRNAME = "packs"
+CAS_LOOSE_RE = re.compile(r"^([0-9a-f]{64})\.json\.zst$")
+CAS_REF_RE = re.compile(r"^[0-9a-f]{64}$")
 try:  # 可选依赖：缺失时压缩历史按 uncertain 保守保留，绝不当成坏文件删除。
     import zstandard as _zstandard
 except Exception:  # pragma: no cover - 环境相关
@@ -111,12 +107,6 @@ APPLY_RULES = {
         "root_keys": ("bridge_db",), "kind": "db",
         "regenerable": True, "rollback_kind": "restore-bridge-db-backup",
     },
-    "prune_telemetry_history": {
-        "action": "prune-telemetry-history",
-        "data_class": "bridge-db-telemetry-history",
-        "root_keys": ("bridge_db",), "kind": "db",
-        "regenerable": True, "rollback_kind": "restore-bridge-db-backup",
-    },
     "checkpoint_wal": {
         "action": "checkpoint-wal", "data_class": "bridge-db-wal",
         "root_keys": ("bridge_db",), "kind": "db",
@@ -131,7 +121,7 @@ APPLY_RULES = {
 UNIFIED_APPLY_OPS = {
     "claude_archive", "rotate_audit_log", "delete_audit_archive",
     "delete_db_bak", "delete_acp_binary", "delete_docker_image",
-    "delete_docker_container", "delete_executor_telemetry_segment",
+    "delete_docker_container",
 }
 
 
@@ -271,34 +261,21 @@ def _resolve_roots(policy, args):
     dbk = policy.get("db_baks", {}) if policy else {}
     ab = policy.get("acp_binaries", {}) if policy else {}
     dk = policy.get("docker", {}) if policy else {}
-    et = policy.get("executor_telemetry", {}) if policy else {}
     claude = (os.path.join(base, "claude-projects") if base else
               _expand(cl.get("root", "~/.claude/projects")))
     audit_root = (os.path.join(base, "audit-log") if base else
                   _expand(al.get("root", "~/.local/state/bridge")))
     db_bak_root = (os.path.join(base, "db-baks") if base else
                    _expand(dbk.get("root", "~/.local/state/bridge")))
-    # codeg baks live beside the live DB (~/.local/share/codeg/codeg.db
-    # per systemd/compose/mount-codeg evidence), outside the legacy
-    # bridge root; scan that root too, same db_baks class semantics.
-    codeg_db_bak_root = (getattr(args, "codeg_db_baks_root", None)
-                         or (os.path.join(base, "codeg-db-baks") if base
-                             else _expand(dbk.get(
-                                 "codeg_root", "~/.local/share/codeg"))))
     binaries = (os.path.join(base, "acp-binaries") if base else
                 _expand(ab.get("root", "~/.local/share/codeg/acp-binaries")))
     docker_inventory = (os.path.join(base, "docker-images.json") if base else
                         _expand(dk.get("inventory_path", "")))
-    executor_telemetry = (os.path.join(base, "executor-telemetry")
-                          if base else _expand(
-                              et.get("root", "~/.local/state/colab-lab")))
     return {"transcripts": acp, "pi": pi, "backups": backups,
             "session_git": git, "lane_inbox": lane_inbox,
             "bridge_db": bridge_db, "claude_projects": claude,
             "audit_log": audit_root, "db_baks": db_bak_root,
-            "codeg_db_baks": _expand(codeg_db_bak_root),
             "acp_binaries": binaries, "docker_inventory": docker_inventory,
-            "executor_telemetry": executor_telemetry,
             "index": index, "lock": lock, "state": state,
             "manifest": manifest}
 
@@ -683,235 +660,20 @@ def _snapshot_repos(doc):
     return [], "uncertain-no-repo-metadata"
 
 
-def _zstd_decompress(raw):
-    """Decompress one zstd frame; None when no decoder exists here.
-
-    Decoder order mirrors deploy/claude-transcript-sync.py capability
-    probing: the zstandard module when installed, else the zstd CLI
-    (``zstd -q -d -c``).  With neither, callers keep the file as
-    uncertain-zstd-unavailable instead of guessing.  Raises ValueError on
-    malformed input or output beyond the Go reader's 256MiB cap.
-    """
-    if _zstandard is not None:
-        reader = _zstandard.ZstdDecompressor().stream_reader(
-            io.BytesIO(raw))
-        plain = reader.read(V3_OBJECT_MAX_PLAIN_BYTES + 1)
-        if len(plain) > V3_OBJECT_MAX_PLAIN_BYTES:
-            raise ValueError("zstd-output-too-large")
-        return plain
-    cli = shutil.which("zstd")
-    if not cli:
-        return None
-    proc = subprocess.Popen([cli, "-q", "-d", "-c"],
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
-
-    def feed():
-        try:
-            proc.stdin.write(raw)
-            proc.stdin.close()
-        except (BrokenPipeError, OSError):
-            pass
-
-    writer = threading.Thread(target=feed, daemon=True)
-    writer.start()
-    killer = threading.Timer(60, proc.kill)
-    killer.start()
-    try:
-        plain = proc.stdout.read(V3_OBJECT_MAX_PLAIN_BYTES + 1)
-    finally:
-        killer.cancel()
-    if len(plain) > V3_OBJECT_MAX_PLAIN_BYTES:
-        proc.kill()
-        proc.wait()
-        raise ValueError("zstd-output-too-large")
-    proc.stdout.close()
-    writer.join(timeout=30)
-    if proc.wait(timeout=30) != 0:
-        raise ValueError("zstd-cli-decompress-failed")
-    return plain
-
-
-def _v3_ref_hash(doc):
-    """Ref hash when doc is a v3 dedup+zstd reference, else None.
-
-    Same acceptance as Go parseSnapshotRef: v==3, enc=="zstd", ref is
-    exactly 64 lowercase hex chars.  Anything else is treated as a plain
-    snapshot doc (and will classify uncertain if it has no repos).
-    """
-    if not isinstance(doc, dict):
-        return None
-    if doc.get("v") != 3 or isinstance(doc.get("v"), bool):
-        return None
-    if doc.get("enc") != "zstd":
-        return None
-    ref = doc.get("ref")
-    if not isinstance(ref, str) or not V3_REF_RE.match(ref):
-        return None
-    return ref
-
-
-def _sanitize_hist_key(name):
-    # Mirrors Go sanitizeTraceForPath.
-    name = str(name or "").strip()
-    if not name:
-        return "unknown"
-    return name.replace("/", "_").replace("\\", "_").replace(" ", "_")
-
-
-def _hist_key(sid, trace):
-    # Mirrors Go sessionSnapshotHistoryKey: sid dir wins, else trace.
-    if sid:
-        return _sanitize_hist_key(sid)
-    return _sanitize_hist_key(trace or sid)
-
-
-def _v3_ref_info_of_file(path):
-    """(ref_hash, sid, trace) from a raw ref file, or None.
-
-    Cheap parse without touching the object: used for refcounting and
-    the history byte budget, where even an undecodable object's ref must
-    still count as a surviving reference.
-    """
-    try:
-        with open(path, "rb") as fh:
-            doc = json.loads(fh.read())
-    except Exception:
-        return None
-    ref = _v3_ref_hash(doc)
-    if ref is None:
-        return None
-    sid = doc.get("sid") if isinstance(doc.get("sid"), str) else ""
-    trace = doc.get("trace") if isinstance(doc.get("trace"), str) else ""
-    return ref, sid, trace
-
-
-def _ref_file_uncertain(path):
-    """True when a .json history file might be a broken v3 ref.
-
-    Unparseable JSON, a non-object, or v3-shaped-but-invalid fields mean
-    we cannot prove which object (if any) it names, so objects in that
-    session dir stay pinned.  A parseable plain snapshot is certain.
-    """
-    try:
-        with open(path, "rb") as fh:
-            doc = json.loads(fh.read())
-    except Exception:
-        return True
-    if not isinstance(doc, dict):
-        return True
-    if _v3_ref_hash(doc) is not None:
-        return False
-    return doc.get("v") == 3 or doc.get("enc") == "zstd" \
-        or "ref" in doc
-
-
-_V3_OBJECT_DOC_CACHE = {}
-
-
-def _read_v3_object_doc(path, ref):
-    """Decode objects/<ref>.json.zst; (doc, why) like _read_session_git_doc.
-
-    The payload hash must match the ref (Go canonicalSnapshotPayload is
-    sha256 of the stored plain JSON): a mismatch means the object is not
-    the snapshot the ref names, so it stays uncertain and is never
-    classified for deletion through this ref.
-    """
-    try:
-        st = os.lstat(path)
-    except OSError:
-        return None, "uncertain-v3-object-missing"
-    if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
-        return None, "uncertain-v3-object-missing"
-    cache_key = (path, st.st_mtime_ns, st.st_size)
-    cached = _V3_OBJECT_DOC_CACHE.get(cache_key)
-    if cached is not None:
-        return cached, ""
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read()
-        plain = _zstd_decompress(raw)
-    except Exception as exc:
-        return None, "uncertain-v3-object-malformed:%s" % exc
-    if plain is None:
-        return None, "uncertain-zstd-unavailable"
-    if hashlib.sha256(plain).hexdigest() != ref:
-        return None, "uncertain-v3-object-hash-mismatch"
-    try:
-        doc = json.loads(plain)
-    except Exception as exc:
-        return None, "uncertain-v3-object-malformed:%s" % exc
-    if not isinstance(doc, dict):
-        return None, "uncertain-v3-object-malformed:not-object"
-    if len(_V3_OBJECT_DOC_CACHE) > 512:
-        _V3_OBJECT_DOC_CACHE.clear()
-    _V3_OBJECT_DOC_CACHE[cache_key] = doc
-    return doc, ""
-
-
-def _locate_v3_object(path, doc, ref):
-    """Object path for a ref file, or None when absent.
-
-    History refs sit beside objects/ in the session dir.  The root latest
-    ref points into the session history dir (sid key, else trace key),
-    exactly like Go latestControlPlaneSnapshot; the trace key and the
-    latest filename stem are existence-checked fallbacks.
-    """
-    parent = os.path.dirname(path)
-    candidates = [os.path.join(parent, "objects", ref + ".json.zst")]
-    if not SNAPSHOT_NAME_RE.match(os.path.basename(path)):
-        sid = doc.get("sid") if isinstance(doc.get("sid"), str) else ""
-        trace = doc.get("trace") if isinstance(doc.get("trace"), str) \
-            else ""
-        keys = [_hist_key(sid, trace), _sanitize_hist_key(trace),
-                os.path.basename(path)[:-5]]
-        for key in keys:
-            if key:
-                candidates.append(os.path.join(
-                    parent, key, "objects", ref + ".json.zst"))
-    for cand in candidates:
-        try:
-            st = os.lstat(cand)
-        except OSError:
-            continue
-        if statmod.S_ISREG(st.st_mode) and not statmod.S_ISLNK(st.st_mode):
-            return cand
-    return None
-
-
 def _read_session_git_doc(path):
     try:
         with open(path, "rb") as fh:
             raw = fh.read()
         if path.endswith(".zst"):
-            plain = _zstd_decompress(raw)
-            if plain is None:
+            if _zstandard is None:
                 return None, "uncertain-zstd-unavailable"
-            raw = plain
+            raw = _zstandard.ZstdDecompressor().decompress(raw)
         doc = json.loads(raw)
     except Exception as exc:
         return None, "uncertain-malformed-json:%s" % exc
     if not isinstance(doc, dict):
         return None, "uncertain-malformed-json:not-object"
-    ref = _v3_ref_hash(doc)
-    if ref is None:
-        return doc, ""
-    # v3 ref: classify through the decoded object with the same rules as
-    # a plain snapshot.  The payload's at is zeroed for dedup, so the
-    # ref's at/sid/trace overlay it (Go reader does the same for at).
-    obj_path = _locate_v3_object(path, doc, ref)
-    if obj_path is None:
-        return None, "uncertain-v3-object-missing"
-    odoc, why = _read_v3_object_doc(obj_path, ref)
-    if why:
-        return None, why
-    merged = dict(odoc)
-    for key in ("at", "sid", "trace"):
-        if doc.get(key):
-            merged[key] = doc[key]
-    merged["_v3_ref"] = ref
-    return merged, ""
+    return doc, ""
 
 
 def _snapshot_meta(doc):
@@ -1088,6 +850,13 @@ def _session_git_limits(cfg):
             "source_gone_keep_per_session", 1, 1),
         "session_max_age_hours": number("session_max_age_hours", 720),
         "integration_refs": refs,
+        # 全局 CAS loose orphan 删除默认关（只报不删）：显式 true 且
+        # tier reclaim_session_git 开、过宽限期、引用零解析错误才候选。
+        # 与 Go casSweepEnableCheck(retentionRecognizesV3=true) 对齐：
+        # 本识别落地即 retention 认 v3，翻此开关/开 sweep 真删仍须
+        # dry-run 孤儿清单核过（启用认领方动作，非默认）。
+        "cas_delete_enabled": cfg.get("cas_delete_enabled") is True,
+        "cas_orphan_grace_hours": number("cas_orphan_grace_hours", 24),
     }
 
 
@@ -1116,6 +885,207 @@ def _codeg_session_gate(codeg, keys):
             best = "unknown"
             hit = hit or res
     return best, hit
+
+
+def _cas_ref_from_raw(raw):
+    """v3 引用解析，镜像 Go parseSnapshotRef；非 v3 返回 None。"""
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(doc, dict):
+        return None
+    ref = doc.get("ref")
+    if doc.get("v") != 3 or doc.get("enc") != "zstd" \
+            or not isinstance(ref, str) or not CAS_REF_RE.match(ref):
+        return None
+    return ref
+
+
+def _scan_cas_refs(root, session_names, latest_files):
+    """live 集：root latest *.json + 各 session snapshot-*.json 的 v3 引用。
+
+    疑似 v3（原文含 "v":3）解析失败、或引用文件读不到 => parse_errors
+    计数，调用方 fail-closed 零删除（宁可不回收，不可误删他人引用）。
+    本轮计划删除的引用文件仍计入 live：引用与对象同轮删会在引用删除
+    失败/被 cap 时留下悬空引用，对象须等下一轮引用真消失后才成孤儿。
+    """
+    refs = set()
+    parse_errors = 0
+
+    def add(path):
+        nonlocal parse_errors
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            parse_errors += 1
+            return
+        ref = _cas_ref_from_raw(raw)
+        if ref:
+            refs.add(ref)
+        elif b'"v":3' in raw or b'"v": 3' in raw:
+            parse_errors += 1
+        # 其余为 legacy 明文快照，无 CAS 引用。
+
+    for _name, path, _st in latest_files:
+        add(path)
+    for name in session_names:
+        sdir = os.path.join(root, name)
+        try:
+            names = sorted(os.listdir(sdir))
+        except OSError:
+            parse_errors += 1
+            continue
+        for fname in names:
+            if fname.startswith("snapshot-") and fname.endswith(".json"):
+                add(os.path.join(sdir, fname))
+    return refs, parse_errors
+
+
+def _plan_session_git_cas(root, session_names, latest_files, now, actions,
+                          limits, plans, candidates, sg):
+    """全局 CAS 识别与 orphan 计数/候选（§2.3，retention 认 v3）。
+
+    loose orphan 候选三门齐才成立：policy cas_delete_enabled=true
+    （默认关，只报不删）+ tier reclaim_session_git + mtime 过宽限期；
+    引用/段索引任一解析错误整体零候选。pack 段内 orphan 只计数：
+    压缩回收归 Go sweepSnapshotCAS，retention 删 .pack 会误杀段内
+    live 对象，永不候选。候选复用 delete_session_git op（同 root/
+    data_class/kind，apply 前 inode 复核不变）。
+    """
+    grace_hours = limits["cas_orphan_grace_hours"]
+    delete_enabled = limits["cas_delete_enabled"]
+    for key in ("cas_referenced", "cas_loose_live", "cas_loose_live_bytes",
+                "cas_loose_orphan", "cas_loose_orphan_bytes",
+                "cas_loose_orphan_young", "cas_pack_live",
+                "cas_pack_live_bytes", "cas_pack_orphan",
+                "cas_pack_orphan_bytes", "cas_parse_errors",
+                "cas_unknown_files", "cas_candidates"):
+        sg[key] = 0
+    sg["cas_delete_enabled"] = delete_enabled
+    sg["cas_orphan_grace_hours"] = grace_hours
+    refs, parse_errors = _scan_cas_refs(root, session_names, latest_files)
+    sg["cas_referenced"] = len(refs)
+
+    objects_dir = os.path.join(root, CAS_OBJECTS_DIRNAME)
+    if os.path.islink(objects_dir):
+        parse_errors += 1
+    elif os.path.isdir(objects_dir):
+        try:
+            entries = sorted(os.scandir(objects_dir), key=lambda e: e.name)
+        except OSError:
+            entries = []
+            parse_errors += 1
+        for entry in entries:
+            if entry.name == "sweep-audit.jsonl":
+                continue
+            m = CAS_LOOSE_RE.match(entry.name)
+            try:
+                st = os.lstat(entry.path)
+            except OSError:
+                parse_errors += 1
+                continue
+            if not m or statmod.S_ISLNK(st.st_mode) \
+                    or not statmod.S_ISREG(st.st_mode):
+                sg["cas_unknown_files"] += 1
+                continue
+            ref = m.group(1)
+            if ref in refs:
+                sg["cas_loose_live"] += 1
+                sg["cas_loose_live_bytes"] += int(st.st_size)
+                continue
+            sg["cas_loose_orphan"] += 1
+            sg["cas_loose_orphan_bytes"] += int(st.st_size)
+            age_hours = max(0.0, (now - st.st_mtime) / 3600.0)
+            young = age_hours < grace_hours
+            if young:
+                sg["cas_loose_orphan_young"] += 1
+            if parse_errors:
+                _add_item(plans, "session-git", entry.path, "skip", 0,
+                          "cas-ref-parse-failed:orphan-held",
+                          mtime_ns=st.st_mtime_ns)
+            elif young:
+                _add_item(plans, "session-git", entry.path, "skip", 0,
+                          "cas-orphan-young:age=%.2fh<grace%gh"
+                          % (age_hours, grace_hours),
+                          mtime_ns=st.st_mtime_ns)
+            elif not delete_enabled:
+                _add_item(plans, "session-git", entry.path, "skip", 0,
+                          "cas-orphan-report-only:delete-disabled",
+                          mtime_ns=st.st_mtime_ns)
+            elif not actions["reclaim_session_git"]:
+                _add_item(plans, "session-git", entry.path, "skip", 0,
+                          "cas-orphan-report-only:tier-reclaim-off",
+                          mtime_ns=st.st_mtime_ns)
+            else:
+                sg["cas_candidates"] += 1
+                candidates.append({
+                    "data_class": "session-git", "path": entry.path,
+                    "action": "reclaim-session-git",
+                    "bytes": int(st.st_size),
+                    "reason": "cas-orphan:loose-unreferenced",
+                    "op": "delete_session_git",
+                    "meta": {"st": st}, "mtime_ns": st.st_mtime_ns,
+                })
+
+    packs_dir = os.path.join(root, CAS_PACKS_DIRNAME)
+    if os.path.islink(packs_dir):
+        parse_errors += 1
+    elif os.path.isdir(packs_dir):
+        try:
+            names = sorted(os.listdir(packs_dir))
+        except OSError:
+            names = []
+            parse_errors += 1
+        idx_names = [n for n in names if n.endswith(".idx.json")]
+        pack_names = {n for n in names if n.endswith(".pack")}
+        indexed_packs = set()
+        for name in idx_names:
+            try:
+                with open(os.path.join(packs_dir, name), "rb") as fh:
+                    idx = json.loads(fh.read())
+                pack_name = idx["pack"]
+                idx_entries = idx["entries"]
+                if not isinstance(pack_name, str) \
+                        or os.path.basename(pack_name) != pack_name \
+                        or pack_name not in pack_names \
+                        or not isinstance(idx_entries, list):
+                    raise ValueError("bad pack index shape")
+                parsed = []
+                for en in idx_entries:
+                    ref = en["ref"]
+                    stored = int(en["stored_bytes"])
+                    if not isinstance(ref, str) \
+                            or not CAS_REF_RE.match(ref) or stored < 0:
+                        raise ValueError("bad pack index entry")
+                    parsed.append((ref, stored))
+            except Exception:
+                parse_errors += 1
+                continue
+            indexed_packs.add(pack_name)
+            for ref, stored in parsed:
+                if ref in refs:
+                    sg["cas_pack_live"] += 1
+                    sg["cas_pack_live_bytes"] += stored
+                else:
+                    sg["cas_pack_orphan"] += 1
+                    sg["cas_pack_orphan_bytes"] += stored
+        sg["cas_unknown_files"] += len(pack_names - indexed_packs)
+    sg["cas_parse_errors"] = parse_errors
+    if parse_errors and sg["cas_candidates"]:
+        # pack 索引错误在 loose 候选之后才发现：整体 fail-closed，
+        # 已生成的 CAS 候选全部降级为 skip（零删除）。
+        kept = []
+        for cand in candidates:
+            if str(cand.get("reason", "")).startswith("cas-orphan:"):
+                _add_item(plans, "session-git", cand["path"], "skip", 0,
+                          "cas-ref-parse-failed:orphan-held",
+                          mtime_ns=cand["mtime_ns"])
+            else:
+                kept.append(cand)
+        candidates[:] = kept
+        sg["cas_candidates"] = 0
 
 
 def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
@@ -1152,10 +1122,7 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
     for key in ("files", "bytes", "protected_files", "protected_bytes",
                 "candidate_files", "candidate_bytes", "deferred_files",
                 "source_gone_files", "source_gone_bytes",
-                "source_gone_candidate_files", "source_gone_candidate_bytes",
-                "v3_object_files", "v3_object_bytes",
-                "v3_object_candidate_files", "v3_object_candidate_bytes",
-                "v3_orphan_object_candidate_files"):
+                "source_gone_candidate_files", "source_gone_candidate_bytes"):
         sg.setdefault(key, 0)
     sg.setdefault("skip_reasons", {})
     sg.update({
@@ -1199,11 +1166,14 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
         return
 
     sessions = {}
-    session_objects = {}
     latest_files = []
     for entry in entries:
         try:
             if entry.is_symlink():
+                continue
+            if entry.name in (CAS_OBJECTS_DIRNAME, CAS_PACKS_DIRNAME) \
+                    and entry.is_dir(follow_symlinks=False):
+                # 全局 CAS 目录不是 session，见 _plan_session_git_cas。
                 continue
             if entry.is_dir(follow_symlinks=False):
                 try:
@@ -1224,31 +1194,6 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
                         continue
                     hist_entries.append((name, path, st))
                 sessions[entry.name] = hist_entries
-                # v3 payload objects: <sid>/objects/<sha256>.json.zst.
-                # Only well-formed object names enter the scan; anything
-                # else in objects/ is unknown and left untouched.
-                objects = {}
-                objects_dir = os.path.join(entry.path, "objects")
-                try:
-                    odst = os.lstat(objects_dir)
-                    if statmod.S_ISDIR(odst.st_mode) \
-                            and not statmod.S_ISLNK(odst.st_mode):
-                        for oname in sorted(os.listdir(objects_dir)):
-                            m = V3_OBJECT_NAME_RE.match(oname)
-                            if not m:
-                                continue
-                            opath = os.path.join(objects_dir, oname)
-                            try:
-                                ost = os.lstat(opath)
-                            except OSError:
-                                continue
-                            if statmod.S_ISLNK(ost.st_mode) \
-                                    or not statmod.S_ISREG(ost.st_mode):
-                                continue
-                            objects[m.group(1)] = (opath, ost)
-                except OSError:
-                    pass
-                session_objects[entry.name] = objects
             elif entry.is_file(follow_symlinks=False) \
                     and entry.name.endswith(".json") \
                     and not entry.name.startswith("."):
@@ -1260,33 +1205,11 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
     # Root latest files are rewritten every sync cycle; a fresh one marks
     # the session in-flight even when its history dir was not touched.
     recent_keys = set()
-    # v3 latest references pin their object for this round: latest and its
-    # object are never deleted together (if the latest sidecar itself is
-    # reclaimed as redundant/orphan, the object becomes an orphan and is
-    # judged on its own next round).  A latest ref without sid/trace
-    # cannot be attributed to one session dir, so it pins that hash in
-    # every dir (uncertain => keep).
-    latest_refs_by_dir = {}
-    latest_refs_global = set()
     for name, path, st in latest_files:
-        info = _v3_ref_info_of_file(path)
-        if info is not None:
-            ref, sid, trace = info
-            if sid or trace:
-                latest_refs_by_dir.setdefault(
-                    _hist_key(sid, trace), set()).add(ref)
-            else:
-                latest_refs_global.add(ref)
         if (now - st.st_mtime) / 3600.0 >= settled_hours:
             continue
         doc, _ = _read_session_git_doc(path)
         if doc is None:
-            # Fresh v3 latest whose object is missing/undecodable still
-            # proves a live writer for its session.
-            if info is not None:
-                for key in (info[1], info[2], name[:-5]):
-                    if key:
-                        recent_keys.add(key)
             continue
         sid, trace, _ = _snapshot_meta(doc)
         for key in (sid, trace, name[:-5]):
@@ -1294,47 +1217,28 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
                 recent_keys.add(key)
 
     for name, hist_entries in sorted(sessions.items()):
-        objects = session_objects.get(name) or {}
-        if not hist_entries and not objects:
+        if not hist_entries:
             continue
-        session_dir = os.path.join(root, name)
-        # Raw v3 ref hash per history entry (None for plain/.zst history):
-        # drives the byte budget and object refcounting without decoding.
-        ref_hash_by_name = {}
-        uncertain_ref_present = False
-        for n, path, _st in hist_entries:
-            info = _v3_ref_info_of_file(path)
-            ref_hash_by_name[n] = info[0] if info else None
-            if info is None and not n.endswith(".zst") \
-                    and _ref_file_uncertain(path):
-                uncertain_ref_present = True
-        if hist_entries:
-            newest_name, newest_path, newest_st = hist_entries[-1]
-            newest_doc, newest_why = _read_session_git_doc(newest_path)
-            newest_age_h = _snapshot_age_hours(
-                None if newest_why else newest_doc, newest_st, now)
-        else:
-            # Objects without any history ref: no newest recovery point
-            # in this dir; orphans are judged below, latest/active still
-            # pin them.
-            newest_name, newest_doc, newest_why = "", None, ""
-            newest_age_h = float("inf")
+        newest_name, newest_path, newest_st = hist_entries[-1]
+        newest_doc, newest_why = _read_session_git_doc(newest_path)
+        newest_age_h = _snapshot_age_hours(
+            None if newest_why else newest_doc, newest_st, now)
         newest_sid, newest_trace, _ = _snapshot_meta(newest_doc or {})
         gate_state, gate = _codeg_session_gate(
             codeg, [newest_sid, newest_trace, name])
         inflight = ""
         if gate_state == "active":
             inflight = "active:codeg=%s" % (gate.get("raw") or "in-flight")
-        elif hist_entries and newest_age_h < settled_hours:
+        elif newest_age_h < settled_hours:
             inflight = "keep-inflight-session:newest-age=%.2fh<%gh" % (
                 newest_age_h, settled_hours)
         elif name in recent_keys:
             inflight = "keep-inflight-session:latest-writer-recent"
         elif newest_why:
             inflight = "keep-inflight-session:newest-%s" % newest_why
-        elif newest_doc is not None and newest_doc.get("dirty") is True:
+        elif newest_doc.get("dirty") is True:
             inflight = "keep-inflight-session:dirty"
-        expired = (not inflight and bool(hist_entries)
+        expired = (not inflight
                    and newest_age_h >= session_max_age_hours)
         source_gone = (newest_doc is not None
                        and _snapshot_source_gone(newest_doc))
@@ -1351,33 +1255,21 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
         else:
             # keep_per_session=0 means no count cap (0=unlimited); the byte
             # budget still applies, and 0 history_max_bytes means unlimited.
-            # A v3 ref's marginal cost includes its object bytes (counted
-            # once when several kept refs dedup to the same object), so
-            # history_max_bytes bounds real on-disk history, not ref files.
             kept = 0
             kept_bytes = 0
-            counted_objects = set()
             for n, _, st in reversed(hist_entries):
                 if keep > 0 and kept >= keep:
                     break
-                cost = int(st.st_size)
-                ref = ref_hash_by_name.get(n)
-                if ref and ref not in counted_objects \
-                        and ref in objects:
-                    cost += int(objects[ref][1].st_size)
                 if kept > 0 and history_max_bytes > 0 \
-                        and kept_bytes + cost > history_max_bytes:
+                        and kept_bytes + st.st_size > history_max_bytes:
                     break
                 protected.add(n)
                 kept += 1
-                kept_bytes += cost
-                if ref:
-                    counted_objects.add(ref)
-        if hist_entries and not protected:
+                kept_bytes += st.st_size
+        if not protected:
             # keep_per_session=0 disables the count cap, not the recovery
             # point: the newest snapshot always survives.
             protected.add(newest_name)
-        reclaimable_ref_names = set()
         for n, path, st in hist_entries:
             if n in protected:
                 if inflight:
@@ -1398,7 +1290,6 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
             file_source_gone = (state == "source-gone"
                                 or reason.startswith("uncertain-source-gone"))
             if state in ("candidate", "source-gone"):
-                reclaimable_ref_names.add(n)
                 count_file(st, file_source_gone, False, True)
                 if actions["reclaim_session_git"]:
                     candidates.append({
@@ -1418,102 +1309,6 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
                 count_skip(reason)
                 _add_item(plans, "session-git", path, "skip", 0,
                           reason, mtime_ns=mtime_ns)
-
-        # v3 objects: an object is reclaimable only when every history
-        # ref naming it is itself reclaimable this round and no root
-        # latest pins it.  Orphans (no ref at all) are decoded and run
-        # through the same settled/clean/source-gone classifier as a
-        # plain snapshot, with age from the object mtime (payload at=0).
-        # Apply re-validates the refcount, so cap truncation or a fresh
-        # dedup-hit ref can never leave a dangling reference.
-        refs_by_hash = {}
-        for n, _path, _st in hist_entries:
-            ref = ref_hash_by_name.get(n)
-            if ref:
-                refs_by_hash.setdefault(ref, []).append(n)
-        latest_pinned = latest_refs_by_dir.get(name, set()) \
-            | latest_refs_global
-        for ref in sorted(objects):
-            opath, ost = objects[ref]
-            sg["v3_object_files"] += 1
-            sg["v3_object_bytes"] += int(ost.st_size)
-            referencing = refs_by_hash.get(ref, [])
-            surviving = [n for n in referencing
-                         if n not in reclaimable_ref_names]
-            orphan = not referencing and ref not in latest_pinned
-            if inflight:
-                count_file(ost, source_gone, True, False)
-                _add_item(plans, "session-git", opath, "skip", 0, inflight,
-                          mtime_ns=ost.st_mtime_ns)
-                continue
-            if uncertain_ref_present:
-                count_file(ost, source_gone, True, False)
-                _add_item(plans, "session-git", opath, "skip", 0,
-                          "keep-v3-object-uncertain-ref-present",
-                          mtime_ns=ost.st_mtime_ns)
-                continue
-            if surviving or ref in latest_pinned:
-                count_file(ost, source_gone, True, False)
-                _add_item(
-                    plans, "session-git", opath, "skip", 0,
-                    "keep-v3-object-referenced:refs=%d:latest=%s" % (
-                        len(surviving),
-                        "yes" if ref in latest_pinned else "no"),
-                    mtime_ns=ost.st_mtime_ns)
-                continue
-            obj_age_h = max(0.0, (now - ost.st_mtime) / 3600.0)
-            if orphan:
-                odoc, owhy = _read_v3_object_doc(opath, ref)
-                if owhy:
-                    count_file(ost, False, False, False)
-                    count_skip(owhy)
-                    _add_item(plans, "session-git", opath, "skip", 0, owhy,
-                              mtime_ns=ost.st_mtime_ns)
-                    continue
-                state, reason = _classify_session_git_doc(
-                    odoc, obj_age_h, c, integration_refs)
-                if state not in ("candidate", "source-gone"):
-                    count_file(
-                        ost, reason.startswith("uncertain-source-gone"),
-                        False, False)
-                    count_skip(reason)
-                    _add_item(plans, "session-git", opath, "skip", 0,
-                              reason, mtime_ns=ost.st_mtime_ns)
-                    continue
-                reason = "settled-orphan-v3-object:%s" % reason
-                obj_source_gone = state == "source-gone"
-            else:
-                if obj_age_h < settled_hours:
-                    reason = ("keep-v3-object-recent:age=%.2fh<%gh"
-                              % (obj_age_h, settled_hours))
-                    count_file(ost, source_gone, False, False)
-                    count_skip(reason)
-                    _add_item(plans, "session-git", opath, "skip", 0,
-                              reason, mtime_ns=ost.st_mtime_ns)
-                    continue
-                reason = "settled-v3-object-refcount-zero:refs=%d" % (
-                    len(referencing),)
-                obj_source_gone = source_gone
-            count_file(ost, obj_source_gone, False, True)
-            sg["v3_object_candidate_files"] += 1
-            sg["v3_object_candidate_bytes"] += int(ost.st_size)
-            if orphan:
-                sg["v3_orphan_object_candidate_files"] += 1
-            if actions["reclaim_session_git"]:
-                candidates.append({
-                    "data_class": "session-git", "path": opath,
-                    "action": "reclaim-session-git",
-                    "bytes": int(ost.st_size), "reason": reason,
-                    "op": "delete_session_git",
-                    "meta": {"st": ost, "v3_object_ref": ref,
-                             "session_dir": session_dir},
-                    "mtime_ns": ost.st_mtime_ns,
-                })
-            else:
-                sg["deferred_files"] += 1
-                _add_item(plans, "session-git", opath, "skip", 0,
-                          "defer-tier-%s-would-reclaim-session-git" % tier,
-                          mtime_ns=ost.st_mtime_ns)
 
     for name, path, st in latest_files:
         age_hours = _snapshot_age_hours(None, st, now)
@@ -1643,11 +1438,9 @@ def _plan_session_git(policy, roots, now, tier, actions, plans, summary,
             _add_item(plans, "session-git", path, "skip", 0, reason,
                       mtime_ns=st.st_mtime_ns)
 
-    # v3 objects after refs: apply deletes refs first, then the object
-    # refcount re-validation can prove nothing surviving names it.
-    candidates.sort(key=lambda x: (
-        1 if (x.get("meta") or {}).get("v3_object_ref") else 0,
-        x["mtime_ns"], x["path"]))
+    _plan_session_git_cas(root, sorted(sessions.keys()), latest_files,
+                          now, actions, limits, plans, candidates, sg)
+    candidates.sort(key=lambda x: (x["mtime_ns"], x["path"]))
     plans.extend(candidates)
 
 
@@ -1782,160 +1575,6 @@ def _plan_claude_projects(policy, roots, now, tier, actions, plans, summary):
             "mtime_ns": st.st_mtime_ns})
 
 
-def _executor_telemetry_patterns(cfg):
-    """Compiled rotated-segment name patterns; invalid regex => no match.
-
-    Fail-closed: a broken policy pattern must never widen deletion, so an
-    uncompilable pattern is dropped (and if none survive, nothing is a
-    candidate) rather than falling back to a substring match.
-    """
-    raw = cfg.get("segment_patterns") if isinstance(cfg, dict) else None
-    if not isinstance(raw, list) or not raw:
-        raw = [r"^executor-telemetry\.[0-9]+\.jsonl(\.gz)?$",
-               r"^executor-telemetry\.jsonl\.[0-9]+(\.gz)?$",
-               r"^executor-telemetry\.jsonl-[0-9]{8}([-.][0-9]+)?(\.gz)?$"]
-    pats = []
-    for pat in raw:
-        if not isinstance(pat, str) or not pat:
-            continue
-        try:
-            pats.append(re.compile(pat))
-        except re.error:
-            continue
-    return pats
-
-
-def _plan_executor_telemetry(policy, roots, now, tier, actions, plans,
-                             summary):
-    """Cap executor-telemetry segments under the colab-lab state root.
-
-    The active segment (policy executor_telemetry.active_file) is never a
-    candidate: the colab-lab writer appends to it.  Rotated segments are
-    matched by exact name patterns only (non-recursive; the root holds
-    unrelated colab-lab state), ordered oldest-first by mtime -- segment
-    index order is not a safe common order (rotation.go indices grow with
-    age, logrotate indices shrink with age).  A segment younger than
-    settle_minutes is in-flight and kept.  Oldest settled segments are
-    planned for deletion until both keep_segments (newest rotated kept)
-    and max_total_bytes (active + rotated apparent bytes) hold; 0 means
-    unlimited for either.  The byte cap may trim into the keep window
-    down to the newest settled segment, but never deletes the active
-    segment, an unsettled segment, or that newest settled segment;
-    residual over-cap is reported, not forced.  Runs at every tier like
-    the other unified cap classes (audit_log/db_baks): it enforces a
-    configured cap, it is not watermark-driven reclamation.
-    """
-    cfg = policy.get("executor_telemetry", {}) if isinstance(policy, dict) \
-        else {}
-    if not isinstance(cfg, dict):
-        cfg = {}
-    root = (roots or {}).get("executor_telemetry") or _expand(
-        cfg.get("root", "~/.local/state/colab-lab"))
-    active_name = str(cfg.get("active_file") or "executor-telemetry.jsonl")
-    keep = RU.limit_value(cfg.get("keep_segments"), 5)
-    max_total = RU.limit_value(cfg.get("max_total_bytes"), 60 << 20)
-    try:
-        settle_min = float(cfg.get("settle_minutes", 10))
-    except (TypeError, ValueError):
-        settle_min = 10.0
-    tel = {"present": False, "root": root, "segments": 0,
-           "active_bytes": 0, "total_bytes": 0, "planned_delete": 0,
-           "planned_bytes": 0, "keep_segments": keep,
-           "max_total_bytes": max_total, "over_cap_bytes_after_plan": 0}
-    summary["executor_telemetry"] = tel
-    ok, why = _safe_root_for_scan(root)
-    if not ok:
-        # Optional unified source (cf. claude-projects): absence is
-        # reported via summary.executor_telemetry.present=false, not
-        # counted against the legacy missing-root budget; an unsafe root
-        # is an error and plans nothing.
-        if why != "missing":
-            summary["errors"] += 1
-            tel["error"] = why
-        return
-    tel["present"] = True
-    summary["roots_scanned"] += 1
-    pats = _executor_telemetry_patterns(cfg)
-    active = None
-    segments = []
-    try:
-        entries = sorted(os.scandir(root), key=lambda e: e.name)
-    except OSError as exc:
-        summary["errors"] += 1
-        tel["error"] = "scandir:%s" % exc
-        return
-    for entry in entries:
-        if entry.name != active_name and not any(
-                p.match(entry.name) for p in pats):
-            continue
-        try:
-            if entry.is_symlink():
-                continue
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        if not statmod.S_ISREG(st.st_mode):
-            continue
-        row = {"path": entry.path, "name": entry.name, "st": st,
-               "bytes": int(st.st_size), "mtime_ns": st.st_mtime_ns,
-               "age_min": max(0.0, (now - st.st_mtime) / 60.0)}
-        if entry.name == active_name:
-            active = row
-        else:
-            segments.append(row)
-    segments.sort(key=lambda r: (r["mtime_ns"], r["name"]))
-    tel["segments"] = len(segments)
-    tel["active_bytes"] = active["bytes"] if active else 0
-    tel["total_bytes"] = tel["active_bytes"] + sum(
-        r["bytes"] for r in segments)
-    if active is not None:
-        _add_item(plans, "executor-telemetry", active["path"], "skip", 0,
-                  "active-segment-never-deleted:bytes=%d" % active["bytes"],
-                  mtime_ns=active["mtime_ns"])
-    # Deletion floor: newest settled segment always survives; unsettled
-    # segments are in-flight wherever they sit in the order.
-    settled = [r for r in segments if r["age_min"] >= settle_min]
-    floor_path = settled[-1]["path"] if settled else None
-    remaining_count = len(segments)
-    remaining_bytes = tel["total_bytes"]
-    for row in segments:  # oldest first
-        over_count = keep is not None and remaining_count > keep
-        over_bytes = max_total is not None and remaining_bytes > max_total
-        if not over_count and not over_bytes:
-            _add_item(plans, "executor-telemetry", row["path"], "skip", 0,
-                      "within-limits:keep_segments=%s,max_total_bytes=%s"
-                      % (keep, max_total), mtime_ns=row["mtime_ns"])
-            continue
-        if row["age_min"] < settle_min:
-            _add_item(plans, "executor-telemetry", row["path"], "skip", 0,
-                      "in-flight-recent-mtime:%.1fmin<%gmin"
-                      % (row["age_min"], settle_min),
-                      mtime_ns=row["mtime_ns"])
-            continue
-        if row["path"] == floor_path:
-            _add_item(plans, "executor-telemetry", row["path"], "skip", 0,
-                      "keep-newest-settled-segment",
-                      mtime_ns=row["mtime_ns"])
-            continue
-        plans.append({
-            "data_class": "executor-telemetry", "path": row["path"],
-            "action": "delete-executor-telemetry-segment",
-            "bytes": row["bytes"], "file_bytes": row["bytes"],
-            "reason": "segment-cap:count=%d>keep=%s or total=%d>max=%s"
-                      % (remaining_count, keep, remaining_bytes, max_total),
-            "op": "delete_executor_telemetry_segment",
-            "meta": {"st": row["st"], "root": root,
-                     "active_file": active_name,
-                     "segment_patterns": cfg.get("segment_patterns")},
-            "mtime_ns": row["mtime_ns"]})
-        remaining_count -= 1
-        remaining_bytes -= row["bytes"]
-        tel["planned_delete"] += 1
-        tel["planned_bytes"] += row["bytes"]
-    if max_total is not None and remaining_bytes > max_total:
-        tel["over_cap_bytes_after_plan"] = remaining_bytes - max_total
-
-
 def _plan_unified_sources(policy, roots, now, tier, actions, plans, summary):
     """Plan the sources formerly owned by the seven hand cron scripts."""
     def add(data_class, path, action, reclaim, reason, mtime_ns=0):
@@ -1943,31 +1582,11 @@ def _plan_unified_sources(policy, roots, now, tier, actions, plans, summary):
                   mtime_ns=mtime_ns)
 
     _plan_claude_projects(policy, roots, now, tier, actions, plans, summary)
-    _plan_executor_telemetry(policy, roots, now, tier, actions, plans,
-                             summary)
     acfg = policy.get("audit_log", {})
     RU.plan_audit_log(roots["audit_log"], acfg.get("files") or ["audit.log"],
                       now, acfg, add, plans)
-    dbk_cfg = dict(policy.get("db_baks", {}) or {})
-    # codeg-specific escape hatch, on top of the global
-    # BRIDGE_DISK_RETENTION_DISABLED halt: stops codeg-family deletions
-    # only, legacy families keep their existing semantics.
-    codeg_disable_env = str(dbk_cfg.get("codeg_disable_env")
-                            or "BRIDGE_CODEG_DB_BAK_RETENTION_DISABLED")
-    if _truthy(os.environ.get(codeg_disable_env)):
-        dbk_cfg["codeg_enabled"] = False
-    bak_roots = []
-    for bak_root in (roots["db_baks"], roots.get("codeg_db_baks")):
-        if bak_root and os.path.realpath(bak_root) not in [
-                os.path.realpath(r) for r in bak_roots]:
-            bak_roots.append(bak_root)
-    protected = [roots["bridge_db"]]
-    for bak_root in bak_roots:
-        for live_name in RU.CODEG_LIVE_NAMES:
-            protected.append(os.path.join(bak_root, live_name))
-    for bak_root in bak_roots:
-        RU.plan_db_baks(bak_root, now, dbk_cfg, add, plans,
-                        protected_paths=tuple(protected))
+    RU.plan_db_baks(roots["db_baks"], now, policy.get("db_baks", {}), add,
+                    plans, protected_paths=(roots["bridge_db"],))
     RU.plan_acp_binaries(roots["acp_binaries"], now,
                         policy.get("acp_binaries", {}), add, plans)
     dcfg = policy.get("docker", {})
@@ -2288,53 +1907,6 @@ def _plan_bridge_db(policy, roots, tier, actions, plans, summary, args):
                 _add_item(plans, "bridge-db-lane-inbox", db_path, "skip",
                           max(0, bytes_est),
                           "defer-tier-%s-bridge-db-maintenance" % tier)
-    thcfg = dbcfg.get("telemetry_history", {}) if isinstance(dbcfg, dict) else {}
-    if not isinstance(thcfg, dict):
-        thcfg = {}
-    try:
-        th_max_age_days = max(0, int(thcfg.get("max_age_days", 30)))
-    except (TypeError, ValueError):
-        th_max_age_days = 30
-    try:
-        th_max_rows = max(0, int(thcfg.get("max_rows", 200000)))
-    except (TypeError, ValueError):
-        th_max_rows = 200000
-    doc, err = _run_bridge_db_json(
-        bridge_bin, db_path,
-        ["prune-telemetry-history",
-         "-telemetry-max-age-days", str(th_max_age_days),
-         "-telemetry-max-rows", str(th_max_rows), "-dry-run", "-json"])
-    if err:
-        summary["errors"] += 1
-        _emit(SA_OUT, "error", data_class="bridge-db-telemetry-history",
-              root=db_path, error=err)
-        _add_item(plans, "bridge-db-telemetry-history", db_path, "skip", 0,
-                  "bridge-db-inspect-failed:%s" % err)
-    else:
-        pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
-        deleted = int(pr.get("deleted_total") or 0)
-        bytes_est = int(pr.get("bytes_estimated") or 0)
-        if deleted > 0:
-            if actions.get("bridge_db_maintenance", False):
-                plans.append({
-                    "data_class": "bridge-db-telemetry-history",
-                    "path": db_path,
-                    "action": "prune-telemetry-history",
-                    "bytes": max(0, bytes_est),
-                    "reason": "telemetry-history:age=%d:cap=%d:cutoff_ms=%s"
-                              % (int(pr.get("deleted_by_age") or 0),
-                                 int(pr.get("deleted_by_cap") or 0),
-                                 pr.get("cutoff_ms")),
-                    "op": "prune_telemetry_history",
-                    "meta": {"max_age_days": th_max_age_days,
-                             "max_rows": th_max_rows,
-                             "dry": pr},
-                    "mtime_ns": 0,
-                })
-            else:
-                _add_item(plans, "bridge-db-telemetry-history", db_path,
-                          "skip", max(0, bytes_est),
-                          "defer-tier-%s-bridge-db-maintenance" % tier)
     doc, err = _run_bridge_db_json(
         bridge_bin, db_path,
         ["checkpoint-wal", "-wal-mode", wal_mode, "-dry-run", "-json"])
@@ -2443,24 +2015,6 @@ def _apply_prune_lane_inbox(item, policy, args):
     return True, actual, "pruned-lane-inbox:%s" % int(pr.get("deleted_total") or 0)
 
 
-def _apply_prune_telemetry_history(item, policy, args):
-    meta = item.get("meta") or {}
-    db_path = item["path"]
-    bridge_bin = _resolve_bridge_bin(policy, args)
-    doc, err = _run_bridge_db_json(
-        bridge_bin, db_path,
-        ["prune-telemetry-history",
-         "-telemetry-max-age-days", str(meta.get("max_age_days", 30)),
-         "-telemetry-max-rows", str(meta.get("max_rows", 200000)),
-         "-json"])
-    if err:
-        return False, 0, err
-    pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
-    actual = int(pr.get("bytes_estimated") or 0)
-    return True, actual, "pruned-telemetry-history:%s" % int(
-        pr.get("deleted_total") or 0)
-
-
 def _apply_checkpoint_wal(item, policy, args):
     meta = item.get("meta") or {}
     db_path = item["path"]
@@ -2535,43 +2089,7 @@ def _apply_delete_audit_archive(item):
 
 
 def _apply_delete_db_bak(item):
-    # Re-verify by name at apply, mirroring the telemetry segment guard:
-    # the live codeg.db/-wal/-shm are refused even if a forged/stale plan
-    # names them, codeg deletions need a strict evidenced bak name, and
-    # the family's newest must still pass integrity_check (identity
-    # pinned) or nothing in the family is deleted.  delete_verified
-    # then pins the candidate (dev,ino).
-    meta = item.get("meta") or {}
-    name = os.path.basename(item.get("path") or "")
-    if name in RU.CODEG_LIVE_NAMES:
-        return False, 0, "refuse-live-codeg-db:%s" % name
-    if meta.get("family") == "codeg.db" or name.startswith("codeg.db"):
-        if not RU.codeg_bak_name_ok(name, meta.get("codeg_name_patterns")):
-            return False, 0, "refuse-unknown-codeg-bak-name:%s" % name
-        newest_path = meta.get("newest_path") or ""
-        if not newest_path or os.path.abspath(newest_path) == \
-                os.path.abspath(item["path"]):
-            return False, 0, "refuse-no-verified-newest:%s" % name
-        ok, detail = RU.verify_sqlite_integrity(
-            newest_path, meta.get("newest_st"))
-        if not ok:
-            return False, 0, "newest-integrity-failed:fail-closed:%s" % detail
-    return RU.delete_verified(item["path"], meta["st"])
-
-
-def _apply_delete_executor_telemetry_segment(item):
-    # Re-verify by name at apply: the active segment is refused even if a
-    # forged/stale plan item names it, and only exact rotated-segment
-    # patterns are deletable.  delete_verified then pins (dev,ino).
-    meta = item.get("meta") or {}
-    name = os.path.basename(item.get("path") or "")
-    active_name = str(meta.get("active_file") or "executor-telemetry.jsonl")
-    if name == active_name:
-        return False, 0, "refuse-active-segment:%s" % name
-    cfg = {"segment_patterns": meta.get("segment_patterns")}
-    if not any(p.match(name) for p in _executor_telemetry_patterns(cfg)):
-        return False, 0, "refuse-non-segment-name:%s" % name
-    return RU.delete_verified(item["path"], meta["st"])
+    return RU.delete_verified(item["path"], item["meta"]["st"])
 
 
 def _apply_delete_acp_binary(item):
@@ -2791,60 +2309,9 @@ def _apply_delete_backup(item):
     return True, int(rec["size"]), "deleted-backup"
 
 
-def _v3_object_still_referenced(object_path, ref, session_dir):
-    """True when a surviving ref/latest still names this object.
-
-    Re-run at apply time: round-cap truncation may have spared a ref the
-    planner expected to delete, and a live writer may have added a fresh
-    dedup-hit ref (or latest) after planning.  Unreadable/malformed ref
-    files count as referencing (uncertain => keep).
-    """
-    if not session_dir:
-        session_dir = os.path.dirname(os.path.dirname(object_path))
-    try:
-        names = os.listdir(session_dir)
-    except OSError:
-        return True
-    for name in names:
-        if not SNAPSHOT_NAME_RE.match(name) or name.endswith(".zst"):
-            continue
-        info = _v3_ref_info_of_file(os.path.join(session_dir, name))
-        if info is not None and info[0] == ref:
-            return True
-        if info is None and _ref_file_uncertain(
-                os.path.join(session_dir, name)):
-            return True
-    root = os.path.dirname(session_dir)
-    dir_name = os.path.basename(session_dir)
-    try:
-        root_names = os.listdir(root)
-    except OSError:
-        return True
-    for name in root_names:
-        if not name.endswith(".json") or name.startswith("."):
-            continue
-        path = os.path.join(root, name)
-        try:
-            if not statmod.S_ISREG(os.lstat(path).st_mode):
-                continue
-        except OSError:
-            return True
-        info = _v3_ref_info_of_file(path)
-        if info is None or info[0] != ref:
-            continue
-        if not (info[1] or info[2]) \
-                or _hist_key(info[1], info[2]) == dir_name:
-            return True
-    return False
-
-
 def _apply_delete_session_git(item):
     path = item["path"]
     st = item["meta"]["st"]
-    ref = (item.get("meta") or {}).get("v3_object_ref")
-    if ref and _v3_object_still_referenced(
-            path, ref, (item.get("meta") or {}).get("session_dir")):
-        return False, 0, "v3-object-still-referenced"
     try:
         cur = os.lstat(path)
         if statmod.S_ISLNK(cur.st_mode) or not statmod.S_ISREG(cur.st_mode) \
@@ -2999,23 +2466,12 @@ def _rollback_for_item(item, rule):
             "Confirm the lane was settled done and not an alert lane before "
             "re-enabling lane_inbox_cleanup.",
         ]
-    elif op in ("prune_lane_events", "prune_lane_inbox",
-                "prune_telemetry_history"):
+    elif op in ("prune_lane_events", "prune_lane_inbox"):
         instructions = [
             "Restore bridge.db from the pre-apply backup/snapshot if pruned "
             "rows are needed; this op prunes old derived lane event rows.",
             "Re-run bridge db prune only after keeper review of the dry-run "
             "inventory.",
-        ]
-    elif op == "delete_executor_telemetry_segment":
-        instructions = [
-            "Rotated executor-telemetry segment %s is not regenerable; "
-            "restore from the pre-apply backup/snapshot if the samples "
-            "are needed." % path,
-            "Prevent further segment deletion by raising "
-            "executor_telemetry.keep_segments/max_total_bytes in policy "
-            "(0 = unlimited) or BRIDGE_DISK_RETENTION_DISABLED=1, then "
-            "re-run dry-run and check summary.executor_telemetry.",
         ]
     elif op == "checkpoint_wal":
         instructions = [
@@ -3359,8 +2815,6 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
                     "lane_events", {}),
                 "lane_inbox": (policy.get("bridge_db", {}) or {}).get(
                     "lane_inbox", {}),
-                "telemetry_history": (policy.get("bridge_db", {}) or {}).get(
-                    "telemetry_history", {}),
                 "wal_checkpoint_mode": (policy.get("bridge_db", {}) or {}).get(
                     "wal_checkpoint_mode", "TRUNCATE"),
             },
@@ -3568,11 +3022,6 @@ def main(argv=None, out=print):
                              "(default: policy alerts.lane_inbox_root)")
     parser.add_argument("--bridge-db", default=None,
                         help="override bridge.db path (default: policy bridge_db.path)")
-    parser.add_argument("--codeg-db-baks-root", default=None,
-                        help="root scanned for codeg.db .bak family "
-                             "(default: policy db_baks.codeg_root, "
-                             "~/.local/share/codeg beside the live DB; "
-                             "--root remaps it to <root>/codeg-db-baks)")
     parser.add_argument("--codeg-db", default=None,
                         help="codeg conversation DB for state evidence "
                              "(default: policy codeg_db.path; missing => no-db "
@@ -3874,11 +3323,9 @@ def main(argv=None, out=print):
             "bridge-db": [roots["bridge_db"]],
             "claude-projects": [roots["claude_projects"]],
             "audit-log": [roots["audit_log"]],
-            "db-baks": [r for r in (roots["db_baks"],
-                                    roots.get("codeg_db_baks")) if r],
+            "db-baks": [roots["db_baks"]],
             "acp-binaries": [roots["acp_binaries"]],
             "docker-images": [roots["docker_inventory"]],
-            "executor-telemetry": [roots["executor_telemetry"]],
         }
         manifest_base = RU.build_manifest(
             mode, run_id, tier, now, policy_path, policy, source_roots, plans,
@@ -3994,10 +3441,6 @@ def main(argv=None, out=print):
                     elif item["op"] == "prune_lane_inbox":
                         ok, actual, detail = _apply_prune_lane_inbox(
                             item, policy, args)
-                    elif item["op"] == "prune_telemetry_history":
-                        ok, actual, detail = \
-                            _apply_prune_telemetry_history(
-                                item, policy, args)
                     elif item["op"] == "checkpoint_wal":
                         ok, actual, detail = _apply_checkpoint_wal(
                             item, policy, args)
@@ -4010,9 +3453,6 @@ def main(argv=None, out=print):
                         ok, actual, detail = _apply_delete_audit_archive(item)
                     elif item["op"] == "delete_db_bak":
                         ok, actual, detail = _apply_delete_db_bak(item)
-                    elif item["op"] == "delete_executor_telemetry_segment":
-                        ok, actual, detail = \
-                            _apply_delete_executor_telemetry_segment(item)
                     elif item["op"] == "delete_acp_binary":
                         ok, actual, detail = _apply_delete_acp_binary(item)
                     elif item["op"] == "delete_docker_image":
@@ -4169,7 +3609,6 @@ def main(argv=None, out=print):
             "roots_scanned": summary["roots_scanned"],
             "errors": summary["errors"],
             "session_git": summary.get("session_git") or {},
-            "executor_telemetry": summary.get("executor_telemetry") or {},
             "items": len(plans),
             "now": int(now),
             "watermark_projection": projection,

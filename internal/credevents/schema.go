@@ -48,7 +48,7 @@ const (
 	// track their own applied migrations in cred_schema_migrations so two
 	// independent domain packages can migrate the same physical file without
 	// fighting over one integer.
-	CredSchemaVersion = 4
+	CredSchemaVersion = 5
 
 	sqliteBusyTimeoutMS = 5000
 	sqliteReadBusyTOMS  = 2000
@@ -184,13 +184,10 @@ func sqliteDSN(path string, readOnly bool) string {
 	} else {
 		q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", sqliteBusyTimeoutMS))
 		q.Add("_pragma", "journal_mode(WAL)")
+		q.Add("_pragma", "auto_vacuum(INCREMENTAL)")
 		q.Add("_pragma", "synchronous(NORMAL)")
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Add("_pragma", "cache_size(-4096)")
-		// Cap WAL file growth at 32MiB; checkpoint every 1000 pages
-		// (storage-db-backup 20261224, no reliance on retention).
-		q.Add("_pragma", "journal_size_limit(33554432)")
-		q.Add("_pragma", "wal_autocheckpoint(1000)")
 		q.Add("_pragma", "mmap_size(0)")
 		q.Set("_txlock", "immediate")
 	}
@@ -414,6 +411,26 @@ ALTER TABLE cred_events ADD COLUMN bytes_in INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE cred_events ADD COLUMN bytes_out INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_cred_events_event_repo ON cred_events(event, repo, ts);
 CREATE INDEX IF NOT EXISTS idx_cred_events_event_lane ON cred_events(event, lane_id, ts);
+`,
+	},
+	{
+		// v5: index slimming (2026-12-24: indexes ~210MB > table 148MB).
+		// idx_cred_events_repo(repo,ts) is a prefix of repo_ref(repo,ref,ts);
+		// idx_cred_events_lane(lane_id,ts) is a prefix of
+		// lane_decision(lane_id,decision,ts). trace/cap/ref equality lookups
+		// only ever pass non-empty values (QueryEvents guards), so those
+		// indexes become partial on the non-empty subset.
+		Version: 5,
+		Name:    "cred_events_index_slimming",
+		SQL: `
+DROP INDEX IF EXISTS idx_cred_events_repo;
+DROP INDEX IF EXISTS idx_cred_events_lane;
+DROP INDEX IF EXISTS idx_cred_events_trace;
+CREATE INDEX idx_cred_events_trace ON cred_events(trace, ts) WHERE trace <> '';
+DROP INDEX IF EXISTS idx_cred_events_cap;
+CREATE INDEX idx_cred_events_cap ON cred_events(capability_id, ts) WHERE capability_id <> '';
+DROP INDEX IF EXISTS idx_cred_events_ref;
+CREATE INDEX idx_cred_events_ref ON cred_events(ref, ts) WHERE ref <> '';
 `,
 	},
 }
@@ -711,7 +728,7 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 		add(` AND entry = ?`, v)
 	}
 	if v := strings.TrimSpace(q.Trace); v != "" {
-		add(` AND trace = ?`, v)
+		add(` AND trace = ? AND trace <> ''`, v)
 	}
 	if v := strings.TrimSpace(q.Lane); v != "" {
 		add(` AND lane_id = ?`, v)
@@ -723,10 +740,10 @@ func (s *Store) QueryEvents(ctx context.Context, q EventQuery) ([]Event, error) 
 		add(` AND repo = ?`, v)
 	}
 	if v := strings.TrimSpace(q.Ref); v != "" {
-		add(` AND ref = ?`, v)
+		add(` AND ref = ? AND ref <> ''`, v)
 	}
 	if v := strings.TrimSpace(q.Capability); v != "" {
-		add(` AND capability_id = ?`, v)
+		add(` AND capability_id = ? AND capability_id <> ''`, v)
 	}
 	limit := q.Limit
 	if limit <= 0 || limit > 2000 {

@@ -114,7 +114,7 @@ class ImageRetentionTest(unittest.TestCase):
             ],
         }
         inv = self.write_inventory(doc)
-        rc, text = self.run_main("--inventory", inv, "--keep-rollbacks", "2")
+        rc, text = self.run_main("--inventory", inv, "--keep-rollbacks", "2")  # explicit override
         self.assertEqual(rc, 0, text)
         self.assertIn("keep-tied image=sha256:tie repo=bridge-a", text)
         self.assertIn("would-delete image=sha256:older repo=bridge-a", text)
@@ -163,8 +163,6 @@ elif args[:2] == ["image", "inspect"]:
     print(json.dumps([r for r in recs if r["Id"] in args[2:]]))
 elif args[:2] == ["ps", "-aq"]:
     pass
-elif args[:1] == ["rm"]:
-    pass
 elif args[:2] == ["ps", "-q"]:
     print("container-live")
 elif args[:2] == ["inspect", "--format"]:
@@ -189,7 +187,8 @@ else:
         self.assertIn("summary mode=apply disabled=false managed_groups=1 "
                       "kept_live=1 kept_rollbacks=1", text)
         with open(log, "r", encoding="utf-8") as fh:
-            self.assertEqual(fh.read().splitlines(), ["sha256:r2", "sha256:old1"])
+            self.assertEqual(fh.read().splitlines(),
+                             ["sha256:old1", "sha256:r2"])
 
     def test_missing_docker_is_fail_safe(self):
         os.environ["PATH"] = os.path.join(self.tmp, "empty-bin")

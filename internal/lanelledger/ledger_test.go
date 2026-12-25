@@ -83,14 +83,17 @@ func TestRegisterIdempotentLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := false
 	for _, e := range evs {
-		if e.Kind == "illegal_transition" && e.FromState == StateSettled && e.ToState == StateRunning {
-			found = true
+		if e.Kind == "illegal_transition" {
+			t.Fatalf("illegal transition must not append an audit row: %+v", e)
 		}
 	}
-	if !found {
-		t.Fatalf("illegal transition was not journaled: %+v", evs)
+	after, err := l.Get(ctx, "lane-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := evidenceInt64(after.Evidence, "illegal_transition_count"); n != 1 {
+		t.Fatalf("illegal_transition_count=%d, want 1", n)
 	}
 }
 
