@@ -3503,6 +3503,16 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 			s := r.spawnBudgetExhaustedResult("spawn", target.Backend.Name, "prepare", cause, "spawn_budget_exhausted")
 			return s.code, s.fatal
 		}
+		// Poison-candidate recheck: pre-loop breaker filters run once, but
+		// stepNext/stepRetry-restart can land back on a candidate whose
+		// breaker opened earlier in this run. Skip it while a later
+		// candidate exists; the last candidate falls through to the
+		// existing backoff/retry path, never a bare terminal.
+		if skip, reason := poisonCandidateSkip(targets, i, time.Now()); skip {
+			r.logf("POISON-CANDIDATE-SKIP trace=%s %s next=%s", r.cfg.trace, reason, targets[i+1].Backend.Name)
+			r.decisionf("spawn", "next", "poison_candidate_skip", "backend=%s reason=%s next=%s", target.Backend.Name, reason, targets[i+1].Backend.Name)
+			continue
+		}
 		r.applyTarget(target)
 		r.inflight.releaseAll()
 		b := target.Backend

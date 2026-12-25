@@ -207,6 +207,13 @@ func (r *acpRunner) resolveArtifactAlternatives(tried []preflight.Target) []pref
 				r.cfg.trace, name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Reason)
 			continue
 		}
+		// A deterministic/transient poison candidate must not be expanded
+		// back in through the artifact path (spawn breaker asymmetry).
+		if e, open := spawnBreakerOpen(name, now); open {
+			r.logf("SPAWN-BREAKER-SKIP trace=%s backend=%s until=%s failures=%d code=%s reason=%s",
+				r.cfg.trace, name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Code, e.Reason)
+			continue
+		}
 		seen[name] = true
 		out = append(out, t)
 	}

@@ -560,3 +560,27 @@ func isTransientSpawnError(err error) bool {
 	}
 	return false
 }
+
+// poisonCandidateSkip reports whether the runTargets loop must skip
+// targets[i] because a short breaker (spawn or artifact) is open for it and
+// a later candidate exists to switch to. The pre-loop filters only run
+// once; without this in-loop recheck, stepNext can land on a candidate
+// whose breaker opened earlier in the same run, and a stepRetry restart
+// (i=-1) re-selects the poison candidate that just failed fatal/no-progress
+// instead of switching. The last remaining candidate is never skipped:
+// existing backoff/retry owns the all-poison case, never a bare terminal.
+func poisonCandidateSkip(targets []preflight.Target, i int, now time.Time) (bool, string) {
+	if i < 0 || i >= len(targets)-1 {
+		return false, ""
+	}
+	name := targets[i].Backend.Name
+	if e, open := spawnBreakerOpen(name, now); open {
+		return true, fmt.Sprintf("spawn_breaker_open backend=%s until=%s failures=%d code=%s reason=%s",
+			name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Code, e.Reason)
+	}
+	if e, open := artifactBreakerOpen(name, now); open {
+		return true, fmt.Sprintf("artifact_breaker_open backend=%s until=%s failures=%d reason=%s",
+			name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason)
+	}
+	return false, ""
+}
