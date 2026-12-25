@@ -439,6 +439,14 @@ type DBReadShadowResidual struct {
 }
 
 // dbReadShadowResiduals lists every pool metric that is not an exact match.
+// sessions is excluded when live_sessions is present, mirroring
+// aggregateShadowPoolStatus: both are legacy references for the same DB
+// live口径 and live_sessions carries the one real comparison. Without
+// this, a legacy sessions no_data (pool has no session source) blocks the
+// evidence streak forever while pool status already reads match. The
+// sessions metric itself stays visible in the report; only the residual
+// (evidence) list drops the duplicate. Without live_sessions, sessions
+// residuals count as before.
 func dbReadShadowResiduals(rep *DBReadShadowReport) []DBReadShadowResidual {
 	if rep == nil {
 		return nil
@@ -450,7 +458,11 @@ func dbReadShadowResiduals(rep *DBReadShadowReport) []DBReadShadowResidual {
 			names = append(names, name)
 		}
 		sort.Strings(names)
+		_, hasLive := p.Metrics["live_sessions"]
 		for _, name := range names {
+			if name == "sessions" && hasLive {
+				continue
+			}
 			m := p.Metrics[name]
 			if m.Status == DBReadShadowStatusMatch {
 				continue
@@ -530,6 +542,13 @@ func dbReadLedgerRowEvidence(row DBReadShadowLedgerRow) bool {
 	allow := dashDBReadResidualAllowlist()
 	named := map[string]bool{}
 	for _, r := range row.Residuals {
+		// Rows written before the sessions-residual exclusion recorded a
+		// sessions UNKNOWN residual while pool status was match (sessions
+		// excluded, live_sessions carried the comparison). Apply the same
+		// exclusion on re-judge; a non-match pool still fails below.
+		if r.Metric == "sessions" && row.Pools[r.Pool] == DBReadShadowStatusMatch {
+			continue
+		}
 		if r.Status != DBReadShadowStatusDiff || !allow[r.Name] || strings.TrimSpace(r.Detail) == "" {
 			return false
 		}
