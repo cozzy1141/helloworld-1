@@ -149,6 +149,12 @@ type ReconcileRow struct {
 	RemoteFresh     bool           `json:"remote_fresh"`
 	Disposition     string         `json:"disposition,omitempty"`
 	DispositionAtMS int64          `json:"disposition_at_ms,omitempty"`
+	// DispositionExecuted marks that this pass really executed the
+	// disposition (abandon/split: successor enqueued + terminal).
+	DispositionExecuted bool `json:"disposition_executed,omitempty"`
+	// DispositionSkipped marks visible execution skip this pass.
+	DispositionSkipped    bool   `json:"disposition_skipped,omitempty"`
+	DispositionSkipReason string `json:"disposition_skip_reason,omitempty"`
 	Requeued        bool           `json:"requeued,omitempty"`
 	Rating          RatingMaterial `json:"rating"`
 	// PromptOnly marks a spawn-cancelled session whose transcript has no
@@ -670,12 +676,42 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	}); err != nil {
 		res.Errors = append(res.Errors, "lane "+lane.LaneID+" reconcile evidence: "+err.Error())
 	}
-	if action := dispositionForClass(class); action != "" {
-		action, at, derr := l.persistDisposition(ctx, lane, class, action, nowMS)
+	// Persist first, execute second; execute hook outside
+	// persistDisposition so retries are not swallowed. Guard/streak
+	// semantics unchanged: original lane transitions once, split legs
+	// are successor tickets not spawn samples (no streak double-count).
+	action := dispositionForClass(class)
+	execClass := class
+	persisted := false
+	if action != "" {
+		persistedAction, at, derr := l.persistDisposition(ctx, lane, class, action, nowMS)
 		if derr != nil {
 			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition: "+derr.Error())
 		} else {
+			action, persisted = persistedAction, true
 			row.Disposition, row.DispositionAtMS = action, at
+		}
+	} else if class == "terminal" && CanonicalState(lane.State) == StateAbandoned &&
+		evidenceString(lane.Evidence, "disposition") == "abandon" {
+		action, persisted = "abandon", true
+		execClass = firstNonEmpty(evidenceString(lane.Evidence, "disposition_class"), class)
+		row.Disposition = action
+		row.DispositionAtMS = evidenceInt64(lane.Evidence, "disposition_at_ms")
+	}
+	if action != "" && persisted {
+		outcome, eerr := l.executeDisposition(ctx, lane, execClass, action, reason, stopped, opts.ZombieAfter, nowMS)
+		if eerr != nil {
+			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition execute: "+eerr.Error())
+		} else {
+			row.DispositionExecuted = outcome.executed
+			row.DispositionSkipped = outcome.skipped
+			row.DispositionSkipReason = outcome.skipReason
+			if outcome.requeued {
+				row.Requeued = true
+			}
+			if outcome.executed {
+				row.State = StateAbandoned
+			}
 		}
 	}
 	if class == "spawn_no_ext" {
