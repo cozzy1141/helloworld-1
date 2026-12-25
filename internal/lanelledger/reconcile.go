@@ -92,6 +92,12 @@ type ReconcileOptions struct {
 	// reconcile-lanes/--watch never writes (no竞写 with the owner).
 	// Env BRIDGE_SPAWN_CANARY_PROBE=off remains the kill switch.
 	MaterializeSpawnCanary bool
+	// MaterializeSpawnGuard computes/persists the spawn true-row guard
+	// verdict (dual-caliber 20 zero-cancelled + successor true rows).
+	// Opt-in like MaterializeSpawnCanary: default off, owner defaults
+	// on, CLI never writes. Env BRIDGE_SPAWN_GUARD=off kill switch.
+	// Requires the canary probe computed this pass or a persisted one.
+	MaterializeSpawnGuard bool
 	// spawnCancelledStreak is the trailing consecutive spawn-cancelled
 	// count computed once per pass (see trailingSpawnCancelledStreak);
 	// >=3 raises requeue backoff one tier.
@@ -169,6 +175,7 @@ type LaneReconcileResult struct {
 	// session window, persisted for keeper/main-session reads. Nil when
 	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
 	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
+	SpawnGuard  *SpawnGuard       `json:"spawn_guard,omitempty"`
 	Errors      []string          `json:"errors,omitempty"`
 }
 
@@ -358,6 +365,24 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		res.SpawnCanary = &probe
 		if err := l.WriteSpawnCanary(ctx, probe); err != nil {
 			res.Errors = append(res.Errors, "spawn canary probe: "+err.Error())
+		}
+	}
+	if opts.MaterializeSpawnGuard && !spawnGuardDisabled() {
+		probe := SpawnCanaryProbe{Reason: "canary not materialized this pass", WindowN: opts.SpawnCanaryWindow}
+		if res.SpawnCanary != nil {
+			probe = *res.SpawnCanary
+		} else if latest, lerr := l.LatestSpawnCanary(ctx); lerr == nil {
+			probe = latest
+		}
+		succ, serr := l.successorCounts(ctx)
+		guard := ComputeSpawnGuard(probe, terminalZeroStreak(res.Rows, probe.WindowN), succ, opts.Now.UnixMilli())
+		if serr != nil {
+			guard.Verdict = "UNKNOWN"
+			guard.Reasons = append(guard.Reasons, "successor counts unavailable: "+serr.Error())
+		}
+		res.SpawnGuard = &guard
+		if err := l.WriteSpawnGuard(ctx, guard); err != nil {
+			res.Errors = append(res.Errors, "spawn guard: "+err.Error())
 		}
 	}
 	if opts.MaterializeQueueBindings {
