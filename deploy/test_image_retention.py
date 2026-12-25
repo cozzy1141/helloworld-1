@@ -46,7 +46,7 @@ class ImageRetentionTest(unittest.TestCase):
         rc = MOD.main(list(extra), out=lines.append)
         return rc, "\n".join(lines)
 
-    def test_inventory_dry_run_keeps_live_and_two_rollbacks(self):
+    def test_inventory_dry_run_keeps_live_and_one_rollback(self):
         doc = {
             "schema": "bridge-image-inventory/v1",
             "running_images": ["sha256:live"],
@@ -70,15 +70,15 @@ class ImageRetentionTest(unittest.TestCase):
         self.assertEqual(rc, 0, text)
         self.assertIn("keep-live image=sha256:live repo=bridge-control", text)
         self.assertIn("keep-rollback image=sha256:r1", text)
-        self.assertIn("keep-rollback image=sha256:r2", text)
+        self.assertIn("would-delete image=sha256:r2", text)
         self.assertIn("would-delete image=sha256:old1", text)
         self.assertIn("would-delete image=sha256:old2", text)
         self.assertIn("keep-unmanaged image=sha256:other repo=nginx", text)
         self.assertNotIn("would-delete image=sha256:r1", text)
         self.assertNotIn("would-delete image=sha256:live", text)
         self.assertIn("summary mode=dry-run disabled=false managed_groups=1 "
-                      "kept_live=1 kept_rollbacks=2 kept_tied=0 candidates=2 "
-                      "deleted=0 skipped_groups=0 unmanaged=1 keep_rollbacks=2",
+                      "kept_live=1 kept_rollbacks=1 kept_tied=0 candidates=3 "
+                      "deleted=0 skipped_groups=0 unmanaged=1 keep_rollbacks=1",
                       text)
         # inventory mode never writes anything
         self.assertEqual(sorted(os.listdir(self.tmp)), ["inventory.json"])
@@ -114,7 +114,7 @@ class ImageRetentionTest(unittest.TestCase):
             ],
         }
         inv = self.write_inventory(doc)
-        rc, text = self.run_main("--inventory", inv)
+        rc, text = self.run_main("--inventory", inv, "--keep-rollbacks", "2")
         self.assertEqual(rc, 0, text)
         self.assertIn("keep-tied image=sha256:tie repo=bridge-a", text)
         self.assertIn("would-delete image=sha256:older repo=bridge-a", text)
@@ -161,6 +161,10 @@ elif args[:2] == ["image", "inspect"]:
       {"Id":"sha256:other","RepoTags":["nginx:latest"],"Created":%r},
     ]
     print(json.dumps([r for r in recs if r["Id"] in args[2:]]))
+elif args[:2] == ["ps", "-aq"]:
+    pass
+elif args[:1] == ["rm"]:
+    pass
 elif args[:2] == ["ps", "-q"]:
     print("container-live")
 elif args[:2] == ["inspect", "--format"]:
@@ -179,13 +183,13 @@ else:
         rc, text = self.run_main("--apply")
         self.assertEqual(rc, 0, text)
         self.assertIn("deleted image=sha256:old1", text)
+        self.assertIn("deleted image=sha256:r2", text)
         self.assertNotIn("deleted image=sha256:live", text)
         self.assertNotIn("deleted image=sha256:r1", text)
-        self.assertNotIn("deleted image=sha256:r2", text)
         self.assertIn("summary mode=apply disabled=false managed_groups=1 "
-                      "kept_live=1 kept_rollbacks=2", text)
+                      "kept_live=1 kept_rollbacks=1", text)
         with open(log, "r", encoding="utf-8") as fh:
-            self.assertEqual(fh.read().splitlines(), ["sha256:old1"])
+            self.assertEqual(fh.read().splitlines(), ["sha256:r2", "sha256:old1"])
 
     def test_missing_docker_is_fail_safe(self):
         os.environ["PATH"] = os.path.join(self.tmp, "empty-bin")

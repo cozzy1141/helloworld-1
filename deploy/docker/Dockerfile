@@ -72,10 +72,6 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="bridge-relay" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge reverse-tunnel relay (control plane)"
 
 # 2026-12-16 事故：旧镜像默认 uid 10001，读不了宿主 0700 的 executors 策略
 # 目录，入口又静默降级为单后端。镜像默认也固定为宿主属主 collin(1000:1000)，
@@ -93,6 +89,12 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/he
 
 ENV HOME=/home/bridge
 USER 1000:1000
+# ARG VERSION/LABEL 放阶段末尾：每版 VERSION 不同，LABEL 在大层之前会使
+# 后续所有层 digest 逐版变化、零共享（2026-12-24 实测 unique 717MB/shared 8.3MB）。
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-relay" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge reverse-tunnel relay (control plane)"
 WORKDIR /home/bridge
 # 8780: 注册端点（执行端主动连）；19001: 默认后端端口（本机 shim 连）。
 EXPOSE 8780 19001
@@ -103,10 +105,6 @@ CMD ["relay"]
 
 # ---------- 执行端：serve ----------
 FROM alpine:3.22 AS executor
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="bridge-executor" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge executor (serve -connect, outbound only)"
 
 # bash/git/ssh 是 agent 在 workspace 里工作的最低工具集；node/python/pi/claude
 # 等运行时请按需从本镜像扩展（见 docs/docker-deploy.md "扩展执行端镜像"）。
@@ -226,6 +224,12 @@ RUN mkdir -p /opt/bridge/opencode \
 # 仍可正常工作。若需要入口替你 chown workspace，可显式 --user root 并加回
 # SETUID/SETGID/CHOWN 能力；普通部署建议直接 chown 宿主目录。
 USER bridge
+# ARG VERSION/LABEL 放阶段末尾：每版 VERSION 不同，LABEL 在大层之前会使
+# 后续所有层 digest 逐版变化、零共享（2026-12-24 实测 unique 717MB/shared 8.3MB）。
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-executor" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge executor (serve -connect, outbound only)"
 WORKDIR /work
 EXPOSE 19001
 HEALTHCHECK --interval=15s --timeout=3s --start-period=5s --retries=3 \
@@ -241,15 +245,17 @@ CMD ["serve"]
 #   - cred-git-helper 在无 BRIDGE_CRED_TOKEN 时对 get 不输出任何东西（降级为无凭据）。
 # 两者都不落盘、不读静态 PAT；本阶段不写 git config / 不设 credential.helper。
 FROM executor AS lane
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="bridge-lane" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge lane / lease-host runtime: executor + cred-lease + cred-git-helper (credential plane inert by default)"
 RUN test -x /usr/local/bin/cred-lease \
     && test -x /usr/local/bin/cred-git-helper \
     && BRIDGE_CRED_LEASE_BOOTSTRAP=on /usr/local/bin/cred-lease --help | grep -q "usage: cred-lease" \
     && env -u BRIDGE_CRED_LEASE_BOOTSTRAP /usr/local/bin/cred-lease --help | grep -q "disabled" \
     && [ -z "$(printf '' | env -u BRIDGE_CRED_TOKEN /usr/local/bin/cred-git-helper get)" ]
+# ARG VERSION/LABEL 放阶段末尾：每版 VERSION 不同，LABEL 在大层之前会使
+# 后续所有层 digest 逐版变化、零共享（2026-12-24 实测 unique 717MB/shared 8.3MB）。
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-lane" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge lane / lease-host runtime: executor + cred-lease + cred-git-helper (credential plane inert by default)"
 
 # ---------- A2A 服务端：a2a-server ----------
 # 每个 (backend, runtime) 一个 A2A v1.0 JSON-RPC 端点（card + JSON-RPC + 可选 /files/）。
@@ -261,10 +267,6 @@ RUN test -x /usr/local/bin/cred-lease \
 # 会报 permission denied 退出（2026-11-28 协调员实测）；compose 服务本身以
 # user: "1000:1000" 跑，不受影响。
 FROM alpine:3.22 AS a2a-server
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="bridge-a2a-server" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge A2A v1.0 server for one (backend, runtime) pair"
 
 # curl 供 HEALTHCHECK 探 /healthz；tzdata/ca-certificates 与其它阶段一致。
 RUN apk add --no-cache ca-certificates tzdata curl \
@@ -278,6 +280,12 @@ COPY deploy/docker/entrypoint-a2a-server.sh /usr/local/bin/entrypoint-a2a-server
 RUN chmod 0755 /usr/local/bin/a2a-server /usr/local/bin/entrypoint-a2a-server.sh
 
 USER bridge
+# ARG VERSION/LABEL 放阶段末尾：每版 VERSION 不同，LABEL 在大层之前会使
+# 后续所有层 digest 逐版变化、零共享（2026-12-24 实测 unique 717MB/shared 8.3MB）。
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-a2a-server" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge A2A v1.0 server for one (backend, runtime) pair"
 WORKDIR /home/bridge
 # 18993: 控制面 a2a-server 监听端口（与 compose.control.yml 的 a2a-server 对齐）。
 EXPOSE 18993
@@ -307,10 +315,6 @@ ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 #   没有它，Go 的 user.Current() 与 ssh 的 getpwuid 都会失败，
 #   dash 读不到 backends.json、executor-link 的 ssh 连不上执行端。
 FROM alpine:3.22 AS control
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="bridge-control" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, executor-link, transcript-sync, laneq-owner, reconciler-owner"
 
 RUN apk add --no-cache ca-certificates tzdata bash git python3 py3-yaml rsync openssh-client curl wget procps nodejs npm \
     && mkdir -p /home/bridge \
@@ -400,6 +404,12 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
     && /usr/local/bin/acp-remote --help >/dev/null 2>&1 \
     && git --version >/dev/null 2>&1
 
+# ARG VERSION/LABEL 放阶段末尾：每版 VERSION 不同，LABEL 在大层之前会使
+# 后续所有层 digest 逐版变化、零共享（2026-12-24 实测 unique 717MB/shared 8.3MB）。
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-control" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge control-plane glue: relay, dash, mcp-relay, executor-link, transcript-sync, laneq-owner, reconciler-owner"
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
 EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771 18993

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Image retention policy: live image + 2 rollbacks, delete only older.
+"""Image retention policy: live image + 1 rollback, delete only older.
 
 Default is dry-run; --apply required to actually remove images. Two modes:
 
@@ -38,7 +38,7 @@ import time
 
 GIB = 1 << 30
 DEFAULT_REPO_PREFIX = "bridge-"
-DEFAULT_KEEP_ROLLBACKS = 2
+DEFAULT_KEEP_ROLLBACKS = 1
 ENV_DISABLED = "BRIDGE_IMAGE_RETENTION_DISABLED"
 ENV_PREFIX = "BRIDGE_IMAGE_RETENTION_REPO_PREFIX"
 ENV_KEEP = "BRIDGE_IMAGE_RETENTION_KEEP_ROLLBACKS"
@@ -167,6 +167,21 @@ def normalize_inventory(doc):
     return running, live, records, errors
 
 
+MANAGED_BASENAMES = {"colab-lab"}
+
+
+def is_managed_repo(repo, repo_prefix):
+    """Managed if basename matches prefix (ghcr.io/o/bridge-control) or is
+    a known sibling image (colab-lab). Full-path startswith never matched
+    registry-qualified repos, so prune silently kept everything unmanaged
+    (2026-12-24 storage audit: 9 versions x 717MB unique)."""
+    if not repo:
+        return False
+    base = repo.rsplit("/", 1)[-1]
+    return (repo.startswith(repo_prefix) or base.startswith(repo_prefix)
+            or base in MANAGED_BASENAMES)
+
+
 def plan_retention(records, running_ids, live_ids, repo_prefix,
                    keep_rollbacks, inventory_errors=()):
     """Pure planner. Returns (plan, skipped_groups). Never raises on bad data."""
@@ -176,7 +191,7 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
     unknown_ts_ids = set()
     for rec in records:
         repo = rec.get("repo")
-        if not repo or not repo.startswith(repo_prefix):
+        if not is_managed_repo(repo, repo_prefix):
             plan.append({"decision": "keep-unmanaged", "id": rec["id"],
                          "repo": repo or "", "ts": rec.get("ts"),
                          "tags": rec.get("tags") or []})
@@ -188,7 +203,7 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
     id_repos = {}
     for rec in records:
         repo = rec.get("repo")
-        if repo and repo.startswith(repo_prefix):
+        if is_managed_repo(repo, repo_prefix):
             id_repos.setdefault(rec["id"], set()).add(repo)
     multi_repo_ids = {iid for iid, repos in id_repos.items() if len(repos) > 1}
     if inventory_errors:
@@ -197,7 +212,7 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
                             % ",".join(inventory_errors[:3])))
         for rec in records:
             repo = rec.get("repo") or ""
-            if repo.startswith(repo_prefix):
+            if is_managed_repo(repo, repo_prefix):
                 plan.append({"decision": "skip-group", "id": rec["id"],
                              "repo": repo, "ts": rec.get("ts"),
                              "tags": rec.get("tags") or [],
@@ -331,6 +346,21 @@ def run_docker_prune(candidates, repo_prefix, out):
         if iid in running_now:
             out("skip-running-race image=%s repo=%s" % (iid, cand["repo"]))
             continue
+        # Stopped containers referencing the image block `image rm`
+        # (104 exited deploy containers held 9 versions, 2026-12-24).
+        # Remove only non-running containers of this candidate image;
+        # the fresh running probe above already excluded live images.
+        for status in ("exited", "created", "dead"):
+            rc_ps, ps_out, _ = _run(
+                ["docker", "ps", "-aq", "--filter", "ancestor=" + iid,
+                 "--filter", "status=" + status], timeout=60)
+            if rc_ps != 0:
+                continue
+            cids = [c.strip() for c in ps_out.splitlines() if c.strip()]
+            if cids:
+                rc_c, _, err_c = _run(["docker", "rm"] + cids, timeout=120)
+                out("removed-exited-containers image=%s count=%d rc=%d"
+                    % (iid, len(cids), rc_c))
         rc_rm, rm_out, rm_err = _run(["docker", "image", "rm", iid],
                                      timeout=120)
         if rc_rm == 0:
@@ -346,7 +376,7 @@ def run_docker_prune(candidates, repo_prefix, out):
 
 def main(argv=None, out=print):
     parser = argparse.ArgumentParser(
-        description="Keep live image + 2 rollbacks and delete older; dry-run "
+        description="Keep live image + 1 rollback and delete older; dry-run "
                     "by default; escape BRIDGE_IMAGE_RETENTION_DISABLED=1")
     parser.add_argument("--inventory", default=None,
                         help="JSON inventory file (audit/smoke; dry-run only)")
@@ -373,8 +403,8 @@ def main(argv=None, out=print):
         except ValueError:
             warnings.append("config-warning: keep_rollbacks=%r invalid; using %d"
                             % (raw_keep, DEFAULT_KEEP_ROLLBACKS))
-    if keep_rollbacks < 2 or keep_rollbacks > 100:
-        warnings.append("config-warning: keep_rollbacks=%r out of range [2,100]; "
+    if keep_rollbacks < 1 or keep_rollbacks > 100:
+        warnings.append("config-warning: keep_rollbacks=%r out of range [1,100]; "
                         "using %d" % (raw_keep, DEFAULT_KEEP_ROLLBACKS))
         keep_rollbacks = DEFAULT_KEEP_ROLLBACKS
     for w in warnings:
@@ -454,8 +484,7 @@ def main(argv=None, out=print):
     else:
         skipped_count = counts.get("skip-group", 0)
     managed_groups = len({item["repo"] for item in plan
-                          if item["repo"] and item["repo"].startswith(
-                              args.repo_prefix)
+                          if is_managed_repo(item["repo"], args.repo_prefix)
                           and item["decision"] != "keep-unmanaged"})
     out("summary mode=%s disabled=false managed_groups=%d kept_live=%d "
         "kept_rollbacks=%d kept_tied=%d candidates=%d deleted=%d "
