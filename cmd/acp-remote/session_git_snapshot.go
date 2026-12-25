@@ -113,6 +113,9 @@ type snapshotRepo struct {
 	CheckpointCommit      string `json:"checkpoint_commit,omitempty"`
 	CheckpointAt          int64  `json:"checkpoint_at,omitempty"`
 	CheckpointFingerprint string `json:"checkpoint_fingerprint,omitempty"`
+	// HashOnly 表示本轮全量抓取与 prev 内容哈希一致、仅以哈希确认未变
+	// （captureRemoteGitSnapshotPrev 写入）；内容字段仍保留供迁移恢复。
+	HashOnly bool `json:"hash_only,omitempty"`
 	// checkpointPaths 是本次快照中通过凭据/大文件/二进制过滤的安全改动
 	// 路径（不落盘，仅供同轮 checkpoint push 使用）。
 	checkpointPaths []string
@@ -694,6 +697,74 @@ func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid
 	return snap, nil
 }
 
+// sessionGitHashOnlyMaxAge 是 hash-only 确认的最长有效期：prev 超过
+// 该时长未全量核对时，调用方（session_sync gitSync）把 prev 置 nil
+// 强制全量，兜未跟踪文件同 size+mtime 内容变更的盲区。
+const sessionGitHashOnlyMaxAge = 24 * time.Hour
+
+// captureRemoteGitSnapshotPrev 全量抓取后与 prev 做内容哈希比对：
+// 一致时返回 prev 的克隆并标记各 repo HashOnly（内容保留、At 不刷新，
+// 使 maxAge 到期后调用方强制全量；recordGitSnapshot 等值去重不重写）；
+// 不一致或 prev 为 nil 时返回本轮全量快照。
+func captureRemoteGitSnapshotPrev(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time, prev *gitSnapshot) (*gitSnapshot, error) {
+	snap, err := captureRemoteGitSnapshot(ctx, ex, trace, sid, explicit, sessionStart)
+	if err != nil || snap == nil || prev == nil {
+		return snap, err
+	}
+	_, prevHash, perr := canonicalSnapshotPayload(clearHashOnly(prev))
+	_, snapHash, serr := canonicalSnapshotPayload(clearHashOnly(snap))
+	if perr != nil || serr != nil || prevHash != snapHash {
+		return snap, nil
+	}
+	out := *prev
+	out.Repos = append([]snapshotRepo(nil), prev.Repos...)
+	for i := range out.Repos {
+		out.Repos[i].HashOnly = true
+	}
+	return &out, nil
+}
+
+// clearHashOnly 返回清掉 HashOnly 标记的浅克隆，供内容哈希比对。
+func clearHashOnly(snap *gitSnapshot) *gitSnapshot {
+	if snap == nil {
+		return nil
+	}
+	clone := *snap
+	clone.Repos = append([]snapshotRepo(nil), snap.Repos...)
+	for i := range clone.Repos {
+		clone.Repos[i].HashOnly = false
+	}
+	return &clone
+}
+
+// hashOnlySummary 汇总 hash-only repo 数、因去重免重写的内容字节估算
+// 与快照内容哈希；无 hash-only repo 时 n=0。
+func hashOnlySummary(snap *gitSnapshot) (int, int64, string) {
+	if snap == nil {
+		return 0, 0, ""
+	}
+	n := 0
+	var saved int64
+	for _, repo := range snap.Repos {
+		if !repo.HashOnly {
+			continue
+		}
+		n++
+		saved += int64(len(repo.Diff))
+		for _, f := range repo.UntrackedContents {
+			saved += int64(len(f.Content))
+		}
+	}
+	if n == 0 {
+		return 0, 0, ""
+	}
+	_, hash, err := canonicalSnapshotPayload(clearHashOnly(snap))
+	if err != nil {
+		return n, saved, ""
+	}
+	return n, saved, hash
+}
+
 // —— 落盘/读取（按会话隔离 + 原子写 + 最近 N 份）————————————
 
 func sessionGitDirPath() (string, error) {
@@ -895,10 +966,6 @@ type snapshotWriteStats struct {
 	DedupHit            bool
 	ShadowLine          string
 	Fallback            string
-	// Blob* 是 blob 接线账（session_git_blob.go）：mode/抽取字段数/字节。
-	BlobMode  snapshotBlobMode
-	BlobRefs  int
-	BlobBytes int64
 }
 
 // snapshotRef 是 v3 引用文件：真正的快照在全局 CAS
@@ -915,8 +982,6 @@ type snapshotRef struct {
 	StoredBytes int64  `json:"stored_bytes"`
 	Trace       string `json:"trace,omitempty"`
 	SID         string `json:"sid,omitempty"`
-	// Blob 表示对象 payload 内含 $blob 引用，读端须 Expand 还原。
-	Blob bool `json:"blob,omitempty"`
 }
 
 func snapshotObjectPath(histDir, ref string) string {
@@ -1010,27 +1075,10 @@ func writeLegacyGitSnapshot(dir, trace, sid string, data []byte) (string, int64,
 }
 
 func writeDedupZstdGitSnapshot(dir, trace, sid string, snap *gitSnapshot) (snapshotWriteStats, error) {
-	return writeDedupZstdGitSnapshotMode(dir, trace, sid, snap, snapshotBlobOff)
-}
-
-func writeDedupZstdGitSnapshotMode(dir, trace, sid string, snap *gitSnapshot, blobMode snapshotBlobMode) (snapshotWriteStats, error) {
-	stats := snapshotWriteStats{Mode: snapshotStoreOn, BlobMode: blobMode}
+	stats := snapshotWriteStats{Mode: snapshotStoreOn}
 	payload, ref, err := canonicalSnapshotPayload(snap)
 	if err != nil {
 		return stats, err
-	}
-	if blobMode == snapshotBlobOn {
-		// 大字段抽进全局 blob CAS，payload 只留 $blob 引用；抽取后
-		// 再哈希，相同内容（含相同引用）仍同 ref、零写入判定不变。
-		extracted, refs, blobBytes, xerr := extractSnapshotPayloadBlobs(dir, payload)
-		if xerr != nil {
-			return stats, xerr
-		}
-		payload = extracted
-		stats.BlobRefs = refs
-		stats.BlobBytes = blobBytes
-		sum := sha256.Sum256(payload)
-		ref = hex.EncodeToString(sum[:])
 	}
 	stats.RawBytes = int64(len(payload))
 	histDir := filepath.Join(dir, sessionSnapshotHistoryKey(trace, sid))
@@ -1066,7 +1114,7 @@ func writeDedupZstdGitSnapshotMode(dir, trace, sid string, snap *gitSnapshot, bl
 	refDoc := snapshotRef{
 		Version: snapshotRefVersion, Encoding: snapshotRefEncoding, Ref: ref,
 		At: snap.At, RawBytes: int64(len(payload)), StoredBytes: stored,
-		Trace: snap.Trace, SID: snap.SID, Blob: stats.BlobRefs > 0,
+		Trace: snap.Trace, SID: snap.SID,
 	}
 	refData, err := json.Marshal(&refDoc)
 	if err != nil {
@@ -1127,9 +1175,10 @@ func shadowSnapshotStats(dir, trace, sid string, snap *gitSnapshot, legacyBytes 
 	return stats
 }
 
-// pruneSnapshotObjects 只保留仍被 latest 或历史引用文件指到的对象。
-// retention 目前不认 v3 引用（会保守保留），因此正常路径不会出现外部
-// 删除引用后留下孤儿对象；万一有，下一次写入即回收。
+// pruneSnapshotObjects 只保留仍被 latest 或历史引用文件指到的对象
+// （legacy 会话目录 objects/）。全局 CAS 孤儿由 retention 认 v3 后
+// 计数/门控回收（deploy/disk-retention.py _plan_session_git_cas，
+// 默认只报不删）或 sweep 入口回收，writer 不删全局对象。
 func pruneSnapshotObjects(histDir, latestPath string) {
 	objectsDir := filepath.Join(histDir, "objects")
 	entries, err := os.ReadDir(objectsDir)
@@ -1234,7 +1283,7 @@ func snapshotDedupZstdCanaryCheck() snapshotCanaryReport {
 	_ = writeJSONAtomic(orphan, []byte("orphan"))
 	pruneSnapshotObjects(histDir, filepath.Join(dir, "tr-canary.json"))
 	_, statErr := os.Stat(orphan)
-	add("object_reclaim", os.IsNotExist(statErr), "legacy 孤儿对象 prune 回收；全局 CAS 孤儿待 retention 扫引用")
+	add("object_reclaim", os.IsNotExist(statErr), "legacy 孤儿对象 prune 回收；全局 CAS 孤儿归 retention 扫引用/sweep 入口")
 	rep.OK = true
 	for _, c := range rep.Checks {
 		if !c.OK {
@@ -1248,8 +1297,7 @@ func snapshotDedupZstdCanaryCheck() snapshotCanaryReport {
 // 最新文件兼容路径；同时按会话 sid 保留最近 N 份带时间戳历史。
 // 默认（off）行为与旧实现一致；v3 去重/zstd 仅在显式开启时生效。
 func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
-	blobMode := snapshotBlobModeFromEnv(os.Getenv)
-	stats := snapshotWriteStats{Mode: snapshotStoreModeFromEnv(os.Getenv), BlobMode: blobMode}
+	stats := snapshotWriteStats{Mode: snapshotStoreModeFromEnv(os.Getenv)}
 	if snap == nil {
 		return stats
 	}
@@ -1271,30 +1319,14 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		return stats
 	}
 	stats.RawBytes = int64(len(data))
-	// blob=on 且非 dedup-on 路径：legacy 落盘前同样抽取，读端 Expand
-	// 还原；抽取失败回退内联原文（快照不丢，只是不省）。
-	legacyData := data
-	if blobMode == snapshotBlobOn && stats.Mode != snapshotStoreOn {
-		if extracted, refs, blobBytes, xerr := extractSnapshotPayloadBlobs(dir, data); xerr == nil {
-			legacyData = extracted
-			stats.BlobRefs = refs
-			stats.BlobBytes = blobBytes
-		} else {
-			stats.Fallback = "blob extract: " + xerr.Error()
-		}
-	}
 	switch stats.Mode {
 	case snapshotStoreOn:
-		res, werr := writeDedupZstdGitSnapshotMode(dir, trace, sid, snap, blobMode)
+		res, werr := writeDedupZstdGitSnapshot(dir, trace, sid, snap)
 		if werr == nil {
-			if blobMode == snapshotBlobShadow {
-				applyBlobShadowObservation(snap, &res)
-			}
 			return res
 		}
-		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, legacyData)
+		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, data)
 		res.Mode = snapshotStoreOn
-		res.BlobMode = blobMode
 		res.Fallback = werr.Error()
 		res.LegacyWriteBytes = written
 		if lerr != nil {
@@ -1302,24 +1334,14 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		}
 		return res
 	case snapshotStoreShadow:
-		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, legacyData)
+		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, data)
 		if lerr != nil {
 			stats.Fallback = lerr.Error()
 			return stats
 		}
-		res := shadowSnapshotStats(dir, trace, sid, snap, written)
-		res.BlobMode = blobMode
-		res.BlobRefs = stats.BlobRefs
-		res.BlobBytes = stats.BlobBytes
-		if blobMode == snapshotBlobShadow {
-			applyBlobShadowObservation(snap, &res)
-		}
-		return res
+		return shadowSnapshotStats(dir, trace, sid, snap, written)
 	default:
-		_, _, _ = writeLegacyGitSnapshot(dir, trace, sid, legacyData)
-		if blobMode == snapshotBlobShadow {
-			applyBlobShadowObservation(snap, &stats)
-		}
+		_, _, _ = writeLegacyGitSnapshot(dir, trace, sid, data)
 		return stats
 	}
 }
@@ -1373,7 +1395,7 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 			if ref.Trace == "" && ref.SID == "" {
 				histKey = sessionSnapshotHistoryKey(trace, sid)
 			}
-			objRaw, oerr := os.ReadFile(snapshotGlobalObjectPath(dir, ref.Ref))
+			objRaw, oerr := readSnapshotObject(dir, ref.Ref) // loose 与 pack 段双兼容
 			if oerr != nil {
 				// 旧版对象在会话目录 objects/ 下，双兼容。
 				objRaw, oerr = os.ReadFile(snapshotObjectPath(filepath.Join(dir, histKey), ref.Ref))
@@ -1391,14 +1413,6 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 				continue
 			}
 			plain = decoded
-		}
-		// blob 引用还原：见 $blob marker 即 Expand（不看 flag，回滚
-		// 后仍可读）；无 marker 的旧内联逐字节原样。blob 缺失则跳过
-		// 本候选，退到更旧一份可用快照。
-		if expanded, xerr := expandSnapshotPayloadBlobs(dir, plain); xerr == nil {
-			plain = expanded
-		} else {
-			continue
 		}
 		var snap gitSnapshot
 		if json.Unmarshal(plain, &snap) != nil {
