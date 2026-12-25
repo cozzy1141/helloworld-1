@@ -1,0 +1,43 @@
+[Unit]
+Description=bridge zombie session closeout (codeg in_progress stalled >=6h, dual-snapshot non-growing, no live connection -> cancelled; fail-closed)
+Documentation=https://github.com/stickland1101/bridge
+After=network-online.target
+
+[Service]
+Type=oneshot
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# binary/state paths into /root (same pin as bridge-disk-retention.service;
+# systemd.exec(5): User= naming the user manager's own user is valid in
+# user scope too, so the documented user install is unchanged).
+# Guard: deploy/test_zombieclose_wiring.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# 两段开关（dry-run -> apply），仿 disk-retention apply-ack 范式：
+# 活跃行是 dry-run（只判定 + 写审计，不改任何 session 状态）。
+# 启用 apply：把活跃行换成下面注释行（-apply 与 -apply-ack 必须同时在；
+# 或给活跃行加 -apply 并在 drop-in 里设
+# Environment=BRIDGE_ZOMBIE_CLOSE_APPLY_ACK=keeper-reviewed-zombie-dryrun）。
+# ack 缺失/未知值时 CLI 一律降级 dry-run fail-closed（审计
+# apply_gate=blocked-missing-ack / blocked-ack-mismatch），绝不误 apply。
+# 回滚：换回 dry-run 行并去掉 ack，或
+#   systemctl --user disable --now bridge-zombieclose.timer
+# 每次运行追加一行审计 run 记录（ts/mode/apply_gate/candidates/closed/
+# skipped+reasons/rc）到 ~/.local/state/bridge/zombie-closeout.jsonl
+# （BRIDGE_ZOMBIE_CLOSE_AUDIT_PATH 可覆盖；-audit-path 优先）。
+# flock -n 与 cron 双胞胎共用同一把锁：timer 与 cron 误双开时后到者
+# 直接跳过，不双跑。恰好一个调度器可启用：本 timer 或
+# deploy/cron/bridge-zombieclose.cron，二选一。
+ExecStart=/usr/bin/flock -n /tmp/bridge-zombieclose.lock %h/.local/bin/bridge sched close-zombies
+# ExecStart=/usr/bin/flock -n /tmp/bridge-zombieclose.lock %h/.local/bin/bridge sched close-zombies -apply -apply-ack keeper-reviewed-zombie-dryrun
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+# 不启用 PrivateTmp：flock 路径须与 cron 形状共享，工具读宿主 state 目录。
+PrivateTmp=no
+
+[Install]
+WantedBy=default.target

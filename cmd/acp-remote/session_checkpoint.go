@@ -52,6 +52,21 @@ func checkpointPushIntervalFromEnv(getenv func(string) string) time.Duration {
 	return defaultCheckpointPushInterval
 }
 
+// checkpointPushShadowFromEnv 解析 BRIDGE_CHECKPOINT_PUSH_MODE。
+// shadow = 只记 SESSION-CHECKPOINT-SHADOW 日志（本会推的 ref/路径数/diff
+// 字节），不真推：流量闸未过时先影子观测增量量级，再决定开真推。
+// 默认（空/on/live）为真推；关闭仍走 BRIDGE_CHECKPOINT_PUSH_INTERVAL=0。
+func checkpointPushShadowFromEnv(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(getenv("BRIDGE_CHECKPOINT_PUSH_MODE"))) {
+	case "shadow", "dry-run", "dryrun":
+		return true
+	}
+	return false
+}
+
 func sanitizeCheckpointRefPart(s string) string {
 	s = strings.TrimSpace(s)
 	var b strings.Builder
@@ -257,6 +272,19 @@ func (s *sessionSyncer) maybePushCheckpoint(ex snapshotExecer, snap *gitSnapshot
 	}
 	s.lastCheckpointPushAt = now
 	s.mu.Unlock()
+
+	if checkpointPushShadowFromEnv(os.Getenv) {
+		paths, diffBytes := 0, 0
+		for i := range snap.Repos {
+			if snap.Repos[i].Dirty {
+				paths += len(snap.Repos[i].checkpointPaths)
+				diffBytes += len(snap.Repos[i].Diff)
+			}
+		}
+		s.r.logf("SESSION-CHECKPOINT-SHADOW sid=%s ref=%s paths=%d diff_bytes=%d reason=%s",
+			s.sid, ref, paths, diffBytes, reason)
+		return
+	}
 
 	msg := "checkpoint(lane): " + strings.TrimSpace(reason)
 	advanced := false

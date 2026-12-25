@@ -5,6 +5,17 @@ After=network-online.target
 
 [Service]
 Type=simple
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# No installer in repo; docs drive it as a user unit (systemctl --user restart/edit bridge-dash: docs/colab-scheduling.md, docs/container-memory-limits.md).
 # 控制面面板：聚合各后端容量/画像/进程/闸门状态。唯一的写操作是"停进程"，
 # 走 HMAC 签名的 /v1/kill，不是本地 shell。
 # 绑回环即可——对外暴露交给 nginx（复用站点自己的 basic auth）。
@@ -16,15 +27,9 @@ Environment=BRIDGE_DASH_INTERVAL=10
 # dash_snapshots writer default ON; dash.env can override with =0 (escape).
 Environment=BRIDGE_DASH_SNAPSHOTS_WRITE=1
 # DB-read cutover default OFF; dash.env can arm (ENABLE=1) or roll back
-# (DISABLED=1). DISABLED always wins. Applied additionally requires
-# continuous shadow-ledger evidence (>=30 frames / >=30min), so the ledger
-# is wired even while ENABLE=0. RESIDUAL_ALLOW names tolerated diff
-# residuals (default empty = diff must be 0); dash.env may override all.
+# (DISABLED=1) after the 2026-12-28 shadow review. DISABLED always wins.
 Environment=BRIDGE_DASH_DB_READ_ENABLE=0
 Environment=BRIDGE_DASH_DB_READ_DISABLED=0
-Environment=BRIDGE_DASH_DB_READ_SHADOW_LEDGER=%h/.local/state/bridge/dash-db-read-shadow.jsonl
-Environment=BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW=
-Environment=BRIDGE_DASH_DB_READ_MARKER=%h/.local/state/bridge/dash-db-read-applied.json
 EnvironmentFile=-%h/.config/bridge/dash.env
 # 显式写出关键参数，运维 systemctl cat 时不用回头翻代码里的默认值。
 # -state 落盘让曲线跨重启；-queue-state 指向既有 heavy-queue（文件不存在时该卡片自动隐藏）。

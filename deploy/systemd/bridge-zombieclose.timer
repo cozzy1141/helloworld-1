@@ -1,0 +1,17 @@
+[Unit]
+Description=Periodic bridge zombie session closeout
+
+[Timer]
+# 周期依据：判死阈值是停长 >=6h（DefaultZombieStalledMinAge）+ 30s 双快照
+# 不增长 + 无活连接。hourly 让僵尸在越过 6h 阈值后至多再等 ~1h 被收口
+# （相对 6h 阈值是小量）；更密只增加 codeg API 调用与每候选 30s 采样窗
+# 的串行运行时长，不改变判定。单趟受 CLI 10min context 超时封顶，
+# hourly 不会叠跑，flock -n 再兜底双调度误开。
+OnCalendar=hourly
+AccuracySec=1min
+RandomizedDelaySec=5min
+Persistent=true
+Unit=bridge-zombieclose.service
+
+[Install]
+WantedBy=timers.target

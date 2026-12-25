@@ -72,6 +72,11 @@ var defaultKeepPatterns = []string{
 	"live/*",
 	"live-*",
 	"live_*",
+	// wip/* holds session checkpoint early-pushes (unmerged work in
+	// flight); post-merge cleanup must never delete it. Expiry is the
+	// separate retention decision in wip_retention.go.
+	"wip",
+	"wip/*",
 }
 
 // CmdResult is one git invocation result. ExitCode is -1 when git could not

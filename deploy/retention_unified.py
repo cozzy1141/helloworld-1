@@ -24,6 +24,7 @@ import gzip
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat as statmod
@@ -500,13 +501,105 @@ def plan_audit_log(root, files, now, cfg, add_item, plans):
                       "mtime_ns": mt})
 
 
+# codeg.db bak naming (2026-12-25 production evidence): hand-made
+# pre-change copies beside ~/.local/share/codeg/codeg.db are named
+# codeg.db.bak-20261223-1335-preunicom-mcpfix and
+# codeg.db.bak-20261223-directfetch.  There is no codeg
+# bak-pre<sha> evidence (that form is bridge.db-only, unchanged for
+# the bridge family), so the codeg whitelist is exactly the two
+# patterns below.  Any other codeg.db.bak* name is UNKNOWN and
+# fail-closed: reported as a skip, never a deletion candidate, and
+# never counted as the kept newest (it must not shield or shadow
+# the verified family).
+CODEG_BAK_NAME_PATTERNS = [
+    r"^codeg\.db\.bak$",
+    r"^codeg\.db\.bak-\d{8}(-\d{4})?(-[a-z0-9-]+)?$",
+]
+CODEG_LIVE_NAMES = ("codeg.db", "codeg.db-wal", "codeg.db-shm")
+_integrity_cache = {}
+
+
+def codeg_bak_name_ok(name, patterns=None):
+    # Fail-closed intersection: policy patterns may narrow the
+    # evidenced whitelist, never widen it (a stale bak-pre pattern
+    # in policy/meta cannot resurrect that form for codeg).
+    def _matches(pats):
+        for pat in pats or []:
+            try:
+                if re.match(pat, name):
+                    return True
+            except (re.error, TypeError):
+                continue
+        return False
+    if not _matches(CODEG_BAK_NAME_PATTERNS):
+        return False
+    return patterns is None or _matches(patterns)
+
+
+def verify_sqlite_integrity(path, st=None):
+    """(ok, detail): newest-bak gate mirroring bridgedb.verifyBackupFile.
+
+    Regular non-symlink non-empty file, identity pinned to the planned
+    stat when given, read-only immutable open, PRAGMA integrity_check
+    must return exactly one row 'ok'.  Any doubt is not-ok (fail
+    closed).  Results are cached per (path,dev,ino,mtime_ns,size) so a
+    round with several candidates verifies the newest once.
+    """
+    try:
+        cur = os.lstat(path)
+    except OSError as exc:
+        return False, "stat-error:%s" % exc
+    if statmod.S_ISLNK(cur.st_mode) or not statmod.S_ISREG(cur.st_mode):
+        return False, "not-regular-file"
+    if cur.st_size == 0:
+        return False, "empty-file"
+    if st is not None and (cur.st_dev, cur.st_ino) != (st.st_dev, st.st_ino):
+        return False, "changed-before-verify:inode"
+    key = (os.path.abspath(path), cur.st_dev, cur.st_ino,
+           cur.st_mtime_ns, cur.st_size)
+    if key in _integrity_cache:
+        return _integrity_cache[key]
+    uri = "file:%s?mode=ro&immutable=1" % urllib.parse.quote(
+        os.path.abspath(path))
+    try:
+        con = sqlite3.connect(uri, uri=True, timeout=2.0)
+        try:
+            rows = con.execute("PRAGMA integrity_check").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        result = (False, "integrity-check-error:%s" % exc)
+        _integrity_cache[key] = result
+        return result
+    if len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok":
+        result = (True, "ok")
+    else:
+        result = (False, "integrity-check:%r" % (rows[:3],))
+    _integrity_cache[key] = result
+    return result
+
+
 def plan_db_baks(root, now, cfg, add_item, plans, protected_paths=()):
-    """Keep the newest bak per DB family; expire the rest after the canary."""
+    """Keep the newest bak per DB family; expire the rest after the canary.
+
+    The codeg family (live DB ~/.local/share/codeg/codeg.db, baks beside
+    it and/or in the legacy bridge root) additionally requires a strict
+    evidenced name and a verified newest (integrity_check) before any
+    older copy may be deleted; a corrupt/unreadable newest, an unknown
+    name, a symlink, verify_latest disabled in policy, or the codeg
+    escape switch all fail closed with zero codeg deletions.  The live
+    codeg.db/-wal/-shm names never enter the plan.
+    """
     if not os.path.isdir(root):
         return
+    cfg = cfg or {}
     keep = limit_value(cfg.get("keep_per_family"), 1)
     canary_h = float(cfg.get("canary_hours", 24))
     patterns = cfg.get("patterns") or [".db.bak", ".bak-pre"]
+    codeg_patterns = cfg.get("codeg_name_patterns") \
+        or CODEG_BAK_NAME_PATTERNS
+    codeg_enabled = cfg.get("codeg_enabled", True) is not False
+    verify_codeg = cfg.get("verify_codeg_latest", True) is not False
     protected = {os.path.realpath(p) for p in protected_paths if p}
     families = {}
     try:
@@ -514,39 +607,77 @@ def plan_db_baks(root, now, cfg, add_item, plans, protected_paths=()):
     except OSError:
         return
     for name in entries:
+        if name in CODEG_LIVE_NAMES:
+            continue
         path = os.path.join(root, name)
-        if not any(pat in name for pat in patterns):
+        codegish = name.startswith("codeg.db") and "bak" in name
+        if not codegish and not any(pat in name for pat in patterns):
             continue
         try:
             st = os.lstat(path)
-            if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
-                continue
         except OSError:
             continue
-        family = name.split(".bak", 1)[0]
+        if statmod.S_ISLNK(st.st_mode) or not statmod.S_ISREG(st.st_mode):
+            if codegish:
+                add_item("db-baks", path, "skip", 0,
+                         "symlink-or-nonregular:fail-closed",
+                         mtime_ns=st.st_mtime_ns)
+            continue
+        if codegish and not codeg_bak_name_ok(name, codeg_patterns):
+            add_item("db-baks", path, "skip", 0,
+                     "unknown-codeg-bak-name:fail-closed",
+                     mtime_ns=st.st_mtime_ns)
+            continue
+        family = "codeg.db" if codegish else name.split(".bak", 1)[0]
         families.setdefault(family, []).append((st.st_mtime_ns, path, st))
     for family in sorted(families):
-        rows = sorted(families[family], reverse=True)
+        rows = sorted(families[family], key=lambda r: (r[0], r[1]),
+                      reverse=True)
         eff_keep = len(rows) if keep is None else keep
+        is_codeg = family == "codeg.db"
+        # Decide candidates first: codeg deletions additionally need the
+        # newest verified, and only when something would actually go
+        # (steady state keep=1 pays no integrity_check at all).
+        verdicts = []
         for idx, (mt, path, st) in enumerate(rows):
             age_h = max(0.0, (now - st.st_mtime) / 3600.0)
             if idx < int(eff_keep or 0):
-                add_item("db-baks", path, "skip", 0,
-                         "keep-newest:%d" % int(eff_keep or 0), mtime_ns=mt)
+                verdicts.append(("skip", "keep-newest:%d"
+                                 % int(eff_keep or 0)))
+            elif os.path.realpath(path) in protected:
+                verdicts.append(("skip", "protected-current-db"))
+            elif age_h < canary_h:
+                verdicts.append(("skip", "canary:%.1fh<%gh"
+                                 % (age_h, canary_h)))
+            elif is_codeg and not codeg_enabled:
+                verdicts.append(("skip", "codeg-bak-retention-disabled"))
+            elif is_codeg and not verify_codeg:
+                verdicts.append(("skip",
+                                 "verify-latest-disabled:fail-closed"))
+            else:
+                verdicts.append(("delete", "older-than-canary:%.1fh" % age_h))
+        if is_codeg and any(v[0] == "delete" for v in verdicts):
+            newest_mt, newest_path, newest_st = rows[0]
+            ok, detail = verify_sqlite_integrity(newest_path, newest_st)
+            if not ok:
+                verdicts = [
+                    ("skip", "newest-integrity-failed:fail-closed:%s"
+                     % detail) if v[0] == "delete" else v
+                    for v in verdicts]
+        for (mt, path, st), (action, reason) in zip(rows, verdicts):
+            if action == "skip":
+                add_item("db-baks", path, "skip", 0, reason, mtime_ns=mt)
                 continue
-            if os.path.realpath(path) in protected:
-                add_item("db-baks", path, "skip", 0, "protected-current-db",
-                         mtime_ns=mt)
-                continue
-            if age_h < canary_h:
-                add_item("db-baks", path, "skip", 0,
-                         "canary:%.1fh<%gh" % (age_h, canary_h), mtime_ns=mt)
-                continue
+            meta = {"st": st, "family": family, "root": root,
+                    "newest_path": rows[0][1], "newest_st": rows[0][2]}
+            if is_codeg:
+                meta["codeg_name_patterns"] = list(codeg_patterns)
+                meta["verify_latest"] = True
             plans.append({"data_class": "db-baks", "path": path,
                           "action": "delete-db-bak", "bytes": int(st.st_size),
                           "file_bytes": int(st.st_size),
-                          "reason": "older-than-canary:%.1fh" % age_h,
-                          "op": "delete_db_bak", "meta": {"st": st},
+                          "reason": reason,
+                          "op": "delete_db_bak", "meta": meta,
                           "mtime_ns": mt})
 
 

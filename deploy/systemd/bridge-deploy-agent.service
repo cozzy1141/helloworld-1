@@ -5,6 +5,17 @@ After=network-online.target
 
 [Service]
 Type=simple
+# install scope: user unit (~/.config/systemd/user, systemctl --user;
+# WantedBy=default.target). User=/Group=/HOME are pinned so %h always
+# expands to /home/collin: if this template is ever installed as a system
+# unit it still runs as collin instead of root with %h=/root pointing the
+# script/state paths into /root (systemd.exec(5): User= naming the user
+# manager's own user is valid in user scope too, so the documented user
+# install is unchanged). Guard: deploy/test_disk_unit_scope.py.
+User=collin
+Group=collin
+Environment=HOME=/home/collin
+# Installer deploy/systemd/install-deploy-agent.sh is a systemd user-unit installer (~/.config/systemd/user, systemctl --user); it renders only the repo-path token for non-standard checkouts, the state/db/env paths below keep %h.
 # 现网部署形态：host 侧常驻 agent，由 systemd 直接以仓库内脚本启动。
 # 自动 claim/deploy 默认关闭（PIPELINE_ENABLED=0 为逃生开关，manual trigger 仍可用）；
 # keeper 评审后可在 deploy-agent.env 中显式打开，不要直接改本 unit 单真相源。

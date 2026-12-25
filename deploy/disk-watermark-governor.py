@@ -17,6 +17,21 @@ Triggers (strictly less-than, CLI > env > defaults):
     write fails, so there is always a status-file channel;
   * disk free unknown / probe error -> no action, no alert (fail-safe).
 
+Core-dump alert (independent of the watermark level, so it also fires when
+free space is healthy or unknown): the non-recursive core roots
+(--core-roots / BRIDGE_DISK_GOVERNOR_CORE_ROOTS, colon-separated, default
+$HOME:/tmp) are scanned read-only for regular files named core, core.* or
+*.core strictly larger than --core-alert-bytes /
+BRIDGE_DISK_GOVERNOR_CORE_ALERT_BYTES (default 104857600 = 100 MiB).
+Symlinks, directories and other non-regular files are skipped via lstat;
+core files are never deleted or modified. An over-threshold core writes a
+blocked lane-inbox event in the same lane with external_id=disk-core-dump
+and marker DISK-CORE-DUMP-ALERT, throttled by the alert cooldown; once a
+scan proves no over-threshold core remains, a done recovery event closes
+the episode (a scan error proves nothing, so the episode stays open).
+Scan errors are recorded as core_scan_error in the status and never
+change the exit code.
+
 Escape switch: BRIDGE_DISK_GOVERNOR_DISABLED=1|true|yes|on or --disabled
 stops everything (no delegated state, no alert, no state writes; exit 0).
 
@@ -34,6 +49,7 @@ import json
 import os
 import re
 import socket
+import stat
 import sys
 import time
 
@@ -50,9 +66,16 @@ ENV_ALERT_COOLDOWN = "BRIDGE_DISK_GOVERNOR_ALERT_COOLDOWN_SECONDS"
 ENV_STATE = "BRIDGE_DISK_GOVERNOR_STATE"
 ENV_LANE_ROOT = "BRIDGE_LANE_INBOX_ROOT"
 ENV_TMP_ARTIFACTS_ROOT = "BRIDGE_TMP_ARTIFACTS_ROOT"
+ENV_CORE_ROOTS = "BRIDGE_DISK_GOVERNOR_CORE_ROOTS"
+ENV_CORE_ALERT_BYTES = "BRIDGE_DISK_GOVERNOR_CORE_ALERT_BYTES"
+DEFAULT_CORE_ALERT_BYTES = 104857600  # 100 MiB
+CORE_FILES_TOP_N = 10
 LANE_ID = "disk-watermark-alerts"
 GOVERNOR_EXTERNAL_ID = "disk-watermark-governor"
 RECOVERY_MARKER = "DISK-WATERMARK-RECOVERED"
+CORE_EXTERNAL_ID = "disk-core-dump"
+CORE_ALERT_MARKER = "DISK-CORE-DUMP-ALERT"
+CORE_RECOVERY_MARKER = "DISK-CORE-DUMP-RECOVERED"
 LANE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 EVENT_RE = re.compile(r"^(\d+)-([a-z]+)-(\d{8}T\d{6}Z)\.json$")
 
@@ -93,8 +116,51 @@ def _parse_nonneg_int(raw, fallback, name, warnings):
     return value
 
 
+def _parse_core_alert_bytes(raw, warnings):
+    if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+        return DEFAULT_CORE_ALERT_BYTES
+    try:
+        value = int(str(raw).strip(), 10)
+    except (TypeError, ValueError):
+        warnings.append("config-warning: core_alert_bytes=%r invalid; "
+                        "using %d" % (raw, DEFAULT_CORE_ALERT_BYTES))
+        return DEFAULT_CORE_ALERT_BYTES
+    if value < 0 or value > (1 << 63) - 1:
+        warnings.append("config-warning: core_alert_bytes=%r out of "
+                        "range; using %d"
+                        % (raw, DEFAULT_CORE_ALERT_BYTES))
+        return DEFAULT_CORE_ALERT_BYTES
+    return value
+
+
+def _parse_core_roots(raw, env):
+    """Colon-separated core roots; CLI > env > $HOME:/tmp.
+
+    An empty/whitespace-only value falls back to the defaults, like the
+    other config parsers: it must never silently disable the scan. The
+    escape switch for that is --disabled / BRIDGE_DISK_GOVERNOR_DISABLED.
+    """
+    if raw is None:
+        raw = env.get(ENV_CORE_ROOTS)
+    roots = []
+    if raw is not None:
+        parts = raw if isinstance(raw, (list, tuple)) else str(raw).split(":")
+        for part in parts:
+            root = os.path.expanduser(str(part).strip())
+            if root and root not in roots:
+                roots.append(root)
+    if roots:
+        return roots
+    home = env.get("HOME") or os.path.expanduser("~")
+    home = os.path.expanduser(str(home).strip())
+    if home and home != "~":
+        return [home] if home == "/tmp" else [home, "/tmp"]
+    return ["/tmp"]
+
+
 def resolve_config(run_raw=None, alert_raw=None, cooldown_raw=None,
-                   alert_cooldown_raw=None, env=None):
+                   alert_cooldown_raw=None, env=None,
+                   core_roots_raw=None, core_alert_bytes_raw=None):
     env = os.environ if env is None else env
     warnings = []
     run_below = _parse_float(
@@ -117,9 +183,15 @@ def resolve_config(run_raw=None, alert_raw=None, cooldown_raw=None,
         alert_cooldown_raw if alert_cooldown_raw is not None
         else env.get(ENV_ALERT_COOLDOWN),
         DEFAULT_ALERT_COOLDOWN_SECONDS, "alert_cooldown_seconds", warnings)
+    core_roots = _parse_core_roots(core_roots_raw, env)
+    core_alert_bytes = _parse_core_alert_bytes(
+        core_alert_bytes_raw if core_alert_bytes_raw is not None
+        else env.get(ENV_CORE_ALERT_BYTES), warnings)
     return {"run_below_gib": run_below, "alert_below_gib": alert_below,
             "cooldown_seconds": cooldown,
-            "alert_cooldown_seconds": alert_cooldown, "warnings": warnings}
+            "alert_cooldown_seconds": alert_cooldown,
+            "core_roots": core_roots,
+            "core_alert_bytes": core_alert_bytes, "warnings": warnings}
 
 
 def read_disk_free(path):
@@ -344,6 +416,53 @@ def lane_open_external_ids(root, lane_id=LANE_ID):
     return {key for key, kind in seen.items() if kind == "blocked"}
 
 
+def scan_core_files(roots, alert_bytes, limit=CORE_FILES_TOP_N):
+    """Read-only, non-recursive core-dump scan.
+
+    Returns (top_files, total_count, scan_error): regular files named
+    core / core.* / *.core with size strictly over alert_bytes, largest
+    first, capped at limit entries of {"path", "size", "mtime"}.
+    lstat only: symlinks are never followed, directories and other
+    non-regular files are skipped, and nothing is opened, deleted or
+    modified. A root that cannot be listed (or an entry that cannot be
+    lstat'ed for a reason other than having just vanished) is recorded
+    in scan_error; it never raises and never counts as "no core".
+    """
+    files = []
+    errors = []
+    seen = set()
+    for root in roots or []:
+        try:
+            names = os.listdir(root)
+        except OSError as exc:
+            errors.append("%s: %s" % (root, exc))
+            continue
+        for name in names:
+            if not (name == "core" or name.startswith("core.")
+                    or name.endswith(".core")):
+                continue
+            path = os.path.join(root, name)
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue  # vanished between listdir and lstat: proven gone
+            except OSError as exc:
+                errors.append("%s: %s" % (path, exc))
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_size > alert_bytes:
+                files.append({"path": path, "size": st.st_size,
+                              "mtime": st.st_mtime})
+    files.sort(key=lambda f: (-f["size"], f["path"]))
+    if len(errors) > 5:
+        errors = errors[:5] + ["...(+%d more)" % (len(errors) - 5)]
+    return files[:max(0, limit)], len(files), "; ".join(errors)
+
+
 def main(argv=None, out=print):
     parser = argparse.ArgumentParser(
         description="Disk watermark governor: auto session archive <9.5 GiB, "
@@ -358,6 +477,14 @@ def main(argv=None, out=print):
     parser.add_argument("--alert-below-gib", default=None)
     parser.add_argument("--cooldown-seconds", default=None)
     parser.add_argument("--alert-cooldown-seconds", default=None)
+    parser.add_argument("--core-roots", default=None,
+                        help="colon-separated non-recursive roots scanned "
+                             "read-only for core dumps (default $HOME:/tmp, "
+                             "env BRIDGE_DISK_GOVERNOR_CORE_ROOTS)")
+    parser.add_argument("--core-alert-bytes", default=None,
+                        help="core dump alert threshold in bytes, strictly "
+                             "over (default 104857600, env "
+                             "BRIDGE_DISK_GOVERNOR_CORE_ALERT_BYTES)")
     parser.add_argument("--state",
                         default=os.environ.get(ENV_STATE)
                         or os.path.expanduser(
@@ -391,7 +518,9 @@ def main(argv=None, out=print):
     args = parser.parse_args(argv)
     disabled = args.disabled or _truthy(os.environ.get(ENV_DISABLED))
     cfg = resolve_config(args.run_below_gib, args.alert_below_gib,
-                         args.cooldown_seconds, args.alert_cooldown_seconds)
+                         args.cooldown_seconds, args.alert_cooldown_seconds,
+                         core_roots_raw=args.core_roots,
+                         core_alert_bytes_raw=args.core_alert_bytes)
     for warning in cfg["warnings"]:
         print(warning, file=sys.stderr)
     mode_label = "dry-run" if args.dry_run else "apply"
@@ -578,6 +707,114 @@ def main(argv=None, out=print):
             else:
                 state["alert_channel"] = "status-file"
 
+    # Core-dump alert: independent of the watermark level (healthy or
+    # unknown free space still reports), read-only scan, same lane via
+    # write_lane_alert with its own external_id so the two episodes close
+    # independently. Cooldown reuses alert_cooldown_seconds.
+    core_files, core_file_count, core_scan_error = scan_core_files(
+        cfg["core_roots"], cfg["core_alert_bytes"])
+    core_triggered = core_file_count > 0
+    prior_core_alert = state.get("core_last_alert_at")
+    try:
+        prior_core_alert = (float(prior_core_alert)
+                            if prior_core_alert is not None else None)
+    except (TypeError, ValueError):
+        prior_core_alert = None
+    core_alert_written = False
+    core_alert_skipped = "no-core-over-threshold"
+    core_alert_path = None
+    core_alert_error = ""
+    if core_triggered:
+        if args.dry_run:
+            core_alert_skipped = "dry-run"
+        elif (prior_core_alert is not None
+              and (now - prior_core_alert) < cfg["alert_cooldown_seconds"]):
+            core_alert_skipped = "cooldown"
+        else:
+            core_alert_skipped = ""
+            core_alert_path, core_alert_error = write_lane_alert(
+                args.lane_inbox_root,
+                {
+                    "summary": (
+                        "core dump over threshold: %d file(s) > %d bytes "
+                        "in %s; largest %s (%d bytes); files are left in "
+                        "place, delete manually after inspection"
+                        % (core_file_count, cfg["core_alert_bytes"],
+                           ":".join(cfg["core_roots"]),
+                           core_files[0]["path"], core_files[0]["size"])),
+                    "core_files": core_files,
+                    "core_file_count": core_file_count,
+                    "core_alert_bytes": cfg["core_alert_bytes"],
+                    "core_roots": cfg["core_roots"],
+                    "alert_cooldown_seconds": cfg["alert_cooldown_seconds"],
+                    "free_bytes": free_bytes,
+                    "free_gib": (None if free_gib is None
+                                 else round(free_gib, 4)),
+                    "level": level,
+                },
+                external_id=CORE_EXTERNAL_ID, marker=CORE_ALERT_MARKER)
+            # Mirror the watermark alert: record the attempt time even on
+            # inbox failure (the status file is the fallback channel) so a
+            # broken inbox does not tight-loop, and keep the episode open
+            # until a done event really lands.
+            state["core_last_alert_at"] = now
+            if core_alert_path:
+                core_alert_written = True
+                state["core_alert_channel"] = "lane-inbox"
+            else:
+                core_alert_skipped = "lane-inbox-failed-status-file-fallback"
+                state["core_alert_channel"] = "status-file"
+            if not state.get("core_alert_open"):
+                state["core_alert_open"] = True
+                state["core_alert_open_at"] = now
+            state["core_alert_event_kind"] = "blocked"
+            state["core_alert_event_at"] = int(
+                state.get("core_alert_open_at") or now)
+
+    # Core recovery/close, mirroring the watermark recovery: only when the
+    # scan actually proved no over-threshold core remains. A scan error
+    # leaves disappearance unproven (UNKNOWN is not zero), so the episode
+    # stays open and the close is retried on a later clean scan.
+    core_recovery_attempted = False
+    core_recovery_written = False
+    core_recovery_path = None
+    core_recovery_error = ""
+    core_recovery_skipped = ""
+    if not core_triggered:
+        core_episode_open = (
+            CORE_EXTERNAL_ID in lane_open_external_ids(args.lane_inbox_root)
+            or bool(state.get("core_alert_open")))
+        if core_episode_open and core_scan_error:
+            core_recovery_skipped = "scan-error"
+        elif core_episode_open and args.dry_run:
+            core_recovery_skipped = "dry-run"
+        elif core_episode_open:
+            core_recovery_attempted = True
+            core_recovery_path, core_recovery_error = write_lane_alert(
+                args.lane_inbox_root,
+                {
+                    "summary": (
+                        "core dump cleared: no core file > %d bytes in %s"
+                        % (cfg["core_alert_bytes"],
+                           ":".join(cfg["core_roots"]))),
+                    "core_files": [],
+                    "core_file_count": 0,
+                    "core_alert_bytes": cfg["core_alert_bytes"],
+                    "core_roots": cfg["core_roots"],
+                    "recovered": True,
+                },
+                external_id=CORE_EXTERNAL_ID,
+                marker=CORE_RECOVERY_MARKER, kind="done")
+            state["core_alert_event_kind"] = "done"
+            state["core_alert_event_at"] = int(now)
+            if core_recovery_path:
+                core_recovery_written = True
+                state["core_alert_open"] = False
+                state["core_alert_channel"] = "lane-inbox"
+                state.pop("core_alert_open_at", None)
+            else:
+                state["core_alert_channel"] = "status-file"
+
     alert_open = bool(state.get("alert_open"))
     alert_kind = state.get("alert_event_kind")
     alert_channel = state.get("alert_channel")
@@ -587,6 +824,10 @@ def main(argv=None, out=print):
         alert_state = "ok"
     else:
         alert_state = "unknown"
+
+    core_alert_open = bool(state.get("core_alert_open"))
+    core_alert_kind = state.get("core_alert_event_kind")
+    core_alert_channel = state.get("core_alert_channel")
 
     status = {
         "schema": "disk-watermark-governor-status/v1",
@@ -605,6 +846,7 @@ def main(argv=None, out=print):
             "alert_below_gib": alert_below,
             "cooldown_seconds": cfg["cooldown_seconds"],
             "alert_cooldown_seconds": cfg["alert_cooldown_seconds"],
+            "core_alert_bytes": cfg["core_alert_bytes"],
         },
         "level": level,
         "retention_triggered": run_triggered,
@@ -636,6 +878,31 @@ def main(argv=None, out=print):
         "alert_recovery_error": recovery_error,
         "alert_recovery_fallback": bool(alert_open and alert_channel == "status-file"
                                         and alert_kind == "done"),
+        "core_roots": cfg["core_roots"],
+        "core_alert_bytes": cfg["core_alert_bytes"],
+        "core_files": core_files,
+        "core_file_count": core_file_count,
+        "core_scan_error": core_scan_error,
+        "core_alert_triggered": core_triggered,
+        "core_alert_written": core_alert_written,
+        "core_alert_skipped_reason": core_alert_skipped or None,
+        "core_alert_path": core_alert_path,
+        "core_alert_error": core_alert_error,
+        "core_alert_open": core_alert_open,
+        "core_alert_event_kind": core_alert_kind,
+        "core_alert_event_at": state.get("core_alert_event_at"),
+        "core_alert_channel": core_alert_channel if core_alert_open else None,
+        "core_alert_fallback": bool(core_alert_open
+                                    and core_alert_channel == "status-file"
+                                    and core_alert_kind == "blocked"),
+        "core_recovery_attempted": core_recovery_attempted,
+        "core_recovery_written": core_recovery_written,
+        "core_recovery_path": core_recovery_path,
+        "core_recovery_error": core_recovery_error,
+        "core_recovery_skipped_reason": core_recovery_skipped or None,
+        "core_recovery_fallback": bool(core_alert_open
+                                       and core_alert_channel == "status-file"
+                                       and core_alert_kind == "done"),
         "escape_disabled": False,
     }
     if not args.dry_run:
@@ -671,16 +938,28 @@ def main(argv=None, out=print):
     out("recovery written=%s attempted=%s skipped=%s path=%s"
         % (str(recovery_written).lower(), str(recovery_attempted).lower(),
            recovery_skipped or "-", recovery_path or "-"))
+    out("core triggered=%s written=%s skipped=%s count=%d scan_error=%s "
+        "path=%s"
+        % (str(core_triggered).lower(), str(core_alert_written).lower(),
+           core_alert_skipped or "-", core_file_count,
+           core_scan_error or "-", core_alert_path or "-"))
+    out("core-recovery written=%s attempted=%s skipped=%s path=%s"
+        % (str(core_recovery_written).lower(),
+           str(core_recovery_attempted).lower(),
+           core_recovery_skipped or "-", core_recovery_path or "-"))
     out("summary mode=%s disabled=false free_bytes=%s level=%s "
         "retention_triggered=%s retention_ran=%s retention_skipped=%s "
         "alert_written=%s alert_fallback=%s state=%s "
-        "tmp_retention_ran=%s tmp_retention_rc=%s"
+        "tmp_retention_ran=%s tmp_retention_rc=%s "
+        "core_triggered=%s core_alert_written=%s core_file_count=%d"
         % (mode_label, "unknown" if free_bytes is None else free_bytes,
            level, str(run_triggered).lower(), str(retention_ran).lower(),
            retention_skipped or "-", str(alert_written).lower(),
            str(status["alert_fallback"]).lower(), args.state,
            str(tmp_retention_ran).lower(),
-           "none" if tmp_retention_rc is None else tmp_retention_rc))
+           "none" if tmp_retention_rc is None else tmp_retention_rc,
+           str(core_triggered).lower(), str(core_alert_written).lower(),
+           core_file_count))
     return 0
 
 

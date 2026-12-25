@@ -31,6 +31,7 @@ Exit codes: 0 ok (including dry-run/disabled), 2 bad args/unsafe root.
 """
 import argparse
 import gzip
+import importlib.util
 import hashlib
 import json
 import os
@@ -57,6 +58,23 @@ SAFE_HEADER_KEYS = (
     "type", "v", "schema", "marker",
 )
 PI_TRAILING_METADATA = {"session_info", "model_change", "thinking_level_change"}
+
+def _load_redact():
+    # Sibling load (scripts are loaded by path / run from cron): fail
+    # closed at import time rather than archiving unredacted transcripts.
+    import os as _os
+    _path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                          "transcript_redact.py")
+    _spec = importlib.util.spec_from_file_location(
+        "bridge_transcript_redact", _path)
+    if _spec is None or _spec.loader is None:
+        raise RuntimeError("cannot load %s" % _path)
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    return _mod
+
+
+REDACT = _load_redact()
 
 
 def _truthy(raw):
@@ -319,13 +337,16 @@ def _gzip_archive(path, snap):
                 gzip.GzipFile(filename="", fileobj=raw_dst, mode="wb",
                               compresslevel=GZIP_LEVEL,
                               mtime=int(st.st_mtime)) as dst:
-            while True:
-                chunk = src.read(1 << 20)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                dst.write(chunk)
-                bytes_in += len(chunk)
+            # Redact credentials before gzip; bytes_in/hasher describe
+            # the redacted stream actually archived (index verify and
+            # decompress check compare against these, not the plain
+            # source size).
+            class _HashingWriter:
+                def write(self, data):
+                    hasher.update(data)
+                    return dst.write(data)
+            bytes_in, _redacted = REDACT.redact_stream(
+                src, _HashingWriter())
         if snapshot(path) != snap:
             raise RuntimeError("changed-during-compress")
         verify = hashlib.sha256()
@@ -379,7 +400,9 @@ def measure_gzip_size(path, mtime):
     with open(path, "rb") as src, \
             gzip.GzipFile(filename="", fileobj=sink, mode="wb",
                           compresslevel=GZIP_LEVEL, mtime=int(mtime)) as dst:
-        shutil_copyfileobj(src, dst)
+        # Same redacted stream as _gzip_archive, so the dry-run size
+        # meter matches the archive apply would produce.
+        REDACT.redact_stream(src, dst)
     return sink.count
 
 

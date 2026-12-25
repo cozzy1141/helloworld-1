@@ -111,6 +111,12 @@ APPLY_RULES = {
         "root_keys": ("bridge_db",), "kind": "db",
         "regenerable": True, "rollback_kind": "restore-bridge-db-backup",
     },
+    "prune_telemetry_history": {
+        "action": "prune-telemetry-history",
+        "data_class": "bridge-db-telemetry-history",
+        "root_keys": ("bridge_db",), "kind": "db",
+        "regenerable": True, "rollback_kind": "restore-bridge-db-backup",
+    },
     "checkpoint_wal": {
         "action": "checkpoint-wal", "data_class": "bridge-db-wal",
         "root_keys": ("bridge_db",), "kind": "db",
@@ -272,6 +278,13 @@ def _resolve_roots(policy, args):
                   _expand(al.get("root", "~/.local/state/bridge")))
     db_bak_root = (os.path.join(base, "db-baks") if base else
                    _expand(dbk.get("root", "~/.local/state/bridge")))
+    # codeg baks live beside the live DB (~/.local/share/codeg/codeg.db
+    # per systemd/compose/mount-codeg evidence), outside the legacy
+    # bridge root; scan that root too, same db_baks class semantics.
+    codeg_db_bak_root = (getattr(args, "codeg_db_baks_root", None)
+                         or (os.path.join(base, "codeg-db-baks") if base
+                             else _expand(dbk.get(
+                                 "codeg_root", "~/.local/share/codeg"))))
     binaries = (os.path.join(base, "acp-binaries") if base else
                 _expand(ab.get("root", "~/.local/share/codeg/acp-binaries")))
     docker_inventory = (os.path.join(base, "docker-images.json") if base else
@@ -283,6 +296,7 @@ def _resolve_roots(policy, args):
             "session_git": git, "lane_inbox": lane_inbox,
             "bridge_db": bridge_db, "claude_projects": claude,
             "audit_log": audit_root, "db_baks": db_bak_root,
+            "codeg_db_baks": _expand(codeg_db_bak_root),
             "acp_binaries": binaries, "docker_inventory": docker_inventory,
             "executor_telemetry": executor_telemetry,
             "index": index, "lock": lock, "state": state,
@@ -1934,8 +1948,26 @@ def _plan_unified_sources(policy, roots, now, tier, actions, plans, summary):
     acfg = policy.get("audit_log", {})
     RU.plan_audit_log(roots["audit_log"], acfg.get("files") or ["audit.log"],
                       now, acfg, add, plans)
-    RU.plan_db_baks(roots["db_baks"], now, policy.get("db_baks", {}), add,
-                    plans, protected_paths=(roots["bridge_db"],))
+    dbk_cfg = dict(policy.get("db_baks", {}) or {})
+    # codeg-specific escape hatch, on top of the global
+    # BRIDGE_DISK_RETENTION_DISABLED halt: stops codeg-family deletions
+    # only, legacy families keep their existing semantics.
+    codeg_disable_env = str(dbk_cfg.get("codeg_disable_env")
+                            or "BRIDGE_CODEG_DB_BAK_RETENTION_DISABLED")
+    if _truthy(os.environ.get(codeg_disable_env)):
+        dbk_cfg["codeg_enabled"] = False
+    bak_roots = []
+    for bak_root in (roots["db_baks"], roots.get("codeg_db_baks")):
+        if bak_root and os.path.realpath(bak_root) not in [
+                os.path.realpath(r) for r in bak_roots]:
+            bak_roots.append(bak_root)
+    protected = [roots["bridge_db"]]
+    for bak_root in bak_roots:
+        for live_name in RU.CODEG_LIVE_NAMES:
+            protected.append(os.path.join(bak_root, live_name))
+    for bak_root in bak_roots:
+        RU.plan_db_baks(bak_root, now, dbk_cfg, add, plans,
+                        protected_paths=tuple(protected))
     RU.plan_acp_binaries(roots["acp_binaries"], now,
                         policy.get("acp_binaries", {}), add, plans)
     dcfg = policy.get("docker", {})
@@ -2256,6 +2288,53 @@ def _plan_bridge_db(policy, roots, tier, actions, plans, summary, args):
                 _add_item(plans, "bridge-db-lane-inbox", db_path, "skip",
                           max(0, bytes_est),
                           "defer-tier-%s-bridge-db-maintenance" % tier)
+    thcfg = dbcfg.get("telemetry_history", {}) if isinstance(dbcfg, dict) else {}
+    if not isinstance(thcfg, dict):
+        thcfg = {}
+    try:
+        th_max_age_days = max(0, int(thcfg.get("max_age_days", 30)))
+    except (TypeError, ValueError):
+        th_max_age_days = 30
+    try:
+        th_max_rows = max(0, int(thcfg.get("max_rows", 200000)))
+    except (TypeError, ValueError):
+        th_max_rows = 200000
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-telemetry-history",
+         "-telemetry-max-age-days", str(th_max_age_days),
+         "-telemetry-max-rows", str(th_max_rows), "-dry-run", "-json"])
+    if err:
+        summary["errors"] += 1
+        _emit(SA_OUT, "error", data_class="bridge-db-telemetry-history",
+              root=db_path, error=err)
+        _add_item(plans, "bridge-db-telemetry-history", db_path, "skip", 0,
+                  "bridge-db-inspect-failed:%s" % err)
+    else:
+        pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+        deleted = int(pr.get("deleted_total") or 0)
+        bytes_est = int(pr.get("bytes_estimated") or 0)
+        if deleted > 0:
+            if actions.get("bridge_db_maintenance", False):
+                plans.append({
+                    "data_class": "bridge-db-telemetry-history",
+                    "path": db_path,
+                    "action": "prune-telemetry-history",
+                    "bytes": max(0, bytes_est),
+                    "reason": "telemetry-history:age=%d:cap=%d:cutoff_ms=%s"
+                              % (int(pr.get("deleted_by_age") or 0),
+                                 int(pr.get("deleted_by_cap") or 0),
+                                 pr.get("cutoff_ms")),
+                    "op": "prune_telemetry_history",
+                    "meta": {"max_age_days": th_max_age_days,
+                             "max_rows": th_max_rows,
+                             "dry": pr},
+                    "mtime_ns": 0,
+                })
+            else:
+                _add_item(plans, "bridge-db-telemetry-history", db_path,
+                          "skip", max(0, bytes_est),
+                          "defer-tier-%s-bridge-db-maintenance" % tier)
     doc, err = _run_bridge_db_json(
         bridge_bin, db_path,
         ["checkpoint-wal", "-wal-mode", wal_mode, "-dry-run", "-json"])
@@ -2364,6 +2443,24 @@ def _apply_prune_lane_inbox(item, policy, args):
     return True, actual, "pruned-lane-inbox:%s" % int(pr.get("deleted_total") or 0)
 
 
+def _apply_prune_telemetry_history(item, policy, args):
+    meta = item.get("meta") or {}
+    db_path = item["path"]
+    bridge_bin = _resolve_bridge_bin(policy, args)
+    doc, err = _run_bridge_db_json(
+        bridge_bin, db_path,
+        ["prune-telemetry-history",
+         "-telemetry-max-age-days", str(meta.get("max_age_days", 30)),
+         "-telemetry-max-rows", str(meta.get("max_rows", 200000)),
+         "-json"])
+    if err:
+        return False, 0, err
+    pr = doc.get("prune") if isinstance(doc.get("prune"), dict) else {}
+    actual = int(pr.get("bytes_estimated") or 0)
+    return True, actual, "pruned-telemetry-history:%s" % int(
+        pr.get("deleted_total") or 0)
+
+
 def _apply_checkpoint_wal(item, policy, args):
     meta = item.get("meta") or {}
     db_path = item["path"]
@@ -2438,7 +2535,28 @@ def _apply_delete_audit_archive(item):
 
 
 def _apply_delete_db_bak(item):
-    return RU.delete_verified(item["path"], item["meta"]["st"])
+    # Re-verify by name at apply, mirroring the telemetry segment guard:
+    # the live codeg.db/-wal/-shm are refused even if a forged/stale plan
+    # names them, codeg deletions need a strict evidenced bak name, and
+    # the family's newest must still pass integrity_check (identity
+    # pinned) or nothing in the family is deleted.  delete_verified
+    # then pins the candidate (dev,ino).
+    meta = item.get("meta") or {}
+    name = os.path.basename(item.get("path") or "")
+    if name in RU.CODEG_LIVE_NAMES:
+        return False, 0, "refuse-live-codeg-db:%s" % name
+    if meta.get("family") == "codeg.db" or name.startswith("codeg.db"):
+        if not RU.codeg_bak_name_ok(name, meta.get("codeg_name_patterns")):
+            return False, 0, "refuse-unknown-codeg-bak-name:%s" % name
+        newest_path = meta.get("newest_path") or ""
+        if not newest_path or os.path.abspath(newest_path) == \
+                os.path.abspath(item["path"]):
+            return False, 0, "refuse-no-verified-newest:%s" % name
+        ok, detail = RU.verify_sqlite_integrity(
+            newest_path, meta.get("newest_st"))
+        if not ok:
+            return False, 0, "newest-integrity-failed:fail-closed:%s" % detail
+    return RU.delete_verified(item["path"], meta["st"])
 
 
 def _apply_delete_executor_telemetry_segment(item):
@@ -2881,7 +2999,8 @@ def _rollback_for_item(item, rule):
             "Confirm the lane was settled done and not an alert lane before "
             "re-enabling lane_inbox_cleanup.",
         ]
-    elif op in ("prune_lane_events", "prune_lane_inbox"):
+    elif op in ("prune_lane_events", "prune_lane_inbox",
+                "prune_telemetry_history"):
         instructions = [
             "Restore bridge.db from the pre-apply backup/snapshot if pruned "
             "rows are needed; this op prunes old derived lane event rows.",
@@ -3240,6 +3359,8 @@ def _attach_policy_metadata(s, policy, policy_path, roots, cap, cap_source,
                     "lane_events", {}),
                 "lane_inbox": (policy.get("bridge_db", {}) or {}).get(
                     "lane_inbox", {}),
+                "telemetry_history": (policy.get("bridge_db", {}) or {}).get(
+                    "telemetry_history", {}),
                 "wal_checkpoint_mode": (policy.get("bridge_db", {}) or {}).get(
                     "wal_checkpoint_mode", "TRUNCATE"),
             },
@@ -3447,6 +3568,11 @@ def main(argv=None, out=print):
                              "(default: policy alerts.lane_inbox_root)")
     parser.add_argument("--bridge-db", default=None,
                         help="override bridge.db path (default: policy bridge_db.path)")
+    parser.add_argument("--codeg-db-baks-root", default=None,
+                        help="root scanned for codeg.db .bak family "
+                             "(default: policy db_baks.codeg_root, "
+                             "~/.local/share/codeg beside the live DB; "
+                             "--root remaps it to <root>/codeg-db-baks)")
     parser.add_argument("--codeg-db", default=None,
                         help="codeg conversation DB for state evidence "
                              "(default: policy codeg_db.path; missing => no-db "
@@ -3748,7 +3874,8 @@ def main(argv=None, out=print):
             "bridge-db": [roots["bridge_db"]],
             "claude-projects": [roots["claude_projects"]],
             "audit-log": [roots["audit_log"]],
-            "db-baks": [roots["db_baks"]],
+            "db-baks": [r for r in (roots["db_baks"],
+                                    roots.get("codeg_db_baks")) if r],
             "acp-binaries": [roots["acp_binaries"]],
             "docker-images": [roots["docker_inventory"]],
             "executor-telemetry": [roots["executor_telemetry"]],
@@ -3867,6 +3994,10 @@ def main(argv=None, out=print):
                     elif item["op"] == "prune_lane_inbox":
                         ok, actual, detail = _apply_prune_lane_inbox(
                             item, policy, args)
+                    elif item["op"] == "prune_telemetry_history":
+                        ok, actual, detail = \
+                            _apply_prune_telemetry_history(
+                                item, policy, args)
                     elif item["op"] == "checkpoint_wal":
                         ok, actual, detail = _apply_checkpoint_wal(
                             item, policy, args)
