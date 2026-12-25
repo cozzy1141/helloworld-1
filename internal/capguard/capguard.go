@@ -26,6 +26,14 @@
 // An entry without both does not belong here.
 package capguard
 
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
 // flagAllowlist exempts specific flag definitions from the AST rule
 // "capacity flag default must be the literal 0". Keyed by
 // repo-relative file + flag name.
@@ -74,3 +82,123 @@ var templatePathAllowlist = []struct {
 		Review: "remove if the canary file ever becomes a template copied for new executors",
 	},
 }
+
+// deployConfigAllowlist exempts specific deploy config files (compose /
+// systemd unit / env, see ScanDeployConfig) from the "must be 0" scan.
+// Keyed by repo-relative path. Same bar as the other allowlists: a
+// reason and a review trigger, or the entry does not belong here.
+var deployConfigAllowlist = []struct {
+	Path   string
+	Reason string
+	Review string
+}{
+	// No entries yet: every compose/unit/env file currently in deploy/
+	// passes the scan without exemption (verified when this scan was
+	// added). Add an entry only for a value that is explicit operator
+	// configuration for one named deployment, never a shipped default.
+}
+
+// Capacity assignment patterns for deploy config files. Each matches a
+// capacity name bound to a positive integer literal, in the spellings
+// compose, systemd units and env files use:
+//
+//	BRIDGE_MAX_SESSIONS=4            env file / compose environment list
+//	BRIDGE_MAX_SESSIONS: 4           compose environment map
+//	- BRIDGE_MAX_SESSIONS=${X:-4}    compose default expansion (baked-in 4)
+//	Environment=BRIDGE_MAX_JOBS=4     systemd unit
+//	max_concurrent: 2                compose / yaml config
+//	MAX_SESSIONS=5                   env file
+//	-max-sessions 6                  systemd ExecStart flag
+//	-max-sessions=6                  flag equals form
+//	BRIDGE_SESSION_MAX_CEILING=4     ceiling var (not BRIDGE_MAX_* prefixed)
+//	RELAY_MAX_CONNS=4                conn cap var family (*_MAX_CONN(S))
+//	CODEG_MCP_RELAY_MAX_CONN: "${CODEG_MCP_RELAY_MAX_CONN:-4}"
+//	BRIDGE_MAX_SESSIONS: '4'         single-quoted compose value
+//	- BRIDGE_MAX_SESSIONS=${X-4}     default expansion without colon
+//
+// Zero (unlimited), ${VAR} and ${VAR:-0} do not match. BRIDGE_MAX_OUTPUT
+// (byte budget) is exempted via templateVarAllowlist, shared with the
+// template scan.
+var (
+	deployCapAssign = regexp.MustCompile(`\b(BRIDGE_MAX_[A-Z_]+|BRIDGE_SESSION_MAX_CEILING|(?:[A-Z][A-Z0-9_]*_)?MAX_CONNS?|MAX_SESSIONS|MAX_CONCURRENT|CONCURRENCY|max_sessions|max_concurrent|concurrency|maxConcurrent|maxSessions)"?\s*[:=]\s*["']?(\$\{[^}]*?[:=-]["']?)?([1-9][0-9]*)`)
+	deployCapFlag   = regexp.MustCompile(`-(max-jobs|max-sessions|max-concurrent|max-conns|max-batch|session-max-ceiling)[\s=]+([1-9][0-9]*)\b`)
+)
+
+// isDeployConfigFile reports whether a deploy/ file is a non-template
+// config surface: compose yaml, systemd unit, env file, JSON/conf/cron
+// config, or an extensionless env-style file. *.example templates are
+// already covered by the template scan and are excluded here so each
+// file has one owner scan (*.example.json is not *.example-suffixed, so
+// it lands here; the canary JSON is exempted by templatePathAllowlist,
+// which this scan also honours). Extensionless files are included
+// because env files are often extensionless; scripts among them are
+// only red if they bake in a positive capacity assignment, which is
+// exactly the cap being guarded (a ${VAR:-0} default stays green).
+func isDeployConfigFile(base string) bool {
+	if strings.HasSuffix(base, ".example") {
+		return false
+	}
+	switch {
+	case strings.HasSuffix(base, ".yml"), strings.HasSuffix(base, ".yaml"),
+		strings.HasSuffix(base, ".service"), strings.HasSuffix(base, ".timer"),
+		strings.HasSuffix(base, ".env"), strings.HasSuffix(base, ".json"),
+		strings.HasSuffix(base, ".conf"), strings.HasSuffix(base, ".cron"):
+		return true
+	case !strings.Contains(base, "."):
+		return true
+	}
+	return false
+}
+
+// ScanDeployConfig walks <root>/deploy and returns one violation string
+// per baked-in positive capacity value in a compose / systemd unit /
+// env config file (see isDeployConfigFile). It is the non-template
+// counterpart of the template scan in capguard_test.go: a cap written
+// into compose.control.yml or a .service unit ships exactly like a cap
+// in a template, so it is held to the same 0 = unlimited rule.
+func ScanDeployConfig(root string) ([]string, error) {
+	allowedVars := map[string]bool{}
+	for _, e := range templateVarAllowlist {
+		allowedVars[e.Var] = true
+	}
+	allowedPaths := map[string]bool{}
+	for _, e := range deployConfigAllowlist {
+		allowedPaths[e.Path] = true
+	}
+	for _, e := range templatePathAllowlist {
+		allowedPaths[e.Path] = true
+	}
+
+	var violations []string
+	err := filepath.WalkDir(filepath.Join(root, "deploy"), func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !isDeployConfigFile(d.Name()) {
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if allowedPaths[rel] {
+			return nil
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return rerr
+		}
+		for i, line := range strings.Split(string(data), "\n") {
+			for _, m := range deployCapAssign.FindAllStringSubmatch(line, -1) {
+				if allowedVars[m[1]] {
+					continue
+				}
+				violations = append(violations, rel+":"+strconv.Itoa(i+1)+": "+m[1]+"="+m[3]+" in deploy config, want 0 (0 = unlimited)")
+			}
+			for _, m := range deployCapFlag.FindAllStringSubmatch(line, -1) {
+				violations = append(violations, rel+":"+strconv.Itoa(i+1)+": -"+m[1]+" "+m[2]+" in deploy config, want 0 (0 = unlimited)")
+			}
+		}
+		return nil
+	})
+	return violations, err
+}
+

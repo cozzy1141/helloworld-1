@@ -55,21 +55,21 @@ type LocalPolicy struct {
 	MaxLocalMB int64 `json:"max_local_mb"`
 	// AgentWeightMB 是加权预算里每个 agent 类别的 MB 权重；缺省回落到
 	// AgentCostMB/默认本地成本。
-	AgentWeightMB map[string]int64 `json:"agent_weight_mb"`
+	AgentWeightMB map[string]int64 `json:"agent_weight_mb,omitempty"`
 	// MaxLocalCPUCores 是本地 CPU 核预算：按 lease 的 agent 权重求和，
 	// 0 表示不限。
 	MaxLocalCPUCores float64 `json:"max_local_cpu_cores"`
 	// AgentCPUCores 是每个 agent 类别占用的 CPU 核权重；缺省 1 核。
-	AgentCPUCores map[string]float64 `json:"agent_cpu_cores"`
+	AgentCPUCores map[string]float64 `json:"agent_cpu_cores,omitempty"`
 	// AdapterCPUCores 是每个本地 adapter 占用的 CPU 核权重；缺省 0（只看 CLI）。
 	AdapterCPUCores float64 `json:"adapter_cpu_cores"`
 	// MaxLocalAdapters 已废弃：2026-11-24 起 adapter 预算只看内存（headroom + PSI），
 	// 不再按个数限制。字段保留只为兼容旧配置文件；adapter 个数仍会统计进观测。
 	MaxLocalAdapters int `json:"max_local_adapters"`
 	// AgentCostMB 是 agent 本地 CLI 的预算（含 CLI 自身）。
-	AgentCostMB map[string]int64 `json:"agent_cost_mb"`
+	AgentCostMB map[string]int64 `json:"agent_cost_mb,omitempty"`
 	// AdapterCostMB 是每个会话本地 adapter 的预算（远端时只算这部分）。
-	AdapterCostMB map[string]int64 `json:"adapter_cost_mb"`
+	AdapterCostMB map[string]int64 `json:"adapter_cost_mb,omitempty"`
 	// PressureFullLimit 是 PSI full avg10 的上限（百分比）。超过就拒绝新本地会话。
 	PressureFullLimit float64 `json:"pressure_full_limit"`
 	// ResumeCostMB 是“恢复会话”在本地追加一个 CLI 的预算。恢复不新增 adapter，
@@ -78,11 +78,11 @@ type LocalPolicy struct {
 	ResumeSafetyMB int64 `json:"resume_safety_mb"`
 	// OverflowNoExecutor：没有任何执行端挂载时，允许超过本地名额回落本地。
 	// 这是 P2“空载即失效”的兜底；默认 true。
-	OverflowNoExecutor *bool `json:"overflow_no_executor"`
+	OverflowNoExecutor *bool `json:"overflow_no_executor,omitempty"`
 	// PinOverflowMax：pin:local 等不到名额时，只要不越过 cgroup memory.max
 	// 就强行落地（high 只节流）。关闭后回到"排队到超时→退出码 1"的旧行为。
 	// 默认 true：用户已显式指定本地，让会话死掉比短暂变慢更糟。
-	PinOverflowMax *bool `json:"pin_overflow_max"`
+	PinOverflowMax *bool `json:"pin_overflow_max,omitempty"`
 }
 
 // RemotePolicy 是执行端的准入预算。
@@ -92,7 +92,7 @@ type RemotePolicy struct {
 	MaxLoadPerCPU float64 `json:"max_load_per_cpu"`
 	QueueWaitS    int     `json:"queue_wait_s"`
 	// EstMB 是远端进程的预算；执行端自己的 cgroup 才是硬约束。
-	EstMB map[string]int64 `json:"est_mb"`
+	EstMB map[string]int64 `json:"est_mb,omitempty"`
 }
 
 // AffinityPolicy 是“会话上次在哪个执行端”的持久记忆策略。
@@ -101,11 +101,11 @@ type RemotePolicy struct {
 // 目标执行端暂时不可用时先等 wait_s，仍不可用则回默认选路（通常是本地），
 // 并把原因写进事件。strict=true 时宁可失败也不悄悄换地方。
 type AffinityPolicy struct {
-	Enabled    *bool `json:"enabled"`
+	Enabled    *bool `json:"enabled,omitempty"`
 	TTLHours   int   `json:"ttl_hours"`
 	MaxEntries int   `json:"max_entries"`
 	WaitS      int   `json:"wait_s"`
-	Strict     *bool `json:"strict"`
+	Strict     *bool `json:"strict,omitempty"`
 }
 
 // IsEnabled 默认开启。
@@ -125,8 +125,8 @@ func (p AffinityPolicy) IsStrict() bool { return p.Strict != nil && *p.Strict }
 // 因此这里只做"何时不该把新会话放上去"：租约必须 active、剩余时间要够、
 // 必须给应急/接续留槽位、临期排空、连续连不上要冷却、affinity 按租约隔离。
 type ColabPolicy struct {
-	Enabled      *bool `json:"enabled"`       // 默认 true
-	RequireLease *bool `json:"require_lease"` // 默认 true：没有租约元数据就不接新活
+	Enabled      *bool `json:"enabled,omitempty"`       // 默认 true
+	RequireLease *bool `json:"require_lease,omitempty"` // 默认 true：没有租约元数据就不接新活
 	// DrainBeforeS 是"临期排空窗口"：剩余租约时间小于它就不再接新会话。
 	DrainBeforeS int `json:"drain_before_s"`
 	// MinRemainingS 是接新会话所需的最小剩余时间（比排空窗口更保守）。
@@ -153,7 +153,7 @@ type ColabPolicy struct {
 	// PreferStable 默认 true：只要还有常驻执行端能接，就不把会话优先送到
 	// Colab。Colab 是"溢出/保底"层，2 vCPU 且随时可能被回收，不应仅因为
 	// 内存数字好看就压过稳定的 agent 后端。
-	PreferStable *bool `json:"prefer_stable"`
+	PreferStable *bool `json:"prefer_stable,omitempty"`
 }
 
 // IsEnabled 默认开启。
@@ -191,30 +191,30 @@ func (p AffinityPolicy) TTL() time.Duration {
 // 默认值刻意保守：300s 起步、永远保留最新 1 个 adapter、先 SIGTERM。
 // 真正的“活跃”判断来自 codeg-server 的 acp-conn 线程，见 reap.go。
 type ReapPolicy struct {
-	Enabled    *bool  `json:"enabled"`
+	Enabled    *bool  `json:"enabled,omitempty"`
 	DryRun     bool   `json:"dry_run"`
 	MinAgeS    int    `json:"min_age_s"`
-	KeepNewest *int   `json:"keep_newest"`
+	KeepNewest *int   `json:"keep_newest,omitempty"`
 	Scope      string `json:"scope"` // wrapper | tree
-	Sigkill    *bool  `json:"sigkill"`
+	Sigkill    *bool  `json:"sigkill,omitempty"`
 	MaxKills   int    `json:"max_kills"`
 	GraceS     int    `json:"grace_s"`
 
 	// 僵尸 acp-conn：adapter 已死但 codeg 线程仍在时，调用 acp_disconnect。
-	DisconnectZombies *bool `json:"disconnect_zombies"`
+	DisconnectZombies *bool `json:"disconnect_zombies,omitempty"`
 	ZombieMinAgeS     int   `json:"zombie_min_age_s"`
 
 	// 排队超时兜底：adapter 还在、但它拉起的 agent 已退出时断开连接，
 	// 停止前端无限重试。QueuedTimeoutS 默认 600s（不低于 120s）。
 	// 远端连接不走这条（本地永远没有 agent 进程），改看 adapter IO 静默：
 	// RemoteQueuedTimeoutS 默认 1800s（不低于 300s）。
-	DisconnectQueued     *bool `json:"disconnect_queued"`
+	DisconnectQueued     *bool `json:"disconnect_queued,omitempty"`
 	QueuedTimeoutS       int   `json:"queued_timeout_s"`
 	RemoteQueuedTimeoutS int   `json:"remote_queued_timeout_s"`
 
 	// describe 探针残留：连接 connected、adapter 与 agent 都活着，但从未
 	// 挂会话且零消耗，占着本地 agent 名额。ProbeMinAgeS 默认 600s（不低于 300s）。
-	DisconnectProbes *bool `json:"disconnect_probes"`
+	DisconnectProbes *bool `json:"disconnect_probes,omitempty"`
 	ProbeMinAgeS     int   `json:"probe_min_age_s"`
 }
 
@@ -250,15 +250,15 @@ type RoutingPolicy struct {
 	// 全部后端参与）。Order 非空时即为候选集全集：未列出的后端不参与
 	// 派发（也不参与排队）。local 在 sched 的 Home/Spill 语义里是另一条
 	// 决策轴，不受 Order 过滤；balance 模式下 local 仍须 IncludeLocal。
-	Order []string `json:"order"`
+	Order []string `json:"order,omitempty"`
 	// IncludeLocal 是 balance 模式下是否把 local 纳入均衡；默认 false
 	//（本地只做兜底，不参与均衡）。
-	IncludeLocal *bool `json:"include_local"`
+	IncludeLocal *bool `json:"include_local,omitempty"`
 	// BalanceMetric 是均衡口径：score（默认）| sessions | load。
 	BalanceMetric string `json:"balance_metric"`
 	// FailoverOnDrop 是恢复/重连时 affinity 后端离线是否立即换下一个
 	// 在线后端而不是排队等它；默认 false（排队等它重连）。
-	FailoverOnDrop *bool `json:"failover_on_drop"`
+	FailoverOnDrop *bool `json:"failover_on_drop,omitempty"`
 	// AffinityWaitS 是排队等待上限秒数，FailoverOnDrop=false 时生效；
 	// 0 表示用 Affinity.WaitS 的现有默认值。
 	AffinityWaitS int `json:"affinity_wait_s"`
@@ -266,11 +266,6 @@ type RoutingPolicy struct {
 	// Order/Priority 只作打分权重，候选集来自当前真实接入的执行端。
 	// 环境变量 BRIDGE_ROUTING_DYNAMIC=1/0 可显式覆盖（灰度/逃生）。
 	Dynamic *bool `json:"dynamic,omitempty"`
-	// DynamicPools 是单池切流名单（来源类型，如 ["colab"]）：非空即单池
-	// applied——只有名单内池的候选按动态打分重排（回填其 legacy 位置，
-	// 豁免 Order 白名单），其余池固定序逐字不变。local 永不入池。
-	// 空名单时 Dynamic 的全池语义不变；env=0 逃生覆盖本字段。
-	DynamicPools []string `json:"dynamic_pools,omitempty"`
 }
 
 // IsBalance 报告是否为负载均衡模式。
@@ -367,7 +362,7 @@ type Policy struct {
 	Kaggle     ColabPolicy            `json:"kaggle"`
 	ModelScope ColabPolicy            `json:"modelscope"`
 	Reap       ReapPolicy             `json:"reap"`
-	Agents     map[string]AgentPolicy `json:"agents"`
+	Agents     map[string]AgentPolicy `json:"agents,omitempty"`
 	// Routing 是多执行端分流策略；零值等价于当前行为（priority + priority 序）。
 	Routing RoutingPolicy `json:"routing"`
 	// Floor 控制 S5 启用门用的 serviceable 计数口径（默认 colab-only）。
@@ -389,7 +384,7 @@ type Policy struct {
 // 默认只数 colab 租约，保持既有 floor 语义不变；打开 IncludeLeasedPools 后
 // 把 kaggle/modelscope 的活租约也计入跨池 serviceable（供 S5 启用门使用）。
 type FloorPolicy struct {
-	IncludeLeasedPools *bool `json:"include_leased_pools"`
+	IncludeLeasedPools *bool `json:"include_leased_pools,omitempty"`
 }
 
 // IncludesLeasedPools 默认 false：用户启用门未翻前不改动现有 colab-only 计数。

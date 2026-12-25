@@ -1600,7 +1600,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		if parked {
 			r.noteMigrationParked(code, reason, msg, parkEnteredAt, suspendDeadline, nowDone, start)
 		} else {
-			r.noteMigrationBlocked(code, reason, msg)
+			rq, class := migrationExhaustedRequeue(code, transient)
+			r.noteMigrationBlockedClassified(code, reason, msg, rq, class)
 		}
 	}
 	r.endTaskWithCode(1, msg, finalCode)

@@ -138,15 +138,56 @@ func TestRelayDeployScriptsSyntax(t *testing.T) {
 	}
 }
 
+// relayWriteFile writes data and then explicitly chmods to perm. WriteFile's
+// mode is masked by umask (e.g. umask 0007 turns 0755 into 0750 and 0644 into
+// 0640), which leaves fixtures owned by root unreadable/unexecutable after the
+// entrypoint drops to uid 10001; an explicit Chmod is not umask-masked.
+func relayWriteFile(t *testing.T, path string, data []byte, perm os.FileMode) {
+	t.Helper()
+	if err := os.WriteFile(path, data, perm); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, perm); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// relayMkdirAll is MkdirAll plus an explicit chmod of every directory it
+// creates (and of path itself), for the same umask reason as relayWriteFile:
+// chmodding only the leaf would leave umask-masked parents untraversable by
+// uid 10001. Pre-existing ancestors are left untouched.
+func relayMkdirAll(t *testing.T, path string, perm os.FileMode) {
+	t.Helper()
+	var missing []string
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if _, err := os.Stat(dir); err == nil {
+			break
+		}
+		missing = append(missing, dir)
+		if parent := filepath.Dir(dir); parent == dir {
+			break
+		}
+	}
+	if err := os.MkdirAll(path, perm); err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) == 0 {
+		missing = []string{path}
+	}
+	for _, dir := range missing {
+		if err := os.Chmod(dir, perm); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // relayTestEnv builds an entrypoint environment with a fake bridge that records
 // argv, plus a copy of the entrypoint script in a traversable temp dir.
 func relayTestEnv(t *testing.T, root string) (script, fakeBin, argvFile string, baseEnv []string) {
 	t.Helper()
 	raw := readRelayDeployFile(t, relayEntrypointPath)
 	script = filepath.Join(root, "entrypoint-relay.sh")
-	if err := os.WriteFile(script, raw, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	relayWriteFile(t, script, raw, 0o755)
 	record := filepath.Join(root, "record")
 	if err := os.Mkdir(record, 0o700); err != nil {
 		t.Fatal(err)
@@ -157,13 +198,9 @@ func relayTestEnv(t *testing.T, root string) (script, fakeBin, argvFile string, 
 	argvFile = filepath.Join(record, "argv.txt")
 	fakeBin = filepath.Join(root, "fake-bridge")
 	fake := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$RELAY_TEST_ARGV\"\n"
-	if err := os.WriteFile(fakeBin, []byte(fake), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	relayWriteFile(t, fakeBin, []byte(fake), 0o755)
 	home := filepath.Join(root, "home")
-	if err := os.MkdirAll(home, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	relayMkdirAll(t, home, 0o755)
 	baseEnv = []string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"HOME=" + home,
@@ -209,12 +246,8 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			name: "dir-permission",
 			make: func(root string) string {
 				dir := filepath.Join(root, "executors")
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				relayMkdirAll(t, dir, 0o755)
+				relayWriteFile(t, filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644)
 				if err := os.Chmod(dir, 0o000); err != nil {
 					t.Fatal(err)
 				}
@@ -226,16 +259,10 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			name: "default-file-permission-after-relay-match",
 			make: func(root string) string {
 				dir := filepath.Join(root, "home", ".config", "bridge", "executors")
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				relayMkdirAll(t, dir, 0o755)
+				relayWriteFile(t, filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644)
 				file := filepath.Join(dir, "z-last.json")
-				if err := os.WriteFile(file, []byte(relayTestPolicyContent), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				relayWriteFile(t, file, []byte(relayTestPolicyContent), 0o644)
 				if err := os.Chmod(file, 0o000); err != nil {
 					t.Fatal(err)
 				}
@@ -248,12 +275,8 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			make: func(root string) string {
 				parent := filepath.Join(root, "home", ".config", "bridge")
 				dir := filepath.Join(parent, "executors")
-				if err := os.MkdirAll(dir, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				relayMkdirAll(t, dir, 0o755)
+				relayWriteFile(t, filepath.Join(dir, "colab.json"), []byte(relayTestPolicyContent), 0o644)
 				if err := os.Chmod(parent, 0o000); err != nil {
 					t.Fatal(err)
 				}
@@ -293,9 +316,7 @@ func TestRelayEntrypointFailsLoudWhenPolicyDirUnreadable(t *testing.T) {
 			}
 			if tc.name != "default-file-permission-after-relay-match" {
 				health := filepath.Join(root, "healthcheck")
-				if err := os.WriteFile(health, readRelayDeployFile(t, relayHealthcheckPath), 0o755); err != nil {
-					t.Fatal(err)
-				}
+				relayWriteFile(t, health, readRelayDeployFile(t, relayHealthcheckPath), 0o755)
 				out, err := runRelayScript(t, health, env, true)
 				if err == nil || !strings.Contains(out, "relay healthcheck: ERROR:") || !strings.Contains(out, policyDir) {
 					t.Errorf("healthcheck must reject inaccessible policies before probing ports: %v\n%s", err, out)
@@ -327,12 +348,8 @@ func TestRelayEntrypointReadableMergedPolicyStartsAll(t *testing.T) {
 	script, _, argvFile, env := relayTestEnv(t, root)
 	// Keep exercising auto-detection for callers that don't set RELAY_POLICY_DIR.
 	policyDir := filepath.Join(root, "home", ".config", "bridge", "executors")
-	if err := os.MkdirAll(policyDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(policyDir, "colab.json"), []byte(relayTestPolicyContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	relayMkdirAll(t, policyDir, 0o755)
+	relayWriteFile(t, filepath.Join(policyDir, "colab.json"), []byte(relayTestPolicyContent), 0o644)
 	env = append(env,
 		"RELAY_CONTROL="+filepath.Join(root, "relay-control.json"),
 		"RELAY_STATUS="+filepath.Join(root, "relay-status.json"),
@@ -359,9 +376,7 @@ func TestRelayEntrypointExplicitPolicyDirDoesNotFallBackWithoutRelayMatch(t *tes
 	root := relayTestTempDir(t)
 	script, _, _, env := relayTestEnv(t, root)
 	policyDir := filepath.Join(root, "executors")
-	if err := os.Mkdir(policyDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	relayMkdirAll(t, policyDir, 0o755)
 	// Model the executor loader rejecting an empty directory. Even with a usable
 	// standalone token the entrypoint must never retry as `bridge relay`.
 	fakeBin := filepath.Join(root, "fake-bridge")
@@ -372,9 +387,7 @@ if [ "$1 $2 $3" = 'executor relay -all' ]; then
 fi
 exit 0
 `
-	if err := os.WriteFile(fakeBin, []byte(fake), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	relayWriteFile(t, fakeBin, []byte(fake), 0o755)
 	env = append(env, "RELAY_POLICY_DIR="+policyDir, "RELAY_TOKEN="+relayTestToken)
 	out, err := runRelayScript(t, script, env, false)
 	if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 3 || !strings.Contains(out, "no executor policies") {
@@ -387,9 +400,7 @@ func TestRelayEntrypointMissingDefaultPolicyDirAllowsStandalone(t *testing.T) {
 	script, _, argvFile, env := relayTestEnv(t, root)
 	// HOME has no .config/bridge/executors, and RELAY_POLICY_DIR is unset:
 	// this is the documented standalone single-backend deployment.
-	if err := os.MkdirAll(filepath.Join(root, "home"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	relayMkdirAll(t, filepath.Join(root, "home"), 0o755)
 	env = append(env, "RELAY_TOKEN="+relayTestToken, "RELAY_LISTEN=:8780")
 	out, err := runRelayScript(t, script, env, false)
 	if err != nil {

@@ -102,6 +102,10 @@ type ReconcileOptions struct {
 	// count computed once per pass (see trailingSpawnCancelledStreak);
 	// >=3 raises requeue backoff one tier.
 	spawnCancelledStreak int
+	// MaterializeFourFail judges four failure classes + stock closeout
+	// and persists metrics_samples source=four-fail. Opt-in default
+	// off; reconciler-owner defaults on. BRIDGE_FOURFAIL=off kills.
+	MaterializeFourFail bool
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -145,6 +149,12 @@ type ReconcileRow struct {
 	RemoteFresh     bool           `json:"remote_fresh"`
 	Disposition     string         `json:"disposition,omitempty"`
 	DispositionAtMS int64          `json:"disposition_at_ms,omitempty"`
+	// DispositionExecuted marks that this pass really executed the
+	// disposition (abandon/split: successor enqueued + terminal).
+	DispositionExecuted bool `json:"disposition_executed,omitempty"`
+	// DispositionSkipped marks visible execution skip this pass.
+	DispositionSkipped    bool   `json:"disposition_skipped,omitempty"`
+	DispositionSkipReason string `json:"disposition_skip_reason,omitempty"`
 	Requeued        bool           `json:"requeued,omitempty"`
 	Rating          RatingMaterial `json:"rating"`
 	// PromptOnly marks a spawn-cancelled session whose transcript has no
@@ -176,6 +186,8 @@ type LaneReconcileResult struct {
 	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
 	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
 	SpawnGuard  *SpawnGuard       `json:"spawn_guard,omitempty"`
+	// FourFail is this pass's four-class + stock verdicts. Nil when off.
+	FourFail *FourFailReport `json:"four_fail,omitempty"`
 	Errors      []string          `json:"errors,omitempty"`
 }
 
@@ -383,6 +395,13 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		res.SpawnGuard = &guard
 		if err := l.WriteSpawnGuard(ctx, guard); err != nil {
 			res.Errors = append(res.Errors, "spawn guard: "+err.Error())
+		}
+	}
+	if opts.MaterializeFourFail && !fourFailDisabled() {
+		rep := ComputeFourFail(res.Rows, opts.Now.UnixMilli(), DefaultFourFailStaleHours)
+		res.FourFail = &rep
+		if err := l.WriteFourFail(ctx, rep); err != nil {
+			res.Errors = append(res.Errors, "four-fail: "+err.Error())
 		}
 	}
 	if opts.MaterializeQueueBindings {
@@ -657,12 +676,42 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	}); err != nil {
 		res.Errors = append(res.Errors, "lane "+lane.LaneID+" reconcile evidence: "+err.Error())
 	}
-	if action := dispositionForClass(class); action != "" {
-		action, at, derr := l.persistDisposition(ctx, lane, class, action, nowMS)
+	// Persist first, execute second; execute hook outside
+	// persistDisposition so retries are not swallowed. Guard/streak
+	// semantics unchanged: original lane transitions once, split legs
+	// are successor tickets not spawn samples (no streak double-count).
+	action := dispositionForClass(class)
+	execClass := class
+	persisted := false
+	if action != "" {
+		persistedAction, at, derr := l.persistDisposition(ctx, lane, class, action, nowMS)
 		if derr != nil {
 			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition: "+derr.Error())
 		} else {
+			action, persisted = persistedAction, true
 			row.Disposition, row.DispositionAtMS = action, at
+		}
+	} else if class == "terminal" && CanonicalState(lane.State) == StateAbandoned &&
+		evidenceString(lane.Evidence, "disposition") == "abandon" {
+		action, persisted = "abandon", true
+		execClass = firstNonEmpty(evidenceString(lane.Evidence, "disposition_class"), class)
+		row.Disposition = action
+		row.DispositionAtMS = evidenceInt64(lane.Evidence, "disposition_at_ms")
+	}
+	if action != "" && persisted {
+		outcome, eerr := l.executeDisposition(ctx, lane, execClass, action, reason, stopped, opts.ZombieAfter, nowMS)
+		if eerr != nil {
+			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition execute: "+eerr.Error())
+		} else {
+			row.DispositionExecuted = outcome.executed
+			row.DispositionSkipped = outcome.skipped
+			row.DispositionSkipReason = outcome.skipReason
+			if outcome.requeued {
+				row.Requeued = true
+			}
+			if outcome.executed {
+				row.State = StateAbandoned
+			}
 		}
 	}
 	if class == "spawn_no_ext" {

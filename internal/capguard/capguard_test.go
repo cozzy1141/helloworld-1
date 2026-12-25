@@ -175,8 +175,12 @@ func TestFlagDefaultsZero(t *testing.T) {
 }
 
 var (
-	bridgeMaxAssign  = regexp.MustCompile(`\b(BRIDGE_MAX_[A-Z_]+)=([1-9][0-9]*)`)
-	maxConcurrentSet = regexp.MustCompile(`\bmax_concurrent\s*[:=]\s*([1-9][0-9]*)`)
+	// Same capacity name family as deployCapAssign (capguard.go): the
+	// ceiling and *_MAX_CONN(S) vars are not BRIDGE_MAX_*-prefixed, so a
+	// prefix-only pattern let BRIDGE_SESSION_MAX_CEILING=4 ship in an
+	// env template unscanned.
+	bridgeMaxAssign  = regexp.MustCompile(`\b(BRIDGE_MAX_[A-Z_]+|BRIDGE_SESSION_MAX_CEILING|(?:[A-Z][A-Z0-9_]*_)?MAX_CONNS?|MAX_SESSIONS|MAX_CONCURRENT|CONCURRENCY)\s*[:=]\s*["']?(?:\$\{[^}]*?[:=-]["']?)?([1-9][0-9]*)`)
+	maxConcurrentSet = regexp.MustCompile(`\bmax_concurrent"?\s*[:=]\s*([1-9][0-9]*)`)
 )
 
 // TestDeployTemplatesZero scans deploy templates (*.example and
@@ -266,4 +270,113 @@ func TestDashDevConcDefaultZero(t *testing.T) {
 	if m[1] != "0" {
 		t.Errorf("internal/dash/page.go: devConc=%s, want devConc=0 (0 = unlimited; a positive shipped default caps every UI-enrolled executor)", m[1])
 	}
+}
+
+// TestDeployConfigZero scans the non-template deploy config surface
+// (compose yaml, systemd units, env files) for baked-in positive
+// capacity values. Before this scan existed, a cap written into
+// compose.control.yml or a .service unit shipped unscanned while the
+// same value in a *.example template was red.
+func TestDeployConfigZero(t *testing.T) {
+	violations, err := ScanDeployConfig(repoRoot(t))
+	if err != nil {
+		t.Fatalf("ScanDeployConfig: %v", err)
+	}
+	for _, v := range violations {
+		t.Error(v)
+	}
+}
+
+// TestScanDeployConfigFixtures proves the scan actually bites on each
+// config surface (compose, unit, env, extensionless env), and stays
+// green for zero / variable-only / allowlisted values. Fixtures live in
+// t.TempDir so no real cap ever sits in the shipped deploy/ tree.
+func TestScanDeployConfigFixtures(t *testing.T) {
+	write := func(t *testing.T, root, rel, content string) {
+		t.Helper()
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scan := func(t *testing.T, root string) []string {
+		t.Helper()
+		v, err := ScanDeployConfig(root)
+		if err != nil {
+			t.Fatalf("ScanDeployConfig: %v", err)
+		}
+		return v
+	}
+
+	red := []struct {
+		name, rel, content, want string
+	}{
+		{"compose map", "deploy/compose.yml", "services:\n  bridge:\n    environment:\n      max_concurrent: 2\n", "max_concurrent=2"},
+		{"compose list env", "deploy/docker/compose.control.yml", "environment:\n  - BRIDGE_MAX_SESSIONS=4\n", "BRIDGE_MAX_SESSIONS=4"},
+		{"compose default expansion", "deploy/compose.yaml", "environment:\n  - BRIDGE_MAX_JOBS=${BRIDGE_MAX_JOBS:-3}\n", "BRIDGE_MAX_JOBS=3"},
+		{"systemd Environment", "deploy/systemd/bridge.service", "[Service]\nEnvironment=MAX_SESSIONS=5\n", "MAX_SESSIONS=5"},
+		{"systemd ExecStart flag", "deploy/systemd/bridge.service", "[Service]\nExecStart=/opt/bridge/bin/bridge -max-sessions 6\n", "-max-sessions 6"},
+		{"env file", "deploy/bridge.env", "MAX_CONCURRENT=7\n", "MAX_CONCURRENT=7"},
+		{"extensionless env", "deploy/bridge-env", "max_sessions=8\n", "max_sessions=8"},
+		{"ceiling env", "deploy/bridge.env", "BRIDGE_SESSION_MAX_CEILING=4\n", "BRIDGE_SESSION_MAX_CEILING=4"},
+		{"relay conns env", "deploy/bridge.env", "RELAY_MAX_CONNS=4\n", "RELAY_MAX_CONNS=4"},
+		{"codeg conn compose default", "deploy/compose.yml", "environment:\n  CODEG_MCP_RELAY_MAX_CONN: \"${CODEG_MCP_RELAY_MAX_CONN:-4}\"\n", "CODEG_MCP_RELAY_MAX_CONN=4"},
+		{"compose single-quoted", "deploy/compose.yml", "environment:\n  BRIDGE_MAX_SESSIONS: '4'\n", "BRIDGE_MAX_SESSIONS=4"},
+		{"compose default no colon", "deploy/compose.yml", "environment:\n  - BRIDGE_MAX_SESSIONS=${BRIDGE_MAX_SESSIONS-4}\n", "BRIDGE_MAX_SESSIONS=4"},
+		{"systemd flag equals", "deploy/systemd/bridge.service", "[Service]\nExecStart=/opt/bridge/bin/bridge -max-sessions=6\n", "-max-sessions 6"},
+		{"systemd flag max-batch", "deploy/systemd/bridge.service", "[Service]\nExecStart=/opt/bridge/bin/bridge -max-batch 6\n", "-max-batch 6"},
+		{"systemd flag session-max-ceiling", "deploy/systemd/bridge.service", "[Service]\nExecStart=/opt/bridge/bin/bridge -session-max-ceiling 6\n", "-session-max-ceiling 6"},
+		{"json quoted key", "deploy/agent.json", "{\"max_concurrent\": 4}\n", "max_concurrent=4"},
+		{"systemd drop-in conf", "deploy/systemd/bridge.service.d/10-cap.conf", "[Service]\nEnvironment=BRIDGE_MAX_SESSIONS=4\n", "BRIDGE_MAX_SESSIONS=4"},
+		{"cron env", "deploy/cron/bridge.cron", "MAX_CONCURRENT=3\n", "MAX_CONCURRENT=3"},
+	}
+	for _, c := range red {
+		t.Run("red/"+c.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, c.rel, c.content)
+			v := scan(t, root)
+			if len(v) != 1 || !strings.Contains(v[0], c.want) {
+				t.Errorf("violations = %v, want exactly one containing %q", v, c.want)
+			}
+		})
+	}
+
+	green := []struct {
+		name, rel, content string
+	}{
+		{"compose zero", "deploy/compose.yml", "environment:\n  max_concurrent: 0\n  - BRIDGE_MAX_SESSIONS=0\n"},
+		{"compose var only", "deploy/compose.yml", "environment:\n  - BRIDGE_MAX_SESSIONS=${BRIDGE_MAX_SESSIONS}\n  - BRIDGE_MAX_JOBS=${BRIDGE_MAX_JOBS:-0}\n"},
+		{"systemd var flag", "deploy/systemd/bridge.service", "[Service]\nExecStart=/opt/bridge/bin/bridge -max-sessions ${BRIDGE_MAX_SESSIONS}\n"},
+		{"env zero", "deploy/bridge.env", "MAX_SESSIONS=0\nMAX_CONCURRENT=0\n"},
+		{"allowlisted byte budget", "deploy/bridge.env", "BRIDGE_MAX_OUTPUT=8388608\n"},
+		{"example owned by template scan", "deploy/bridge.env.example", "BRIDGE_MAX_SESSIONS=4\n"},
+		{"ceiling and conn zero", "deploy/bridge.env", "BRIDGE_SESSION_MAX_CEILING=0\nRELAY_MAX_CONNS=0\n"},
+		{"codeg conn default zero", "deploy/compose.yml", "environment:\n  CODEG_MCP_RELAY_MAX_CONN: \"${CODEG_MCP_RELAY_MAX_CONN:-0}\"\n"},
+	}
+	for _, c := range green {
+		t.Run("green/"+c.name, func(t *testing.T) {
+			root := t.TempDir()
+			write(t, root, c.rel, c.content)
+			if v := scan(t, root); len(v) != 0 {
+				t.Errorf("violations = %v, want none", v)
+			}
+		})
+	}
+
+	t.Run("allowlisted path", func(t *testing.T) {
+		root := t.TempDir()
+		write(t, root, "deploy/compose.yml", "environment:\n  max_concurrent: 2\n")
+		deployConfigAllowlist = append(deployConfigAllowlist, struct {
+			Path   string
+			Reason string
+			Review string
+		}{Path: "deploy/compose.yml", Reason: "test fixture", Review: "test fixture"})
+		defer func() { deployConfigAllowlist = deployConfigAllowlist[:len(deployConfigAllowlist)-1] }()
+		if v := scan(t, root); len(v) != 0 {
+			t.Errorf("violations = %v, want none for allowlisted path", v)
+		}
+	})
 }

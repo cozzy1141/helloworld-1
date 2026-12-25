@@ -177,7 +177,7 @@
       ]
     },
     "cred-lease": {
-      "container_hash": "2882b9e3b3ce0230b90cc037fb4c2d9e498e57f5651a78678ee62c30bffac124",
+      "container_hash": "5469cd1a377f1bf2f1da762f13a84ea31372b336b3a564c7780f9eb0d740f34b",
       "container_name": "bridge-cred-lease",
       "default_enabled": false,
       "definition": {
@@ -187,6 +187,11 @@
         "command": [
           "watch"
         ],
+        "depends_on": {
+          "cred-broker": {
+            "condition": "service_healthy"
+          }
+        },
         "entrypoint": [
           "/usr/local/bin/cred-lease"
         ],
@@ -559,7 +564,7 @@
       ]
     },
     "mcp-bridge": {
-      "container_hash": "e81edf7c7fa22de45933600d2e5dc8f6d3bc779fbae0df10fe72a32dbb8c51ac",
+      "container_hash": "d5b4060c52c841025e1d316f9b5ca1c0e2fde9dbcc74e21e35fe573834e66804",
       "container_name": "bridge-mcp-bridge",
       "default_enabled": true,
       "definition": {
@@ -567,6 +572,11 @@
           "ALL"
         ],
         "command": "mcp-bridge -listen 127.0.0.1:18995 -target 127.0.0.1:18990 -secret-file /home/bridge/.local/state/bridge/mcp-relay.secret\n",
+        "depends_on": {
+          "mcp-relay": {
+            "condition": "service_healthy"
+          }
+        },
         "entrypoint": [
           "/usr/local/bin/bridge"
         ],
