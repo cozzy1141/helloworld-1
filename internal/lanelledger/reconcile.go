@@ -2,19 +2,20 @@ package lanelledger
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
@@ -89,26 +90,15 @@ type ReconcileOptions struct {
 	// reconcile-lanes/--watch never writes (no竞写 with the owner).
 	// Env BRIDGE_SPAWN_CANARY_PROBE=off remains the kill switch.
 	MaterializeSpawnCanary bool
-	// MaterializeSpawnGuard computes/persists the spawn true-row guard
-	// verdict (dual-caliber 20 zero-cancelled + successor true rows).
-	// Opt-in like MaterializeSpawnCanary: default off, owner defaults
-	// on, CLI never writes. Env BRIDGE_SPAWN_GUARD=off kill switch.
-	// Requires the canary probe computed this pass or a persisted one.
-	MaterializeSpawnGuard bool
-	// MaterializeSpawnStreak judges the zero-cancelled streak from the
-	// injected epoch and persists it (source=spawn-streak); also
-	// downgrades the guard verdict. Opt-in, owner defaults on.
-	// Env BRIDGE_SPAWN_STREAK=off kill switch.
+	MaterializeSpawnGuard  bool
 	MaterializeSpawnStreak bool
-	// SpawnStreakEpochMS is the deploy/enable claim start point;
-	// zero falls back to env (see ResolveStreakEpoch), still zero
-	// means UNKNOWN, never guessed.
-	SpawnStreakEpochMS int64
-	SpawnStreakTarget  int
+	SpawnStreakEpochMS     int64
+	SpawnStreakTarget      int
+	MaterializeFourFail    bool
 	MaterializeSpawnSupply bool
 	SupplyAgents           *int
 	SupplyFrames           *int
-	SpawnGuardAgents *int
+	SpawnGuardAgents       *int
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -181,10 +171,11 @@ type LaneReconcileResult struct {
 	// SpawnCanary is this pass's spawn health counts over the recent
 	// session window, persisted for keeper/main-session reads. Nil when
 	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
-	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
 	SpawnGuard  *SpawnGuard       `json:"spawn_guard,omitempty"`
 	SpawnStreak *StreakVerdict    `json:"spawn_streak,omitempty"`
+	FourFail    any               `json:"four_fail,omitempty"`
 	SpawnSupply *SupplyVerdict    `json:"spawn_supply,omitempty"`
+	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
 	Errors      []string          `json:"errors,omitempty"`
 }
 
@@ -419,6 +410,13 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		res.SpawnGuard = &guard
 		if err := l.WriteSpawnGuard(ctx, guard); err != nil {
 			res.Errors = append(res.Errors, "spawn guard: "+err.Error())
+		}
+	}
+	if opts.MaterializeFourFail {
+		ff := ComputeFourFail(res.Rows, opts.Now.UnixMilli(), 0)
+		res.FourFail = ff
+		if err := l.WriteFourFail(ctx, ff); err != nil {
+			res.Errors = append(res.Errors, "four fail: "+err.Error())
 		}
 	}
 	if opts.MaterializeQueueBindings {
@@ -669,15 +667,19 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	if failure != "" {
 		row.State = firstNonEmpty(wantState, row.State)
 	}
+	// Per-lane exponential backoff (K8s workqueue shape): a lane whose class
+	// is not progressing is not re-processed every pass. Live growth and the
+	// blocked dwell expiry always break through.
+	if until := evidenceInt64(lane.Evidence, "reconcile_backoff_until_ms"); until > nowMS &&
+		class != "live" && class != "blocked_timeout" {
+		row.Reason = reason + fmt.Sprintf("; backoff until %d", until)
+		return row, nil
+	}
 	if wantState != "" && wantState != CanonicalState(lane.State) && !isTerminalLaneState(lane.State) {
-		_, err := l.Register(ctx, RegisterInput{LaneID: lane.LaneID, State: wantState, UpdatedAt: nowMS})
-		if err != nil {
+		// Unhandled/illegal targets are counted on the lane row by Register
+		// (XState semantics); reconcile never appends an audit row for them.
+		if _, err := l.Register(ctx, RegisterInput{LaneID: lane.LaneID, State: wantState, UpdatedAt: nowMS}); err != nil {
 			row.Reason = reason + "; transition rejected: " + err.Error()
-			_, _ = l.AppendLaneEvent(ctx, LaneEvent{
-				LaneID: lane.LaneID, Kind: "illegal_transition", FromState: lane.State, ToState: wantState,
-				Source: "reconciler", ExternalID: lane.ExternalID, Reason: err.Error(),
-				Payload: map[string]any{"class": class, "reason": reason},
-			})
 		}
 	}
 	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
@@ -685,9 +687,33 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 			x.FailureClass = failure
 			x.LastError = truncate(reason, 1000)
 		}
-		x.Evidence = mergeMap(x.Evidence, map[string]any{
+		ev := map[string]any{
 			"reconcile_class": class, "reconcile_reason": reason, "reconcile_at_ms": nowMS,
-		})
+		}
+		// Backoff bookkeeping: abnormal/no-progress classes double the delay
+		// (5ms base, 1000s cap, K8s workqueue); progress/terminal clears it.
+		if reconcileBackoffClass(class) && !isTerminalLaneState(x.State) {
+			failures := evidenceInt64(x.Evidence, "reconcile_backoff_failures") + 1
+			ev["reconcile_backoff_failures"] = failures
+			ev["reconcile_backoff_until_ms"] = nowMS + reconcileBackoffDelayMS(failures)
+		} else {
+			ev["reconcile_backoff_failures"] = int64(0)
+			ev["reconcile_backoff_until_ms"] = int64(0)
+		}
+		// Conditions-style current state: one Blocked condition on the lane
+		// row; last_transition_ms moves only when status/reason truly change.
+		condStatus := x.State == StateBlocked
+		condReason := x.FailureClass
+		if prev, ok := x.Evidence["condition"].(map[string]any); ok &&
+			prev["status"] == condStatus && prev["reason"] == condReason {
+			ev["condition"] = prev
+		} else {
+			ev["condition"] = map[string]any{
+				"type": "Blocked", "status": condStatus, "reason": condReason,
+				"last_transition_ms": nowMS,
+			}
+		}
+		x.Evidence = mergeMap(x.Evidence, ev)
 		return nil
 	}); err != nil {
 		res.Errors = append(res.Errors, "lane "+lane.LaneID+" reconcile evidence: "+err.Error())
@@ -714,7 +740,27 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 			row.Requeued = requeued
 		}
 	}
-	if class == "live" && isTerminalLaneState(lane.State) {
+	// SPAWN-PARKED ④b: PARKED evidence 在但 successor 未入 (崩溃中间态 /
+	// prompt_ref 后到) 时 tick 补入; 已入队则 requeueParked 内部短路。
+	if evidenceBool(lane.Evidence, "parked_successor_requested") &&
+		evidenceString(lane.Evidence, "parked_successor_status") != "enqueued" {
+		if fresh, gerr := l.Get(ctx, lane.LaneID); gerr == nil {
+			if rq, qerr := l.requeueParked(ctx, fresh, nowMS); qerr != nil {
+				res.Errors = append(res.Errors, "lane "+lane.LaneID+" parked requeue: "+qerr.Error())
+			} else if rq {
+				row.Requeued = true
+			}
+		}
+	}
+	if class == "live" && isTerminalLaneState(lane.State) &&
+		evidenceInt64(lane.Evidence, "activity_after_terminal_bytes") != size {
+		// Record once per distinct transcript size, not once per pass.
+		_, _ = l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+			x.Evidence = mergeMap(x.Evidence, map[string]any{
+				"activity_after_terminal_bytes": size,
+			})
+			return nil
+		})
 		_, _ = l.AppendLaneEvent(ctx, LaneEvent{
 			LaneID: lane.LaneID, Kind: "activity_after_terminal", FromState: lane.State, ToState: lane.State,
 			Source: "reconciler", ExternalID: lane.ExternalID,
@@ -726,6 +772,16 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 
 func classifyLane(l Lane, tail lanequeue.TailEvidence, tailOK bool, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
 	return classifyLaneWithPrev(l, tail, tailOK, strings.TrimSpace(l.TranscriptPath) != "", l.HeartbeatBytes, size, stopped, nowMS, opts)
+}
+
+// stalledWant returns StateStalled only where the transition table allows
+// it; otherwise "" (class/failure still recorded, no illegal proposal).
+// Queued lanes hit this: queued->stalled is not in the table.
+func stalledWant(state string) string {
+	if CanTransition(state, StateStalled) {
+		return StateStalled
+	}
+	return ""
 }
 
 func classifyLaneWithPrev(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript bool, prevBytes, size, stopped int64, nowMS int64, opts ReconcileOptions) (class, reason, wantState, failure string) {
@@ -770,20 +826,36 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 		size == 0 && spawnCancellationEvidence(l) {
 		return "spawn_no_ext", fmt.Sprintf("spawn cancelled before external id/transcript: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
 	}
+	if state == StateBlocked {
+		// Blocked is an explicit stopped-with-reason state, not inferred
+		// no-progress: never demote it to stalled (illegal in the transition
+		// table and it would erase the blocked reason). Inside the zombie
+		// dwell it simply stays blocked (backoff throttles re-processing);
+		// past the dwell it reaches the abandoned terminal state with the
+		// original failure class preserved.
+		if stopped >= opts.ZombieAfter.Milliseconds() {
+			failure := l.FailureClass
+			if failure == "" {
+				failure = "blocked_timeout"
+			}
+			return "blocked_timeout", fmt.Sprintf("blocked dwell expired: no transcript/heartbeat for %s (zombie>=%s), original failure %q", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter, failure), StateAbandoned, failure
+		}
+		return "blocked", fmt.Sprintf("blocked dwell %s < zombie %s; awaiting resume/settle", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), "", ""
+	}
 	if tailOK && tail.GatewayInterrupted && !terminal {
 		return "gateway_504_429", fmt.Sprintf("upstream gateway interruption stop=%q error=%q status=%d", tail.StopReason, tail.StopError, tail.StopStatus), "", "gateway_504_429"
 	}
 	if tailOK && tail.RepeatedToolCalls >= 3 && !terminal {
-		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), StateStalled, "repetition"
+		return "repetition", fmt.Sprintf("repeated identical tool call %d times (%s)", tail.RepeatedToolCalls, truncate(tail.RepeatedTool, 160)), stalledWant(state), "repetition"
 	}
 	if tailOK && tail.Silent && !terminal {
-		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), StateStalled, "silent_length"
+		return "silent_length", fmt.Sprintf("turn_end stop=%q tool=%t text_after_tool=%d", tail.StopReason, tail.HasTool, tail.TextAfterTool), stalledWant(state), "silent_length"
 	}
 	if !terminal && stopped >= opts.ZombieAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), StateStalled, "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (zombie>=%s)", time.Duration(stopped)*time.Millisecond, opts.ZombieAfter), stalledWant(state), "stall_zombie"
 	}
 	if !terminal && stopped >= opts.StallAfter.Milliseconds() {
-		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), StateStalled, "stall_zombie"
+		return "stall_zombie", fmt.Sprintf("stall_zombie: no transcript/heartbeat for %s (stalled>=%s)", time.Duration(stopped)*time.Millisecond, opts.StallAfter), stalledWant(state), "stall_zombie"
 	}
 	if (state == StateSettled || state == StateMerged) && l.SettledAt > 0 && !isDeliveredState(state) {
 		over := nowMS - l.SettledAt
@@ -813,6 +885,36 @@ func leaseMigrationTerminal(l Lane) bool {
 		strings.Contains(text, "no alternative lease")
 }
 
+// reconcileBackoffClass reports classes that make no progress and therefore
+// earn per-lane exponential backoff instead of a retry every pass.
+func reconcileBackoffClass(class string) bool {
+	switch class {
+	// spawn_no_ext excluded: its requeue action is idempotent (queued-ticket
+	// check) and must not be delayed by backoff.
+	case "blocked", "stall_zombie", "silent_length", "repetition",
+		"gateway_504_429", "oversize", "unknown",
+		"lease_migration_terminal":
+		return true
+	}
+	return false
+}
+
+// reconcileBackoffDelayMS is the K8s workqueue per-item exponential failure
+// limiter shape: 5ms base doubling per consecutive failure, 1000s cap.
+func reconcileBackoffDelayMS(failures int64) int64 {
+	if failures < 1 {
+		failures = 1
+	}
+	if failures > 18 {
+		failures = 18
+	}
+	delay := int64(5) << uint(failures)
+	if delay > 1000_000 {
+		delay = 1000_000
+	}
+	return delay
+}
+
 // dispositionForClass maps the three stopped classes to the frozen SLA
 // dispositions. Only stopped lanes carry a disposition; other interruption
 // classes are terminals/transients with their own recovery path.
@@ -822,7 +924,7 @@ func dispositionForClass(class string) string {
 		return "resume"
 	case "repetition":
 		return "split_race"
-	case "stall_zombie":
+	case "stall_zombie", "blocked_timeout":
 		return "abandon"
 	}
 	return ""
@@ -958,103 +1060,21 @@ func (l *Ledger) lanePromptRef(ctx context.Context, lane Lane) string {
 	return strings.TrimSpace(ref)
 }
 
-// transcriptAgentKinds is the needle table: discriminator values that
-// prove a session produced agent output.
-var transcriptAgentKinds = map[string]bool{
-	"agent_message_chunk": true,
-	"agent_thought_chunk": true,
-	"tool_call":           true,
-	"tool_call_update":    true,
-}
-
-// transcriptAgentNeedles is the quoted form scanned for in slices of an
-// oversize record whose prefix carries no decisive discriminator.
-var transcriptAgentNeedles = [][]byte{
-	[]byte(`"agent_message_chunk"`),
-	[]byte(`"agent_thought_chunk"`),
-	[]byte(`"tool_call"`),
-	[]byte(`"tool_call_update"`),
-}
-
-const (
-	// transcriptScanSliceBytes is the ReadSlice fragment size; the scan
-	// never holds more than one slice plus one bounded line buffer.
-	transcriptScanSliceBytes = 64 << 10
-	// transcriptMaxLineBytes bounds the line buffer assembled for exact
-	// JSON discriminator parsing (the old scanner's per-line cap).
-	// Longer records are decided from their prefix plus slice scanning,
-	// never assembled whole.
-	transcriptMaxLineBytes = 4 << 20
-	// transcriptPrefixBytes bounds the record prefix examined for a
-	// decisive discriminator on oversize records. ACP records carry
-	// sessionUpdate/kind in the header, well inside this window; a
-	// discriminator beyond it falls back to quoted-needle slice
-	// scanning, which errs conservative (false).
-	transcriptPrefixBytes = 64 << 10
-	// promptOnlyCacheMax bounds the verdict cache; a full cache is
-	// cleared rather than grown (verdicts are cheap to recompute and
-	// the working set is the abandoned-session set of one pass).
-	promptOnlyCacheMax = 4096
-)
-
-// promptOnlyVerdict caches one scan verdict. Reconcile runs every 60s
-// and would otherwise rescan a large unchanged transcript each pass;
-// path+size+mtime identity makes a hit exact for an unchanged file, and
-// any growth or rewrite rescans.
-type promptOnlyVerdict struct {
-	size      int64
-	mtimeNano int64
-	verdict   bool
-	checked   bool
-}
-
-var promptOnlyCache = struct {
-	sync.Mutex
-	m map[string]promptOnlyVerdict
-}{m: map[string]promptOnlyVerdict{}}
-
 // transcriptPromptOnly reports whether a transcript contains no agent
-// output at all: no agent text/thought chunk and no tool call. The scan
-// streams in bounded slices with no total-size cap, so a large
-// prompt-only transcript (many records, or one giant user_message_chunk
-// record) is still decidable. An unreadable, empty, or truncated
-// transcript is UNKNOWN and returns false so it can never trigger a
-// requeue on missing evidence; a true verdict is only reached after
-// reading to EOF (which also validates a .gz stream's checksum).
+// output at all. Unknown (oversize/unreadable/empty) returns false so it
+// can never trigger a requeue on missing evidence.
 func transcriptPromptOnly(path string) bool {
-	po, _ := transcriptPromptOnlyChecked(path)
-	return po
+	promptOnly, _ := transcriptPromptOnlyChecked(path)
+	return promptOnly
 }
 
-// transcriptPromptOnlyChecked: tri-state over streaming unlimited scan;
-// checked=false UNKNOWN, excluded from prompt-only denominator.
-func transcriptPromptOnlyChecked(path string) (bool, bool) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return false, false
-	}
-	promptOnlyCache.Lock()
-	if v, ok := promptOnlyCache.m[path]; ok && v.size == fi.Size() && v.mtimeNano == fi.ModTime().UnixNano() {
-		promptOnlyCache.Unlock()
-		return v.verdict, v.checked
-	}
-	promptOnlyCache.Unlock()
-
-	verdict, checked := scanTranscriptPromptOnly(path)
-
-	// Cache only if the file stood still during the scan.
-	if fi2, err := os.Stat(path); err == nil && fi2.Size() == fi.Size() && fi2.ModTime().UnixNano() == fi.ModTime().UnixNano() {
-		promptOnlyCache.Lock()
-		if len(promptOnlyCache.m) >= promptOnlyCacheMax {
-			promptOnlyCache.m = map[string]promptOnlyVerdict{}
-		}
-		promptOnlyCache.m[path] = promptOnlyVerdict{size: fi.Size(), mtimeNano: fi.ModTime().UnixNano(), verdict: verdict, checked: checked}
-		promptOnlyCache.Unlock()
-	}
-	return verdict, checked
-}
-
-func scanTranscriptPromptOnly(path string) (bool, bool) {
+// transcriptPromptOnlyChecked is the tri-state form: checked=false means
+// UNKNOWN (open/gzip failure, oversize past the bounded scan, scanner
+// error, or no parseable lines) and the session must not enter the
+// prompt-only denominator. checked=true with promptOnly=false means
+// agent output was positively observed.
+func transcriptPromptOnlyChecked(path string) (promptOnly, checked bool) {
+	const maxScanBytes = 8 << 20
 	f, err := os.Open(path)
 	if err != nil {
 		return false, false
@@ -1069,232 +1089,36 @@ func scanTranscriptPromptOnly(path string) (bool, bool) {
 		defer zr.Close()
 		r = zr
 	}
-	br := bufio.NewReaderSize(r, transcriptScanSliceBytes)
+	sc := bufio.NewScanner(io.LimitReader(r, maxScanBytes+1))
+	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	var scanned int64
 	lines := 0
-	var lineBuf []byte
-	for {
-		lineBuf = lineBuf[:0]
-		oversize := false
-		discard := false // oversize record decided non-agent from its prefix
-		var needles *transcriptNeedleScanner
-		objectKnown, objectLine := false, false
-		lineHasBytes := false
-		for {
-			frag, rerr := br.ReadSlice('\n')
-			if rerr != nil && rerr != bufio.ErrBufferFull && rerr != io.EOF {
-				return false, false
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		scanned += int64(len(line)) + 1
+		if scanned > maxScanBytes {
+			return false, false
+		}
+		if line == "" || !strings.HasPrefix(line, "{") {
+			continue
+		}
+		lines++
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) != nil {
+			continue
+		}
+		for _, kind := range transcriptKinds(obj) {
+			switch kind {
+			case "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update":
+				return false, true
 			}
-			if len(frag) > 0 {
-				lineHasBytes = true
-			}
-			if !objectKnown {
-				for _, b := range frag {
-					if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
-						continue
-					}
-					objectKnown, objectLine = true, b == '{'
-					break
-				}
-			}
-			switch {
-			case discard:
-				// Prefix-decisive non-agent record: drop slices unread.
-			case needles != nil:
-				if needles.feed(frag) {
-					return false, true
-				}
-			case !oversize && len(lineBuf)+len(frag) <= transcriptMaxLineBytes:
-				lineBuf = append(lineBuf, frag...)
-			case !oversize:
-				// The record outgrows the exact-parse buffer. Decide
-				// from its prefix; without a decisive discriminator,
-				// slice-scan the buffered head and the rest for
-				// quoted agent needles. A known non-object line is
-				// noise the exact path would skip, so drop it.
-				oversize = true
-				if objectLine || !objectKnown {
-					agent, decisive := transcriptPrefixDiscriminators(lineBuf)
-					if agent {
-						return false, true
-					}
-					if decisive && objectLine {
-						discard = true
-					} else {
-						needles = &transcriptNeedleScanner{}
-						if needles.feed(lineBuf) || needles.feed(frag) {
-							return false, true
-						}
-					}
-				}
-				lineBuf = lineBuf[:0]
-			}
-			if rerr == bufio.ErrBufferFull {
-				continue
-			}
-			// End of line (rerr == nil) or end of stream (io.EOF).
-			if lineHasBytes && objectLine {
-				lines++
-				if !oversize {
-					var obj map[string]any
-					if json.Unmarshal(bytes.TrimSpace(lineBuf), &obj) == nil {
-						for _, kind := range transcriptKinds(obj) {
-							if transcriptAgentKinds[kind] {
-								return false, true
-							}
-						}
-					}
-				}
-			}
-			if rerr == io.EOF {
-				return lines > 0, lines > 0
-			}
-			break
 		}
 	}
+	if sc.Err() != nil || lines == 0 {
+		return false, false
+	}
+	return true, true
 }
-
-// transcriptPrefixDiscriminators extracts discriminator values from the
-// first transcriptPrefixBytes of an oversize record, at the same JSON
-// paths transcriptKinds reads (root, p, update, params.update). It
-// reports whether an agent needle is present and whether a decisive
-// non-agent discriminator was found. The generic wrapper k="update" is
-// not decisive: the sessionUpdate it wraps decides. Tokenising the
-// bounded prefix (instead of substring search) keeps discriminator
-// text quoted inside prompt content from deciding the record; a
-// discriminator split by the prefix boundary simply yields no decisive
-// verdict and the caller falls back to needle scanning.
-func transcriptPrefixDiscriminators(line []byte) (agent, decisive bool) {
-	prefix := line
-	if len(prefix) > transcriptPrefixBytes {
-		prefix = prefix[:transcriptPrefixBytes]
-	}
-	type frame struct {
-		object     bool
-		expectKey  bool
-		pendingKey string
-		path       string
-	}
-	var stack []frame
-	dec := json.NewDecoder(bytes.NewReader(prefix))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return agent, decisive
-		}
-		switch t := tok.(type) {
-		case json.Delim:
-			switch t {
-			case '{', '[':
-				path := ""
-				if len(stack) > 0 {
-					parent := &stack[len(stack)-1]
-					if parent.object {
-						if parent.path == "" {
-							path = parent.pendingKey
-						} else {
-							path = parent.path + "." + parent.pendingKey
-						}
-						parent.expectKey = true
-						parent.pendingKey = ""
-					} else {
-						path = parent.path + "[]"
-					}
-				}
-				stack = append(stack, frame{object: t == '{', expectKey: t == '{', path: path})
-			case '}', ']':
-				if len(stack) > 0 {
-					stack = stack[:len(stack)-1]
-				}
-			}
-		case string:
-			if len(stack) == 0 {
-				continue
-			}
-			top := &stack[len(stack)-1]
-			if !top.object {
-				continue
-			}
-			if top.expectKey {
-				top.pendingKey = t
-				top.expectKey = false
-				continue
-			}
-			key, path := top.pendingKey, top.path
-			top.expectKey = true
-			top.pendingKey = ""
-			if !transcriptDiscriminatorKey(path, key) || t == "" {
-				continue
-			}
-			if transcriptAgentKinds[t] {
-				return true, decisive
-			}
-			if !(path == "" && key == "k" && t == "update") {
-				decisive = true
-			}
-		default:
-			if len(stack) > 0 {
-				top := &stack[len(stack)-1]
-				if top.object && !top.expectKey {
-					top.expectKey = true
-					top.pendingKey = ""
-				}
-			}
-		}
-	}
-}
-
-// transcriptDiscriminatorKey mirrors the key sets transcriptKinds reads
-// at each JSON path.
-func transcriptDiscriminatorKey(path, key string) bool {
-	switch path {
-	case "":
-		return key == "k" || key == "kind" || key == "type" || key == "sessionUpdate"
-	case "p", "update", "params.update":
-		return key == "sessionUpdate" || key == "kind" || key == "type"
-	}
-	return false
-}
-
-// transcriptNeedleScanner slice-scans for quoted agent needles with a
-// carry tail, so a needle split across slice boundaries still hits.
-type transcriptNeedleScanner struct {
-	tail []byte
-}
-
-func (s *transcriptNeedleScanner) feed(chunk []byte) bool {
-	const keep = 20 // len(`"agent_message_chunk"`) - 1
-	if len(s.tail) > 0 && len(chunk) > 0 {
-		head := chunk
-		if len(head) > keep {
-			head = head[:keep]
-		}
-		window := make([]byte, 0, len(s.tail)+len(head))
-		window = append(window, s.tail...)
-		window = append(window, head...)
-		for _, needle := range transcriptAgentNeedles {
-			if bytes.Contains(window, needle) {
-				return true
-			}
-		}
-	}
-	for _, needle := range transcriptAgentNeedles {
-		if bytes.Contains(chunk, needle) {
-			return true
-		}
-	}
-	if len(chunk) >= keep {
-		s.tail = append(s.tail[:0], chunk[len(chunk)-keep:]...)
-	} else {
-		s.tail = append(s.tail, chunk...)
-		if len(s.tail) > keep {
-			s.tail = append(s.tail[:0], s.tail[len(s.tail)-keep:]...)
-		}
-	}
-	return false
-}
-
-// transcriptKinds collects the discriminator values a transcript record may
-// carry, mirroring lanequeue's normalizedKind shapes.
 
 // transcriptKinds collects the discriminator values a transcript record may
 // carry, mirroring lanequeue's normalizedKind shapes.
@@ -1378,6 +1202,175 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 		CreatedAt: nowMS,
 	}); err != nil {
 		return false, err
+	}
+	return !dedup, nil
+}
+
+const parkedClassification = "pool-collapse-parked"
+
+// parkedSuccessorDispatchID 与 acp-remote migrate_parked.go 同算法:
+// parked-requeue:<原dispatch_id>, 无则 parked-requeue:<lane>:<external>;
+// 超 128B sha256 截断 (prefix+hex(sum[:24]))。两处必须恒等, 双向对账靠它。
+func parkedSuccessorDispatchID(origDispatchID, laneID, externalID string) string {
+	var id string
+	if orig := strings.TrimSpace(origDispatchID); orig != "" {
+		id = "parked-requeue:" + orig
+	} else {
+		id = "parked-requeue:" + strings.TrimSpace(laneID) + ":" + strings.TrimSpace(externalID)
+	}
+	if len(id) <= 128 {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return "parked-requeue:" + hex.EncodeToString(sum[:24])
+}
+
+// parkedSuccessorIDFor 优先用 PARKED payload 预计算的 id (合法长度内),
+// 缺失/超长时按同算法从 lane 身份重算, 保证确定性。
+func parkedSuccessorIDFor(lane Lane, p inboxPayload) string {
+	if id := strings.TrimSpace(p.SuccessorDispatchID); id != "" && len(id) <= 128 {
+		return id
+	}
+	orig := strings.TrimSpace(p.DispatchID)
+	if orig == "" {
+		orig = lane.DispatchID
+	}
+	ext := strings.TrimSpace(p.ExternalID)
+	if ext == "" {
+		ext = lane.ExternalID
+	}
+	return parkedSuccessorDispatchID(orig, lane.LaneID, ext)
+}
+
+// requeueParked 消费 PARKED 记录入队 successor, 仿 requeueSpawnCancelled:
+// 确定性 dispatch_id + lane_queue 唯一约束保证恰 1 (幂等不靠内存标记,
+// 重启重放/重复 tick 都安全)。prompt_ref 三源 (lanePromptRef) 皆空时
+// 不入队, evidence parked_successor_status=skipped_no_prompt_ref +
+// skip_reason 可见, 并写带 dispatch_id 的结构化日志与 lane 事件 (状态
+// 变化时才写, 不刷屏)。lane 已终局 (operator cancel 等) 不复活。
+// NotBefore 退避值 UNKNOWN, 不 invent: 不设 (0), successor 立即可派。
+func (l *Ledger) requeueParked(ctx context.Context, lane Lane, nowMS int64) (bool, error) {
+	if !evidenceBool(lane.Evidence, "parked_successor_requested") {
+		return false, nil
+	}
+	dispatchID := evidenceString(lane.Evidence, "parked_successor_dispatch_id")
+	if dispatchID == "" || len(dispatchID) > 128 {
+		orig := evidenceString(lane.Evidence, "parked_dispatch_id")
+		if orig == "" {
+			orig = lane.DispatchID
+		}
+		dispatchID = parkedSuccessorDispatchID(orig, lane.LaneID, lane.ExternalID)
+	}
+	prevStatus := evidenceString(lane.Evidence, "parked_successor_status")
+
+	// 已入队且票还在: 短路 (票被删/未入的中间态则继续补入)。
+	if prevStatus == "enqueued" {
+		var n int
+		if err := l.store.SQL().QueryRowContext(ctx,
+			`SELECT count(*) FROM lane_queue WHERE dispatch_id=?`, dispatchID).Scan(&n); err == nil && n > 0 {
+			return false, nil
+		}
+	}
+
+	skip := func(status, reason string) (bool, error) {
+		if prevStatus == status &&
+			evidenceString(lane.Evidence, "parked_successor_dispatch_id") == dispatchID {
+			return false, nil // 已记录过, 不重复写日志/事件
+		}
+		if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+			x.Evidence = mergeMap(x.Evidence, map[string]any{
+				"parked_successor_status":      status,
+				"parked_successor_skip_reason": reason,
+				"parked_successor_dispatch_id": dispatchID,
+				"parked_successor_checked_ms":  nowMS,
+			})
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		log.Printf("PARKED-SUCCESSOR-SKIPPED lane_id=%s external_id=%s dispatch_id=%s status=%s reason=%s",
+			lane.LaneID, lane.ExternalID, dispatchID, status, reason)
+		_, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "parked_successor_skipped",
+			FromState: lane.State, ToState: lane.State, Source: "reconciler",
+			ExternalID: lane.ExternalID,
+			Reason:     "parked successor skipped: " + reason,
+			Payload: map[string]any{
+				"class": "parked", "dispatch_id": dispatchID,
+				"status": status, "skip_reason": reason,
+			},
+			CreatedAt: nowMS,
+		})
+		return false, err
+	}
+
+	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		return skip("skipped_no_prompt_ref",
+			"prompt_ref empty from metadata/evidence/lane_queue; acp-remote prompt_ref_status="+
+				firstNonEmpty(evidenceString(lane.Evidence, "parked_prompt_ref_status"), "unknown"))
+	}
+	if isTerminalLaneState(lane.State) {
+		return skip("skipped_terminal",
+			"lane state "+CanonicalState(lane.State)+" is terminal (operator cancel/settled); not resurrecting")
+	}
+
+	ev := lane.Evidence
+	payload, _ := json.Marshal(map[string]any{
+		"reason": "pool_collapse_parked", "class": "parked",
+		"lane_id": lane.LaneID, "external_id": lane.ExternalID,
+		"trace":                 evidenceString(ev, "parked_trace"),
+		"error_code":            evidenceString(ev, "parked_error_code"),
+		"checkpoint_ref":        evidenceString(ev, "parked_checkpoint_ref"),
+		"checkpoint_commit":     evidenceString(ev, "parked_checkpoint_commit"),
+		"checkpoint_status":     evidenceString(ev, "parked_checkpoint_status"),
+		"snapshot_path":         evidenceString(ev, "parked_snapshot_path"),
+		"prompt_ref":            promptRef,
+		"prompt_ref_status":     evidenceString(ev, "parked_prompt_ref_status"),
+		"parked_at_ms":          evidenceInt64(ev, "parked_since_ms"),
+		"parked_since_ms":       evidenceInt64(ev, "parked_since_ms"),
+		"suspend_deadline_ms":   evidenceInt64(ev, "parked_suspend_deadline_ms"),
+		"dispatch_id":           evidenceString(ev, "parked_dispatch_id"),
+		"successor_dispatch_id": dispatchID,
+	})
+	ticket, dedup, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
+		DispatchID: dispatchID, LaneID: lane.LaneID, AgentType: "lane",
+		WorkingDir: lane.Folder, PromptRef: promptRef,
+		PayloadJSON: string(payload), MaxAttempts: 5,
+		// NotBeforeMS 不设: 退避值 UNKNOWN, 不 invent。
+	})
+	if err != nil {
+		return false, err
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"parked_successor_status":      "enqueued",
+			"parked_successor_ticket_id":   ticket.TicketID,
+			"parked_successor_dispatch_id": dispatchID,
+			"parked_successor_skip_reason": "",
+			"parked_successor_at_ms":       nowMS,
+		})
+		return nil
+	}); err != nil {
+		return false, err
+	}
+	if prevStatus != "enqueued" {
+		log.Printf("PARKED-SUCCESSOR-ENQUEUED lane_id=%s external_id=%s dispatch_id=%s ticket_id=%s dedup=%v",
+			lane.LaneID, lane.ExternalID, dispatchID, ticket.TicketID, dedup)
+		if _, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "parked_successor",
+			FromState: lane.State, ToState: lane.State, Source: "reconciler",
+			ExternalID: lane.ExternalID,
+			Reason:     "pool-collapse parked -> successor enqueued",
+			Payload: map[string]any{
+				"class": "parked", "dispatch_id": dispatchID,
+				"ticket_id": ticket.TicketID, "dedup": dedup,
+				"prompt_ref": promptRef, "enqueued_at_ms": nowMS,
+			},
+			CreatedAt: nowMS,
+		}); err != nil {
+			return false, err
+		}
 	}
 	return !dedup, nil
 }
