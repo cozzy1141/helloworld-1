@@ -125,6 +125,8 @@ func main() {
 		cmdQueue(os.Args[2:])
 	case "laneq":
 		cmdLaneq(os.Args[2:])
+	case "mailbox":
+		cmdMailbox(os.Args[2:])
 	case "lane-ledger", "lanelledger", "ledger":
 		cmdLaneLedger(os.Args[2:])
 	case "db":
