@@ -19,6 +19,7 @@ import (
 	"github.com/stickland1101/bridge/internal/branchcleanup"
 	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/dispatch"
+	"github.com/stickland1101/bridge/internal/envassert"
 	"github.com/stickland1101/bridge/internal/envsep"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/laneinbox"
@@ -961,6 +962,7 @@ func laneqSink(listen, mode string, paused bool, ledger, models, tokenEnv, codeg
 	if cfg.ModelLockPath == "" {
 		cfg.ModelLockPath = filepath.Join(cfg.LockRoot, "bridge-laneq-model-settings.lock")
 	}
+	cfg.EnvGate = envassert.GateFromEnv() // opt-in BRIDGE_ENVASSERT=1, nil=off
 	svc, err := laneqsink.New(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "sink: %v\n", err)

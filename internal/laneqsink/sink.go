@@ -52,9 +52,26 @@ type Config struct {
 	ProjectLockTTL time.Duration
 	ModelLockPath  string
 
+	// EnvGate is the opt-in pre-dispatch environment assertion gate
+	// (nil = off, default). When set and it returns ok=false, dispatch is
+	// rejected 503 env_assert_blocked and NOT recorded/memoized, so the
+	// same dispatch_id can retry after the environment is fixed. Wired by
+	// the embedder (envassert.Gate) to avoid an import cycle.
+	EnvGate func(EnvGateRequest) (ok bool, detail string)
+
 	// unexported test hook: replace atomic settings write while keeping
 	// readback verification real.
 	writeSettings func(path string, data []byte) error
+}
+
+// EnvGateRequest carries the resolved dispatch coordinates to EnvGate.
+type EnvGateRequest struct {
+	Workdir       string
+	FolderID      int
+	Project       string
+	Provider      string
+	Model         string
+	SettingsPaths []string
 }
 
 // Service is the HTTP handler for the dispatch sink. It serializes all
@@ -303,6 +320,19 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if status != 0 {
 		writeResponse(w, status, jsonBody(responseBody{Detail: detail}), 0)
 		return
+	}
+
+	if s.cfg.EnvGate != nil {
+		ok, gateDetail := s.cfg.EnvGate(EnvGateRequest{
+			Workdir: payload.WorkingDir, FolderID: vd.folderID, Project: vd.project,
+			Provider: vd.binding.Provider, Model: vd.binding.Model,
+			SettingsPaths: s.cfg.SettingsPaths,
+		})
+		if !ok {
+			writeResponse(w, http.StatusServiceUnavailable, jsonBody(responseBody{
+				Code: "env_assert_blocked", Detail: "env assertion gate blocked dispatch: " + gateDetail}), 30)
+			return
+		}
 	}
 
 	if s.cfg.Mode == "shadow" {
