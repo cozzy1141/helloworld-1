@@ -464,6 +464,43 @@ func (r *acpRunner) spawnBudgetExhaustedResult(stage, backend, step string, caus
 	return stepResult{action: stepFatal, code: 1, fatal: msg}
 }
 
+// expandTransientTargets reselects healthy alternatives from the full
+// candidate pool for a transient failure on the last candidate. Seen
+// backends and breaker-open (spawn or artifact) alternatives are dropped
+// so expansion never re-selects a poison candidate.
+func (r *acpRunner) expandTransientTargets(target preflight.Target) []preflight.Target {
+	tried := r.spawnTargets
+	if len(tried) == 0 {
+		tried = []preflight.Target{target}
+	}
+	expand := r.transientExpandFn
+	if expand == nil {
+		expand = r.resolveSpawnAlternatives
+	}
+	seen := make(map[string]bool, len(tried))
+	for _, t := range tried {
+		seen[t.Backend.Name] = true
+	}
+	now := time.Now()
+	var out []preflight.Target
+	for _, alt := range expand(tried) {
+		name := alt.Backend.Name
+		if seen[name] {
+			continue
+		}
+		if _, open := spawnBreakerOpen(name, now); open {
+			continue
+		}
+		if _, open := artifactBreakerOpen(name, now); open {
+			continue
+		}
+		seen[name] = true
+		r.logf("TRANSIENT-EXPAND trace=%s from=%s to=%s", r.spawnTrace(), target.Backend.Name, name)
+		out = append(out, alt)
+	}
+	return out
+}
+
 func (r *acpRunner) handleTransientSpawnFailure(target preflight.Target, err error, errCode, stage string, i, ntargets int, spec stepSpec) stepResult {
 	backend := target.Backend.Name
 	if cause := r.spawnBudgetCause(); cause != nil {
@@ -486,6 +523,22 @@ func (r *acpRunner) handleTransientSpawnFailure(target preflight.Target, err err
 		wait = syncRetryBackoff(failures)
 	}
 	hasNext := i < ntargets-1
+	if !hasNext {
+		// G3 transient 扩池: deterministic/artifact failures reselect from
+		// the full pool when the list is exhausted; transient failures
+		// only backed off on the same last candidate, burning the retry
+		// budget while a healthy alternative sat outside the initial
+		// list. Expand once per failure; breaker-open/seen alternatives
+		// are filtered, and no alternative keeps backoff+retry.
+		if alts := r.expandTransientTargets(target); len(alts) > 0 {
+			r.pendingTransientAlts = alts
+			r.decisionf(stage, "next", errCode, "backend=%s step=%s reason=transient_expand failures=%d alts=%d err=%v",
+				backend, spec.nextLabel, failures, len(alts), err)
+			r.endAttempt(1, err.Error(), errCode)
+			r.inflight.releaseAll()
+			return stepResult{action: stepNext}
+		}
+	}
 	if hasNext {
 		r.decisionf(stage, "next", errCode, "backend=%s step=%s reason=transient_failover failures=%d err=%v",
 			backend, spec.nextLabel, failures, err)

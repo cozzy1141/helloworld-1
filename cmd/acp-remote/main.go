@@ -2235,6 +2235,14 @@ type acpRunner struct {
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
+	// spawnTargets mirrors the runTargets candidate list so the transient
+	// failure path can expand from the full pool when the last candidate
+	// fails transiently (G3). pendingTransientAlts carries the expanded
+	// alternatives back into the loop; transientExpandFn is a test hook
+	// (nil = resolveSpawnAlternatives).
+	spawnTargets         []preflight.Target
+	pendingTransientAlts []preflight.Target
+	transientExpandFn    func(tried []preflight.Target) []preflight.Target
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
 	writeMu          sync.Mutex
@@ -3495,7 +3503,18 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	var precheckDefects []*spawnCandidateDefect
 	precheckPassed := false
 	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
-	for i := 0; i < len(targets); i++ {
+	for i := 0; ; i++ {
+		// G3: transient expansion appends healthy alternatives beyond the
+		// initial list; drain them before the bounds check so stepNext
+		// from the former last candidate lands on an expanded candidate.
+		if len(r.pendingTransientAlts) > 0 {
+			targets = append(targets, r.pendingTransientAlts...)
+			r.pendingTransientAlts = nil
+		}
+		if i >= len(targets) {
+			break
+		}
+		r.spawnTargets = targets
 		target := targets[i]
 		// Budget-exhausted/canceled run must not select another candidate:
 		// classify as queue/spawn_budget_exhausted instead of continuing.
