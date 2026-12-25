@@ -8,12 +8,9 @@ package dash
 // 目录约定：<dir>/<provider>.json，内容即冻结契约：
 // {provider, kind: resident|leased, updated_at,
 //  backends:[{name, state, health_ok, load, mem_pct, sessions:{active,max},
-//             mem_total_mb?, mem_avail_mb?, captured_at_ms?, acp_sessions?,
 //             lease:{role,remaining_s,expires_at}|null,
 //             balance:{amount,currency,runway_h}|null, region, size, instance_id}],
 //  events:[{ts,event,backend,detail}]}
-// 带 ? 的遥测字段为可选扩展（兜底残帧）：缺失即未知（nil），不得以 0 冒充；
-// acp_sessions=0 是真实上报，与缺失严格区分。
 
 import (
 	"encoding/json"
@@ -127,24 +124,18 @@ type ProviderBalance struct {
 // Priority 是契约外可选扩展：文件写了才参与卡片排序，未写时回退到
 // backends.json 里同名后端的 priority，再回退 0。
 type ProviderBackendStatus struct {
-	Name     string  `json:"name"`
-	State    string  `json:"state,omitempty"` // healthy|draining|degraded|offline
-	HealthOK bool    `json:"health_ok"`
-	Load     float64 `json:"load,omitempty"`
-	MemPct   float64 `json:"mem_pct,omitempty"`
-	// 兜底遥测残帧（可选）：指针保留“缺失≠0”；负值/非法由
-	// telemetry.Normalize 在投影层清为 nil，解析层原样保留供排查。
-	MemTotalMB   *int64           `json:"mem_total_mb,omitempty"`
-	MemAvailMB   *int64           `json:"mem_avail_mb,omitempty"`
-	CapturedAtMS *int64           `json:"captured_at_ms,omitempty"`
-	ACPSessions  *int64           `json:"acp_sessions,omitempty"`
-	Sessions     ProviderSessions `json:"sessions,omitempty"`
-	Lease        *ProviderLease   `json:"lease,omitempty"`
-	Balance      *ProviderBalance `json:"balance,omitempty"`
-	Region       string           `json:"region,omitempty"`
-	Size         string           `json:"size,omitempty"`
-	InstanceID   string           `json:"instance_id,omitempty"`
-	Priority     int              `json:"priority,omitempty"`
+	Name       string           `json:"name"`
+	State      string           `json:"state,omitempty"` // healthy|draining|degraded|offline
+	HealthOK   bool             `json:"health_ok"`
+	Load       float64          `json:"load,omitempty"`
+	MemPct     float64          `json:"mem_pct,omitempty"`
+	Sessions   ProviderSessions `json:"sessions,omitempty"`
+	Lease      *ProviderLease   `json:"lease,omitempty"`
+	Balance    *ProviderBalance `json:"balance,omitempty"`
+	Region     string           `json:"region,omitempty"`
+	Size       string           `json:"size,omitempty"`
+	InstanceID string           `json:"instance_id,omitempty"`
+	Priority   int              `json:"priority,omitempty"`
 }
 
 // ProviderEvent 是契约里 events[] 的一项（生命周期事件）。
@@ -465,12 +456,6 @@ func cloneProviderStatuses(in []ProviderStatus) []ProviderStatus {
 				bl := *b.Balance
 				nb.Balance = &bl
 			}
-			for _, p := range []**int64{&nb.MemTotalMB, &nb.MemAvailMB, &nb.CapturedAtMS, &nb.ACPSessions} {
-				if *p != nil {
-					v := **p
-					*p = &v
-				}
-			}
 			cp.Backends[j] = nb
 		}
 		cp.Events = append([]ProviderEvent(nil), st.Events...)
@@ -515,7 +500,7 @@ func providerCards(statuses []ProviderStatus, priorityByName map[string]int, now
 				Region:             b.Region,
 				Size:               b.Size,
 				InstanceID:         b.InstanceID,
-				Telemetry:          providerTelemetryView(b.Name, st.UpdatedAt, b.Load, b.MemPct, b.MemTotalMB, b.MemAvailMB, b.CapturedAtMS, b.ACPSessions, now),
+				Telemetry:          providerTelemetryView(b.Name, st.UpdatedAt, b.Load, b.MemPct, now),
 			}
 			switch b.State {
 			case "healthy":
