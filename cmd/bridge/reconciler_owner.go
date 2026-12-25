@@ -80,7 +80,10 @@ type reconcilerOwnerFlags struct {
 	materializeTasks  bool
 	materializeCanary bool
 	materializeGuard  bool
-	materializeFourFail bool
+	materializeStreak bool
+	streakEpochMS     int64
+	materializeSupply bool
+	spawnGuardAgents  int
 
 	scheduleMode         string
 	scheduleProject      string
@@ -127,7 +130,12 @@ func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags)
 	fs.BoolVar(&f.materializeCanary, "materialize-spawn-canary", envBool("BRIDGE_OWNER_SPAWN_CANARY", true), "materialize spawn canary probe rows (env BRIDGE_OWNER_SPAWN_CANARY)")
 	// Default ON: owner is the single spawn-guard writer.
 	fs.BoolVar(&f.materializeGuard, "materialize-spawn-guard", envBool("BRIDGE_OWNER_SPAWN_GUARD", true), "materialize spawn true-row guard rows (env BRIDGE_OWNER_SPAWN_GUARD)")
-	fs.BoolVar(&f.materializeFourFail, "materialize-four-fail", envBool("BRIDGE_OWNER_FOURFAIL", true), "materialize four-fail verdict rows (env BRIDGE_OWNER_FOURFAIL)")
+	// Default ON: owner is the single spawn-streak writer; epoch is
+	// injected by the deploy/enable claim (flag or env), unset=UNKNOWN.
+	fs.BoolVar(&f.materializeStreak, "materialize-spawn-streak", envBool("BRIDGE_OWNER_SPAWN_STREAK", true), "materialize spawn streak rows (env BRIDGE_OWNER_SPAWN_STREAK)")
+	fs.BoolVar(&f.materializeSupply, "materialize-spawn-supply", envBool("BRIDGE_OWNER_SPAWN_SUPPLY", true), "materialize spawn supply probe rows (env BRIDGE_OWNER_SPAWN_SUPPLY; agents/frames via BRIDGE_SPAWN_SUPPLY_AGENTS/FRAMES)")
+	fs.Int64Var(&f.streakEpochMS, "spawn-streak-epoch-ms", envInt64("BRIDGE_SPAWN_STREAK_EPOCH_MS", 0), "streak epoch ms from deploy/enable claim (env BRIDGE_SPAWN_STREAK_EPOCH_MS or BRIDGE_SPAWN_STREAK_EPOCH RFC3339)")
+	fs.IntVar(&f.spawnGuardAgents, "spawn-guard-agents", -1, "live executor agents for fake true-row intercept; -1 unknown/env BRIDGE_SPAWN_GUARD_AGENTS")
 	// lane_queue scheduling is default-off: off -> shadow -> single -> full.
 	// The kill switch forces off regardless of the mode flag.
 	fs.StringVar(&f.scheduleMode, "schedule-mode", envString("BRIDGE_OWNER_SCHEDULE", "off"), "lane_queue schedule stage: off|shadow|single|full (env BRIDGE_OWNER_SCHEDULE)")
@@ -302,11 +310,6 @@ func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerT
 	}
 	defer db.Close()
 	col := &dynconc.Collector{DB: db, PlanPath: f.plan, LedgerPath: f.dispatchLedger}
-	closeApplier, err := dynconcWireApplier(ctx, db, col, f.legacyDB)
-	if err != nil {
-		return sum, fmt.Errorf("dynconc applier: %w", err)
-	}
-	defer closeApplier()
 	dec, _, _, err := dynconc.RunTick(ctx, db, col)
 	if err != nil {
 		return sum, fmt.Errorf("dynconc tick: %w", err)
@@ -342,7 +345,10 @@ func runOwnerReconcile(ctx context.Context, f reconcilerOwnerFlags) (lanelledger
 		MaterializeTasks:         f.materializeTasks,
 		MaterializeSpawnCanary:   f.materializeCanary,
 		MaterializeSpawnGuard:    f.materializeGuard,
-		MaterializeFourFail:     f.materializeFourFail,
+		MaterializeSpawnStreak:   f.materializeStreak,
+		MaterializeSpawnSupply:   f.materializeSupply,
+		SpawnStreakEpochMS:       f.streakEpochMS,
+		SpawnGuardAgents:         spawnGuardAgentsPtr(f.spawnGuardAgents),
 	}
 	if mode, merr := lanelledger.NormalizeScheduleMode(f.scheduleMode); merr == nil && mode != lanelledger.ScheduleOff {
 		shadowLedger := f.scheduleShadowLedger
@@ -446,4 +452,11 @@ func printOwnerStatus(f *reconcilerOwnerFlags, out map[string]any) {
 		f.db, out["status"], counts["lanes"], counts["lane_events"], counts["lane_queue"], counts["lane_bindings"],
 		counts["dynconc_ticks"], counts["dynconc_state"], counts["dynconc_metrics"], counts["changes"], counts["trains"], counts["train_changes"], counts["pipeline_events"], counts["tasks"], counts["task_events"],
 		out["latest_tick"], out["fresh"], out["age"], f.maxAge)
+}
+
+func spawnGuardAgentsPtr(n int) *int {
+	if n < 0 {
+		return nil
+	}
+	return &n
 }
