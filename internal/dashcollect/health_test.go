@@ -122,3 +122,51 @@ func writeBackendsFixture(t *testing.T) string {
 	]}`)
 	return path
 }
+
+// dash21-health-row: legacy suppresses kind=colab config cards (incl. the
+// historical "colab" single card) when lease/provider cards exist
+// (dash.go suppressed). Collector must mirror that scope or the suppressed
+// row inflates DB total by 1 and, having no provider backend of that name,
+// stays health unknown forever. A config row of a leased kind absent from
+// a FRESH provider roster is offline (roster absence is a health fact),
+// not unknown; absent from a stale/missing roster stays unknown.
+func TestApplyComponentHealthColabSuppressedAndRosterAbsentOffline(t *testing.T) {
+	dir := t.TempDir()
+	now := int64(1700000100)
+	writeFile(t, filepath.Join(dir, "colab.json"), `{"provider":"colab","kind":"leased","updated_at":1700000090,"backends":[
+		{"name":"colab-a","state":"offline","health_ok":false}
+	]}`)
+	writeFile(t, filepath.Join(dir, "kaggle.json"), `{"provider":"kaggle","kind":"leased","updated_at":1700000090,"backends":[
+		{"name":"kaggle-a","state":"offline","health_ok":false}
+	]}`)
+	bpath := filepath.Join(t.TempDir(), "backends.json")
+	writeFile(t, bpath, `{"backends":[
+		{"name":"colab","url":"http://127.0.0.1:19000","kind":"colab","session":true},
+		{"name":"colab-a","url":"http://127.0.0.1:19001","kind":"colab","session":true},
+		{"name":"kaggle-a","url":"http://127.0.0.1:19002","kind":"kaggle","session":true},
+		{"name":"kaggle-gone","url":"http://127.0.0.1:19003","kind":"kaggle","session":true},
+		{"name":"local-a","local":true,"session":true}
+	]}`)
+	present, comps, err := ReadComponents(bpath, now*1000)
+	if err != nil || !present {
+		t.Fatalf("present=%v err=%v", present, err)
+	}
+	got := ApplyComponentHealth(comps, []string{dir}, now*1000)
+	byName := map[string]string{}
+	for _, c := range got {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(c.MetadataJSON), &meta); err != nil {
+			t.Fatal(err)
+		}
+		byName[c.Name] = meta["health_state"].(string)
+	}
+	if _, ok := byName["colab"]; ok {
+		t.Fatalf("suppressed colab config row must not be collected when provider roster non-empty: %v", byName)
+	}
+	if byName["kaggle-gone"] != "offline" {
+		t.Fatalf("kaggle-gone absent from fresh roster health=%q want offline: %v", byName["kaggle-gone"], byName)
+	}
+	if byName["local-a"] != "unknown" {
+		t.Fatalf("local-a health=%q want unknown (no resident source)", byName["local-a"])
+	}
+}
