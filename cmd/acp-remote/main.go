@@ -2191,20 +2191,19 @@ type acpRunner struct {
 	// requeueWanted 由 runTargets 在「所有远端都没绑定成功」时置位：
 	// 延迟绑定模式下这意味着会话还没在任何租约上跑过，可以回到排队态。
 	requeueWanted bool
-	// credDeployWindowExhausted 是类型化的部署窗终局状态（见
-	// cred_deploy_hold.go）：仅 hold 因 deadline 到期且到期时 cred 面仍
-	// 不可用才置位；hold 恢复/ctx 取消/新一轮 awaitAdmission 都清除，
-	// 不跨轮次粘性。queueExhausted 据此分型，禁止字符串匹配 rejected。
-	credDeployWindowExhausted bool
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
-	writeMu          sync.Mutex
-	promptMu         sync.Mutex
-	pendingPrompt    json.RawMessage
-	pendingPromptSID string
+	credDeployWindowExhausted bool
+	spawnTargets              []preflight.Target
+	pendingTransientAlts      []preflight.Target
+	transientExpandFn         func(tried []preflight.Target) []preflight.Target
+	writeMu                   sync.Mutex
+	promptMu                  sync.Mutex
+	pendingPrompt             json.RawMessage
+	pendingPromptSID          string
 
 	// —— ROOTFIX-L5R5-ITEM4：冷启动分级预算 ——
 	// cold 非空表示本次派发有可准入租约、按「冷启动预算 + 就绪 deadline」
@@ -3459,8 +3458,21 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	var precheckDefects []*spawnCandidateDefect
 	precheckPassed := false
 	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
-	for i := 0; i < len(targets); i++ {
+	for i := 0; ; i++ {
+		if len(r.pendingTransientAlts) > 0 {
+			targets = append(targets, r.pendingTransientAlts...)
+			r.pendingTransientAlts = nil
+		}
+		if i >= len(targets) {
+			break
+		}
+		r.spawnTargets = targets
 		target := targets[i]
+		if skip, reason := poisonCandidateSkip(targets, i, time.Now()); skip {
+			r.logf("POISON-CANDIDATE-SKIP trace=%s %s next=%s", r.cfg.trace, reason, targets[i+1].Backend.Name)
+			r.decisionf("spawn", "next", "poison_candidate_skip", "backend=%s reason=%s next=%s", target.Backend.Name, reason, targets[i+1].Backend.Name)
+			continue
+		}
 		// Budget-exhausted/canceled run must not select another candidate:
 		// classify as queue/spawn_budget_exhausted instead of continuing.
 		if cause := r.spawnBudgetCause(); cause != nil {
@@ -4670,6 +4682,7 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	}
 	gateRemote := src.Remote
 	instanceID = strings.TrimSpace(instanceID)
+	r.maybeProvisionWorkspaces(ctx, c, backend, instanceID, gateRemote)
 	now := time.Now()
 	expiredReprobe := false
 	if st := r.colabState(); st != nil {
@@ -5931,4 +5944,46 @@ func envValue(pairs []string, key string) string {
 		}
 	}
 	return val
+}
+
+// sessionGitHashOnlyMaxAge bounds how long a hash-only session-git summary
+// may stand in for a full snapshot capture; older summaries force recapture.
+const sessionGitHashOnlyMaxAge = 24 * time.Hour
+
+// hashOnlySummary is the compact hash-only view of a git snapshot.
+type hashOnlySummary struct {
+	Trace string
+	Repos int
+	Hash  string
+	At    time.Time
+}
+
+func summarizeHashOnly(trace string, snap *gitSnapshot, at time.Time) hashOnlySummary {
+	h := hashOnlySummary{Trace: trace, At: at}
+	if snap != nil {
+		h.Repos = len(snap.Repos)
+		if _, sum, err := canonicalSnapshotPayload(snap); err == nil {
+			h.Hash = sum
+		}
+	}
+	return h
+}
+
+func (h hashOnlySummary) fresh(now time.Time) bool {
+	return h.Hash != "" && !h.At.IsZero() && now.Sub(h.At) <= sessionGitHashOnlyMaxAge
+}
+
+// captureRemoteGitSnapshotPrev captures a snapshot and returns it with the
+// previous hash-only summary (zero when none/stale), so callers can skip
+// rewriting an unchanged snapshot.
+func captureRemoteGitSnapshotPrev(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time, prev hashOnlySummary) (*gitSnapshot, hashOnlySummary, error) {
+	snap, err := captureRemoteGitSnapshot(ctx, ex, trace, sid, explicit, sessionStart)
+	if err != nil {
+		return nil, prev, err
+	}
+	next := summarizeHashOnly(trace, snap, time.Now())
+	if prev.fresh(time.Now()) && prev.Hash == next.Hash {
+		return snap, prev, nil
+	}
+	return snap, next, nil
 }
