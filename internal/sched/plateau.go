@@ -55,7 +55,7 @@ const (
 // PlateauPolicy 是 sched.json 的 plateau 段。
 type PlateauPolicy struct {
 	// Enabled 默认 true；置 false 退回旧口径（只按 adapter_cost_mb 估算）。
-	Enabled *bool `json:"enabled"`
+	Enabled *bool `json:"enabled,omitempty"`
 	// P：平台期成本（MB）。
 	PlateauCostMB int64 `json:"plateau_cost_mb"`
 	// W：平台期窗口（秒），年龄 < W 才按 P 计。
@@ -742,7 +742,7 @@ func (l *AdmissionLedger) recordFailOpen(reason string, now time.Time) {
 
 // AdmissionStatus 是 sched status 的账本视图。
 type AdmissionStatus struct {
-	Enabled bool `json:"enabled"`
+	Enabled bool `json:"enabled,omitempty"`
 	// Adapters 是全部 adapter 类进程（含 shim）；NodeAdapters 只含非 shim
 	// 的 node adapter，保留旧口径给名额/兼容消费方。
 	Adapters           int     `json:"adapters"`
