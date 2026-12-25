@@ -1371,6 +1371,17 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 		}
 
+		// /work 隔离区保留判定件：单一机器可判结论落日志，lost_risk 另发事件。
+		isoVerdict := judgeWorkIsolation(isoHarvest, &isoRes)
+		if isoVerdict.Verdict != "none" {
+			r.logf("MIGRATE-PRESERVE-ISO-VERDICT trace=%s to=%s verdict=%s reasons=%s",
+				r.cfg.trace, tgtName, isoVerdict.Verdict, strings.Join(isoVerdict.Reasons, ";"))
+			if isoVerdict.Verdict == "lost_risk" {
+				r.migrateEvent("preserve-isolation-lost-risk", curName, tgtName, time.Since(step),
+					strings.Join(isoVerdict.Reasons, ";"), true)
+			}
+		}
+
 		// 同一租约上的加载重试循环（FI-FIX-20261206 缺陷 1）：一次 session/load
 		// 的 i/o timeout 只是目标端瞬时卡顿，不直接等于「这条租约作废」。
 		// 退避重试 + 等该租约冷却解冻，都不消耗「最多 N 条租约」的名额。
