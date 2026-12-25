@@ -37,7 +37,7 @@ main:
       # 降 cpus 8->2 省 75% 核时但墙钟变长，是否降核与绑预算二选一/并行待裁决。
       # 发车检查须含：组织用量管理构建-CPU 已用/上限 + 本班预估核时。
       runner:
-        cpus: 8
+        cpus: 2
       # CNB 官方：非新建分支的 push 支持 ifModify（对比 before/after）。
       # 影响镜像的路径 + 纯文档提交（docs/reports，避免文档变更静默跳过 main 验证）；
       # .cnb.yml 自身变更需触发以验证流水线改动。
@@ -127,6 +127,8 @@ main:
     # 普通 cmd/internal 变更不再连带跑 Windows 构建/vet。完整重跑仍可用 $ 下的
     # web_trigger_windows_exe_build / api_trigger_windows_exe_build 手动触发。
     - name: windows-exe-main-push
+      runner:
+        cpus: 2
       ifModify:
         - "cmd/bridge/defaults_windows.go"
         - "internal/credtools/watchlock_windows.go"
@@ -186,6 +188,8 @@ main:
 
   pull_request:
     - name: docker-images-pr-build-only
+      runner:
+        cpus: 2
       imports:
         - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
       ifModify:
@@ -254,6 +258,8 @@ main:
             fi
             echo "[$(ts)] stage=pr-docker end status=OK"
     - name: go-test-pr
+      runner:
+        cpus: 2
       docker:
         image: golang:1.27
         volumes:
@@ -281,6 +287,8 @@ main:
 "v*":
   tag_push:
     - name: docker-images-tag-push
+      runner:
+        cpus: 4
       imports:
         - https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
       services:
