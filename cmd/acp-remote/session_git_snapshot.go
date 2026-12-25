@@ -964,7 +964,7 @@ type snapshotWriteStats struct {
 	LegacyWriteBytes    int64
 	ProjectedWriteBytes int64
 	DedupHit            bool
-	BlobRefs            int64
+	BlobRefs int
 	BlobBytes           int64
 	ShadowLine          string
 	Fallback            string
