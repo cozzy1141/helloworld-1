@@ -250,6 +250,10 @@ type EnqueueRequest struct {
 	// references count as complete and cycles are rejected at enqueue.
 	TaskClass string
 	DependsOn []string
+	// Repo+Branch derive the supply idempotency key when DispatchID is
+	// empty (sha1(repo+branch), see DeriveSupplyDispatchID). Not stored.
+	Repo   string
+	Branch string
 }
 
 // EnqueueResult returns the ticket plus idempotency/backpressure metadata.
@@ -333,10 +337,6 @@ func sqliteDSN(path string, readOnly bool) string {
 		// A receiver may launch after a commit. Losing that commit on host
 		// failure could reopen the latch, so require durable WAL commits.
 		q.Add("_pragma", "synchronous(FULL)")
-		// Cap WAL file growth at 32MiB; checkpoint every 1000 pages
-		// (storage-db-backup 20261224, no reliance on retention).
-		q.Add("_pragma", "journal_size_limit(33554432)")
-		q.Add("_pragma", "wal_autocheckpoint(1000)")
 		q.Add("_pragma", "foreign_keys(1)")
 		q.Set("_txlock", "immediate")
 	}
@@ -1003,6 +1003,9 @@ func (s *Store) Enqueue(ctx context.Context, req EnqueueRequest) (EnqueueResult,
 	// Normalize before validation so the stored identifiers are exactly the
 	// ones the uniqueness/idempotency checks and dispatch headers use.
 	req.DispatchID = strings.TrimSpace(req.DispatchID)
+	if req.DispatchID == "" && strings.TrimSpace(req.Repo) != "" && strings.TrimSpace(req.Branch) != "" {
+		req.DispatchID = DeriveSupplyDispatchID(req.Repo, req.Branch)
+	}
 	req.AgentType = strings.TrimSpace(req.AgentType)
 	req.WorkingDir = strings.TrimSpace(req.WorkingDir)
 	req.PromptRef = strings.TrimSpace(req.PromptRef)

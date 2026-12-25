@@ -91,6 +91,7 @@ func cmdLaneq(args []string) {
 	requestedBackend := fs.String("backend", "", "enqueue: 指定后端（可选）")
 	ttl := fs.Duration("ttl", lanequeue.DefaultTTL, "enqueue: 票据存活时间")
 	deadline := fs.String("deadline", "", "enqueue: 绝对截止时间 RFC3339（优先于 -ttl）")
+	batchFile := fs.String("batch-file", "", "enqueue-batch: JSONL 供给文件（空=stdin）")
 	taskClass := fs.String("task-class", "", "enqueue: 任务类别（如 backtest.check/gate/post；一期透传元数据）")
 	var mergeSources csvFlag
 	fs.Var(&mergeSources, "merge-source", "enqueue: merge 源支（可重复/逗号分隔）；派发前 ls-remote 核存在，不存在则不派发并记账（本地存在则判定 unpushed）")
@@ -167,6 +168,8 @@ func cmdLaneq(args []string) {
 		laneqEnqueue(rest, *dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *unifiedDB, *agentType, *envTier, *laneID, *workingDir,
 			*prompt, *promptFile, *promptRef, *dispatchID, *model, *priority, *estMB,
 			*requestedBackend, *ttl, *deadline, *taskClass, dependsOn, mergeSources, *mergeSourceRemote, *mergeSourceRecord, *jsonOut)
+	case "enqueue-batch":
+		laneqEnqueueBatch(*batchFile, *dbPath, *ledgerPath, *maxDepth, *maxBacktestDepth, *unifiedDB)
 	case "list":
 		laneqList(rest, *dbPath, *ledgerPath, *maxDepth, *unifiedDB, *state, *limit, *jsonOut)
 	case "cancel":
@@ -405,6 +408,12 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth, maxBacktes
 			}
 			os.Exit(branchcleanup.ExitBlocked)
 		}
+	}
+	// Traffic-SLO dispatch gate (§1.2 批四): rate alert open +
+	// BRIDGE_TRAFFIC_SLO_GATE=on refuses new dispatch before any
+	// ticket exists; gate off records a would-block true row only.
+	if gerr := checkTrafficSLOGate(ctx, unifiedDB, dispatchID); gerr != nil {
+		os.Exit(trafficSLOGateExit(gerr, jsonOut))
 	}
 	// dependsOnFlag already split/trimmed the repeatable -depends-on flag;
 	// store-level normalizeDependsOn dedups and validates each reference.
