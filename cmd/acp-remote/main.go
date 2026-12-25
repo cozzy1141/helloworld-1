@@ -4834,13 +4834,24 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	skipped, err := r.repairCheckout(ctx, c, src)
 	if err != nil {
 		r.decisionf("checkout", "fail", "sync_failed", "backend=%s path=%s stage=repair err=%v", backend, gateRemote, err)
+		// Repair itself failed (manifest/push): quarantine + switch
+		// candidate like every other gate failure. Returning the raw
+		// error made the caller treat it as terminal (it only switches
+		// on errCheckoutQuarantined) and left no quarantine record.
+		reason = "checkout repair 失败: " + err.Error()
 		if expiredReprobe {
 			// 到期 repair 本身失败也必须续隔离退避，否则记录保持过期、
-			// 每次放置都重复 repair；证据带 repair 错误，仍返原 err。
-			r.renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote,
-				fmt.Sprintf("checkout repair 失败: %v", err))
+			// 每次放置都重复 repair；证据带 repair 错误。
+			r.renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote, reason)
+		} else if st := r.colabState(); st != nil && sched.ValidCheckoutQuarantinePath(gateRemote) {
+			if qerr := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); qerr != nil {
+				r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v", r.cfg.trace, backend, qerr)
+			}
 		}
-		return err
+		r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s stage=repair reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s stage=repair reason=%s（repair 失败，隔离换候选）",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 	}
 	if skipped {
 		// 本地同步源不可用作权威修复源，但远端探测已确定性证实 checkout
