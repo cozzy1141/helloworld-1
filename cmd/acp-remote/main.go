@@ -3961,6 +3961,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// JSON-RPC 错误（不是沉默 60s 的空壳），这里只做记账与快速回收：
 		// 交还在途预留、按 coldstart_timeout 结束，不再换端/本地回退。
 		if r.cold != nil && r.cold.timedOut() {
+			if markSessionTerminalBreaker(target, res, true, r.cold.initSeenObserved()) {
+				r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s code=coldstart_no_progress reason=%s", r.cfg.trace, b.Name, res.Reason)
+			}
 			r.revokeDispatchCred("coldstart-timeout", false)
 			msg := r.cold.timeoutMessage()
 			r.inflight.releaseAll()
@@ -5175,6 +5178,15 @@ func (r *acpRunner) finishSettledMigrationSkip(target preflight.Target, c *clien
 
 func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
 	b := targets[i].Backend
+	// G2: session-stage no-progress terminal marks the short spawn breaker
+	// so this backend is skipped next spawn instead of re-selected poison.
+	// Operator cancel (ctx done) never marks.
+	if r.ctx == nil || r.ctx.Err() == nil {
+		coldTO := r.cold != nil && r.cold.timedOut()
+		if markSessionTerminalBreaker(targets[i], res, coldTO, r.cold.initSeenObserved()) {
+			r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s code=%s reason=%s", r.cfg.trace, b.Name, sessionTerminalBreakerCode(res, coldTO, r.cold.initSeenObserved()), res.Reason)
+		}
+	}
 	healthName := migrationTargetName(targets[i])
 	instanceID := targetInstanceID(targets[i])
 	if cause := r.spawnBudgetCause(); cause != nil && !(res.Exited && res.Code == 0) {

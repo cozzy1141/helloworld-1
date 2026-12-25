@@ -14,6 +14,7 @@ import (
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/sessionclient"
 )
 
 // spawnBreakerTTL is the short breaker for backend-local transient spawn
@@ -585,4 +586,45 @@ func poisonCandidateSkip(targets []preflight.Target, i int, now time.Time) (bool
 			name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason)
 	}
 	return false, ""
+}
+
+// sessionTerminalBreakerCode classifies session-stage terminal outcomes that
+// prove the candidate is poison: it produced no progress at all. Exit
+// non-zero WITH output (Fallback=false) is a task failure, not backend
+// poison, and must not burn the breaker; migratable transport death is
+// charged by migration health, not here; cred rejection has its own path.
+func sessionTerminalBreakerCode(res sessionclient.Result, coldTimedOut, initSeen bool) string {
+	if res.Migratable || res.ErrorCode == "cred_spawn_rejected" {
+		return ""
+	}
+	if coldTimedOut && !initSeen {
+		return "coldstart_no_progress"
+	}
+	if res.Exited {
+		if res.Code != 0 && res.Fallback {
+			return "session_exit_no_progress"
+		}
+		return ""
+	}
+	if res.NeverConnected || res.Fallback {
+		return "session_no_progress"
+	}
+	return ""
+}
+
+// markSessionTerminalBreaker opens the short spawn breaker for a no-progress
+// session terminal so the next spawn (and poisonCandidateSkip in this run)
+// switches candidate instead of re-selecting the poison backend. Returns
+// whether a breaker was marked.
+func markSessionTerminalBreaker(target preflight.Target, res sessionclient.Result, coldTimedOut, initSeen bool) bool {
+	code := sessionTerminalBreakerCode(res, coldTimedOut, initSeen)
+	if code == "" {
+		return false
+	}
+	reason := res.Reason
+	if reason == "" {
+		reason = code
+	}
+	_, err := markSpawnBreaker(target, code, errors.New(reason))
+	return err == nil
 }
