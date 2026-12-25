@@ -258,6 +258,16 @@ type AdmissionLedger struct {
 	lastCalAt     time.Time
 	calSuppressed int
 	calSummary    bool
+	// 上次完整校准日志时的计数锚点：计数只与锚点比容差（迟滞），
+	// 不进键、不与固定档位边界比，避免 churn/边界抖动每窗口刷屏。
+	lastCalAdapters int
+	lastCalShims    int
+	lastCalPlateauN int
+	lastCalFallback int
+	// calFallbackZeroStreak 是锚点 fallback>0 时连续 fallback=0 的
+	// 校准窗口数：0↔1 抖动时每逢 >0 清零、永不达阈；持续恢复
+	// 达 calibrateFallbackRecoveryWindows 才打恢复完整日志并重置锚点。
+	calFallbackZeroStreak int
 
 	// fail-open 记账：每次因缺失/故障放行都累加计数并保留原因与时间，
 	// 供 Status 展示与日志检索；不是静默放行。
@@ -482,20 +492,103 @@ const calibrateLedgerBucketMB int64 = 64
 
 // calibrateLogKey 是“同一状态”的判定键：只取稳定语义字段，不含
 // mem_available_mb/at 这类每轮都会变的数值，否则抑制永远不生效。
+// adapter/shim/plateau 精确计数与 fallback 精确数也不进键：session
+// 启停 churn 时它们每校准窗口 ±小量抖动，进键即每窗口一条 INFO 刷屏
+// （且固定分桶会在 19↔20 这类边界抖动时同样刷屏）。计数改走
+// calibrateCountsWithinChurn 的锚点容差；fallback 的“有无”也不进键：
+// 单个 adapter 的 RSS 采样时有时无时 fallback 0↔1 每窗口翻布尔，
+// 进键即每窗口一条（Info/Warn 交替）刷屏。fallback 改走
+// calibrateFallbackWithinChurn 的锚点容差+恢复去抖，精确值仍在
+// 日志字段（sample_failures）里，Warn 级别由 logCalibrateFields
+// 按当轮 fallback 决定，不随键一起丢。
 func (l *AdmissionLedger) calibrateLogKey(usage LocalUsage, s LedgerSnapshot) string {
 	sourceStatus, sourceErr := adapterSourceStatus(usage)
 	memStatus, memErr := memSourceStatus(usage)
-	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%d|%d|%d|%d|%d",
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%d",
 		sourceStatus, sourceErr, memStatus, memErr, l.sampleErr, usage.ScanFilter,
-		s.Adapters, s.Shims, s.PlateauN, s.TotalMB/calibrateLedgerBucketMB, s.Fallback,
+		s.TotalMB/calibrateLedgerBucketMB,
 		int(l.Policy.calibrateEvery().Seconds()))
+}
+
+// calibrateCountsWithinChurn 判定计数相对上次完整日志锚点是否只是
+// churn 抖动：容差取 ±4 与锚点 25% 的较大者。缓慢漂移会累积越过
+// 容差后重新打一条并重置锚点，量级变化（如 10→20）不被吞。
+func calibrateCountWithinChurn(cur, anchor int) bool {
+	tol := anchor / 4
+	if tol < 4 {
+		tol = 4
+	}
+	diff := cur - anchor
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= tol
+}
+
+func (l *AdmissionLedger) calibrateCountsWithinChurn(s LedgerSnapshot) bool {
+	return calibrateCountWithinChurn(s.Adapters, l.lastCalAdapters) &&
+		calibrateCountWithinChurn(s.Shims, l.lastCalShims) &&
+		calibrateCountWithinChurn(s.PlateauN, l.lastCalPlateauN)
+}
+
+// calibrateFallbackRecoveryWindows 是 fallback 持续恢复（连续 =0）
+// 多少个校准窗口才打恢复完整日志。取 3：0↔1 交替抖动时连续 0
+// 至多 1 窗、永不触发；真恢复至多延迟 2 窗（默认 30s）可见，
+// 期间汇总行已带 sample_failures 精确值，不是静音。
+const calibrateFallbackRecoveryWindows = 3
+
+// calibrateFallbackWithinChurn 判定 fallback 相对上次完整日志锚点
+// 是否只是微抖（true=可抑制）。与计数容差不同，fallback 带
+// Warn 语义，非对称处理：
+//   - 真出现（锚点 0 → >0）永不抑制：首条 Warn 立即打，锚点随之
+//     变 >0，之后的 0↔1 抖动都在锚点容差内被抑制——同一 episode
+//     只 Warn 一次，持续 fallback 不丢可见性；
+//   - 量级变化（|cur−锚点| > max(1, 锚点/4)，如 1→6、6→0）不抑制；
+//     缓慢漂移与锚点比而非与上窗比，累积越容差即打并重置锚点；
+//   - 恢复（锚点 >0 → 0 且在容差内，即锚点=1）去抖：连续
+//     calibrateFallbackRecoveryWindows 窗 =0 才打恢复日志，
+//     抖动中途任一窗 >0 清零计数。恢复打完锚点回 0，下一次
+//     出现又是真出现、立即 Warn。
+//
+// 副作用：更新 calFallbackZeroStreak，调用方打完整日志时须清零
+// 并把锚点更新为当轮值。
+func (l *AdmissionLedger) calibrateFallbackWithinChurn(cur int) bool {
+	anchor := l.lastCalFallback
+	tol := anchor / 4
+	if tol < 1 {
+		tol = 1
+	}
+	diff := cur - anchor
+	if diff < 0 {
+		diff = -diff
+	}
+	if cur > 0 {
+		l.calFallbackZeroStreak = 0
+		if anchor == 0 {
+			return false // 真出现：Warn 首条不能吞
+		}
+		return diff <= tol
+	}
+	// cur == 0
+	if anchor == 0 {
+		l.calFallbackZeroStreak = 0
+		return true
+	}
+	if diff > tol {
+		l.calFallbackZeroStreak = 0
+		return false // 大幅回落（如 6→0）立即打恢复
+	}
+	l.calFallbackZeroStreak++
+	return l.calFallbackZeroStreak < calibrateFallbackRecoveryWindows
 }
 
 func (l *AdmissionLedger) logCalibrate(now time.Time, usage LocalUsage) {
 	s := l.snapshotLocked(now, true)
 	sourceStatus, _ := adapterSourceStatus(usage)
 	key := l.calibrateLogKey(usage, s)
-	if key == l.lastCalKey {
+	// fallback 判定有 streak 副作用，每校准窗恰好调一次。
+	fallbackChurn := l.calibrateFallbackWithinChurn(s.Fallback)
+	if key == l.lastCalKey && l.calibrateCountsWithinChurn(s) && fallbackChurn {
 		l.calSuppressed++
 		if !l.calSummary && now.Sub(l.lastCalAt) >= l.Policy.calibrateEvery() {
 			l.calSummary = true
@@ -505,6 +598,9 @@ func (l *AdmissionLedger) logCalibrate(now time.Time, usage LocalUsage) {
 	}
 	suppressed := l.calSuppressed
 	l.lastCalKey = key
+	l.lastCalAdapters, l.lastCalShims, l.lastCalPlateauN = s.Adapters, s.Shims, s.PlateauN
+	l.lastCalFallback = s.Fallback
+	l.calFallbackZeroStreak = 0
 	l.lastCalAt = now
 	l.calSuppressed = 0
 	l.calSummary = false
