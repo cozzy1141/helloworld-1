@@ -1,7 +1,7 @@
 # bridge Docker images -> GHCR
 #
 # Builds the targets of deploy/docker/Dockerfile (relay, executor, lane, control)
-# and pushes them to ghcr.io/stickland1101/*.
+# and pushes them to ghcr.io/<repository_owner>/*.
 #
 # The `lane` target (executor + cred-lease + cred-git-helper) is built on every
 # run but deliberately NOT pushed while the credential-plane cutover is still
@@ -68,7 +68,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/stickland1101/bridge-${{ matrix.target }}
+          images: ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=,format=short
