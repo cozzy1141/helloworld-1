@@ -1014,10 +1014,6 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	}
 	terminalBackoffs := 0
 	allowExpiredOnce := false
-	// SPAWN-PARKED: parkEntered 在 enterSuspend 首次成功时置位且永不清除
-	// (suspendActive 会被 tryTerminalResume 清掉, 不能用它判 PARKED)。
-	parkEntered := false
-	var parkEnteredAt time.Time
 	// enterSuspend 在尝试预算耗尽 / 无可替代 / 瞬时探针耗尽时进入有界挂起：
 	// 把 deadline 固定放宽到 start+suspendCap（单一墙钟锚点，不按 now 滚动
 	// 重置），重置本轮租约名额以便租约恢复后继续接棒。只对可恢复（transient）
@@ -1052,10 +1048,6 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			releaseSuspend = registerNoAltSuspend(r.cfg.trace, why)
 			suspendRegistered = true
 			lastHB = now
-		}
-		if !parkEntered {
-			parkEntered = true
-			parkEnteredAt = now
 		}
 		return true
 	}
@@ -1371,17 +1363,6 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			}
 		}
 
-		// /work 隔离区保留判定件：单一机器可判结论落日志，lost_risk 另发事件。
-		isoVerdict := judgeWorkIsolation(isoHarvest, &isoRes)
-		if isoVerdict.Verdict != "none" {
-			r.logf("MIGRATE-PRESERVE-ISO-VERDICT trace=%s to=%s verdict=%s reasons=%s",
-				r.cfg.trace, tgtName, isoVerdict.Verdict, strings.Join(isoVerdict.Reasons, ";"))
-			if isoVerdict.Verdict == "lost_risk" {
-				r.migrateEvent("preserve-isolation-lost-risk", curName, tgtName, time.Since(step),
-					strings.Join(isoVerdict.Reasons, ";"), true)
-			}
-		}
-
 		// 同一租约上的加载重试循环（FI-FIX-20261206 缺陷 1）：一次 session/load
 		// 的 i/o timeout 只是目标端瞬时卡顿，不直接等于「这条租约作废」。
 		// 退避重试 + 等该租约冷却解冻，都不消耗「最多 N 条租约」的名额。
@@ -1592,17 +1573,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	r.decisionf("spawn", "fail", finalCode, "backend=%s recoverable=%v reason=%s", exhaustedTo, recoverable, reason)
 	r.surfaceFatalExhausted(code, curName, msg, recoverable)
 	if !recoverable {
-		// SPAWN-PARKED 到期门: 曾进 suspend + transient + 不可恢复 +
-		// ctx 未取消 (operator cancel 不复活) + suspend deadline 已到期
-		// -> PARKED 扩展 blocked 请求 successor; 否则原 blocked。
-		parked := parkEntered && transient && !recoverable &&
-			r.ctx.Err() == nil && !nowDone.Before(suspendDeadline)
-		if parked {
-			r.noteMigrationParked(code, reason, msg, parkEnteredAt, suspendDeadline, nowDone, start)
-		} else {
-			rq, class := migrationExhaustedRequeue(code, transient)
-			r.noteMigrationBlockedClassified(code, reason, msg, rq, class)
-		}
+		rq, class := migrationExhaustedRequeue(code, transient)
+		r.noteMigrationBlockedClassified(code, reason, msg, rq, class)
 	}
 	r.endTaskWithCode(1, msg, finalCode)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}
@@ -1749,7 +1721,7 @@ func (r *acpRunner) forcePushWorkspace(ctx context.Context, c *client.Client) er
 	}
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	_, transferred, err := r.pushWorkspaceWithModeManifest(sctx, c, "migration", r.cfg.localCwd, r.cfg.remoteCwd, max, local)
+	_, transferred, err := r.pushWorkspaceWithMode(sctx, c, "migration", r.cfg.localCwd, r.cfg.remoteCwd, max)
 	if err != nil {
 		return err
 	}
