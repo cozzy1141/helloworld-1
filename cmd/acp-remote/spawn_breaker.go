@@ -197,7 +197,9 @@ func deterministicSpawnBreakerCode(code string) bool {
 	case "checkout_not_ready", "agent_probe_failed", "mcp_tunnel_failed":
 		return true
 	}
-	return false
+	// G1 generic steps: breaker entries are only written for local/unknown
+	// scope, so filtering by code never burns a global-error candidate.
+	return genericStepCode(code)
 }
 
 // handleMCPTunnelFailure is the single failure path for MCP tunnel prepare

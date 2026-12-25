@@ -3614,7 +3614,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				target.Health, r.pathRules(), r.cfg.trace)
 			stepCancel()
 			if err != nil {
-				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
+				var s stepResult
+				targets, s = r.handleGenericStepFailure(target, err, "agent_config_invalid", targets, i, configStep)
+				if s.action != stepNext {
 					if s.action == stepRetry {
 						if i == len(targets)-1 {
 							i = -1
@@ -3763,7 +3765,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if piCredErr != nil {
 			r.revokeDispatchCred("pi-cred-ref-failed", false)
-			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, piCredErr, "pi_cred_ref_failed", targets, i, credRefreshStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3786,7 +3790,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if errCode, err := refreshCode, refreshErr; err != nil {
 			r.revokeDispatchCred("cred-refresh-failed", false)
-			if s := r.handleStepError(target, err, errCode, i, len(targets), credRefreshStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, err, errCode, targets, i, credRefreshStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3820,7 +3826,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				b.Name, target.Lease.ID, cerr)
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
-			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, cerr, "capability_unavailable", targets, i, capabilityStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3839,7 +3847,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
-			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, err, "env_upload_failed", targets, i, argvStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
