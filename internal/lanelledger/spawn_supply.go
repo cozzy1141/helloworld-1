@@ -24,6 +24,8 @@ type SupplyVerdict struct {
 	Flaps            int    `json:"flaps,omitempty"`
 	Pending          int    `json:"pending,omitempty"`
 	SustainedSeconds int64  `json:"sustained_seconds,omitempty"`
+	Known            bool   `json:"known"`
+	GeneratedAtMS    int64  `json:"generated_at_ms,omitempty"`
 }
 
 func (s SupplySnapshot) up() bool { return s.Known && s.Agents > 0 && s.Frames > 0 }
