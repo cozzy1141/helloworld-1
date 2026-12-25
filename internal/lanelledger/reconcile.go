@@ -90,6 +90,11 @@ type ReconcileOptions struct {
 	// reconcile-lanes/--watch never writes (no竞写 with the owner).
 	// Env BRIDGE_SPAWN_CANARY_PROBE=off remains the kill switch.
 	MaterializeSpawnCanary bool
+	MaterializeSpawnGuard bool
+	MaterializeSpawnStreak bool
+	SpawnStreakEpochMS int64
+	SpawnStreakTarget int
+	MaterializeFourFail bool
 }
 
 // SourceStatus is the freshness口径 of one reconciliation input. Available
@@ -162,6 +167,9 @@ type LaneReconcileResult struct {
 	// SpawnCanary is this pass's spawn health counts over the recent
 	// session window, persisted for keeper/main-session reads. Nil when
 	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
+	SpawnGuard *SpawnGuard `json:"spawn_guard,omitempty"`
+	SpawnStreak *StreakVerdict `json:"spawn_streak,omitempty"`
+	FourFail any `json:"four_fail,omitempty"`
 	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
 	Errors      []string          `json:"errors,omitempty"`
 }
@@ -351,6 +359,41 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 		res.SpawnCanary = &probe
 		if err := l.WriteSpawnCanary(ctx, probe); err != nil {
 			res.Errors = append(res.Errors, "spawn canary probe: "+err.Error())
+		}
+	}
+	var streakVerdict *StreakVerdict
+	if opts.MaterializeSpawnStreak && !spawnStreakDisabled() {
+		epochMS, epochSrc := ResolveStreakEpoch(opts.SpawnStreakEpochMS)
+		sv := JudgeZeroCancelledStreak(
+			spawnCanarySamplesFromRows(res.Rows, opts.Now.UnixMilli()),
+			epochMS, opts.SpawnStreakTarget)
+		sv.EpochSource = epochSrc
+		sv.GeneratedAtMS = opts.Now.UnixMilli()
+		streakVerdict = &sv
+		res.SpawnStreak = streakVerdict
+		if err := l.WriteSpawnStreak(ctx, sv); err != nil {
+			res.Errors = append(res.Errors, "spawn streak: "+err.Error())
+		}
+	}
+	if opts.MaterializeSpawnGuard && !spawnGuardDisabled() {
+		probe := SpawnCanaryProbe{Reason: "canary not materialized this pass", WindowN: opts.SpawnCanaryWindow}
+		if res.SpawnCanary != nil {
+			probe = *res.SpawnCanary
+		} else if latest, lerr := l.LatestSpawnCanary(ctx); lerr == nil {
+			probe = latest
+		}
+		succ, serr := l.successorCounts(ctx)
+		guard := ComputeSpawnGuard(probe, terminalZeroStreak(res.Rows, probe.WindowN), succ, opts.Now.UnixMilli())
+		if serr != nil {
+			guard.Verdict = "UNKNOWN"
+			guard.Reasons = append(guard.Reasons, "successor counts unavailable: "+serr.Error())
+		}
+		if streakVerdict != nil {
+			guard = ApplyStreakVerdict(guard, *streakVerdict)
+		}
+		res.SpawnGuard = &guard
+		if err := l.WriteSpawnGuard(ctx, guard); err != nil {
+			res.Errors = append(res.Errors, "spawn guard: "+err.Error())
 		}
 	}
 	if opts.MaterializeQueueBindings {
