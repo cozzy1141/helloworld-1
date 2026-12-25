@@ -26,7 +26,8 @@
       "delete_lane_inbox",
       "prune_lane_events",
       "prune_lane_inbox",
-      "checkpoint_wal"
+      "checkpoint_wal",
+      "prune_telemetry_history"
     ],
     "rollback_escape_env": "BRIDGE_DISK_RETENTION_DISABLED",
     "rollback_exit_command": "python3 deploy/retention-apply-prod.py --exit-schedule"
@@ -90,7 +91,7 @@
     "in_flight": "recent mtime guard (24h, accelerated only at low/critical) or codeg DB state ACTIVE/PENDING or UNKNOWN (keep+report); a terminal DB state plus a terminal-shaped tail (including silent length) may archive. Uncertain is never compressed or deleted. The old hard 7-day guard in session-archive-retention.py was the root cause of scanned=686/candidates=2 on 2026-12-23."
   },
   "codeg_db": {
-    "path": "~/.local/state/codeg/codeg.db",
+    "path": "~/.local/share/codeg/codeg.db",
     "tables": [
       "conversations",
       "sessions",
@@ -111,7 +112,7 @@
       "status",
       "state"
     ],
-    "safety": "read-only sqlite (mode=ro); missing DB => no-db fallback to tail/merge evidence; present DB with no row => UNKNOWN keep+report; ACTIVE/PENDING always keep"
+    "safety": "read-only sqlite (mode=ro); missing DB => no-db fallback to tail/merge evidence; present DB with no row => UNKNOWN keep+report; ACTIVE/PENDING always keep; path corrected 2026-12-25 from ~/.local/state/codeg/codeg.db (drift: systemd bridge-reconciler-owner, compose.control, mount-codeg.sh and agent-env.py all evidence ~/.local/share/codeg/codeg.db; sole consumer is disk-retention.py default when --codeg-db is absent, tests pass --codeg-db explicitly)"
   },
   "claude_projects": {
     "root": "~/.claude/projects",
@@ -134,13 +135,20 @@
   },
   "db_baks": {
     "root": "~/.local/state/bridge",
+    "codeg_root": "~/.local/share/codeg",
     "patterns": [
       ".db.bak",
       ".bak-pre"
     ],
+    "codeg_name_patterns": [
+      "^codeg\\.db\\.bak$",
+      "^codeg\\.db\\.bak-\\d{8}(-\\d{4})?(-[a-z0-9-]+)?$"
+    ],
+    "verify_codeg_latest": true,
+    "codeg_disable_env": "BRIDGE_CODEG_DB_BAK_RETENTION_DISABLED",
     "keep_per_family": 1,
     "canary_hours": 24,
-    "safety": "newest bak per DB family is always kept; older ones only after the canary; the live DB path is protected"
+    "safety": "newest bak per DB family is always kept; older ones only after the 24h canary; the live DB path is protected. codeg family (baks beside ~/.local/share/codeg/codeg.db and in the legacy root): only evidenced bak name forms are deletable (codeg.db.bak and codeg.db.bak-<YYYYMMDD>[-<HHMM>][-<slug>], e.g. codeg.db.bak-20261223-1335-preunicom-mcpfix / codeg.db.bak-20261223-directfetch; no codeg bak-pre<sha> form), unknown codeg.db.bak* names/symlinks fail closed, the newest must pass SQLite integrity_check or nothing in the family is deleted, live codeg.db/-wal/-shm are never candidates, BRIDGE_CODEG_DB_BAK_RETENTION_DISABLED=1 (or the global BRIDGE_DISK_RETENTION_DISABLED) is the escape switch"
   },
   "acp_binaries": {
     "root": "~/.local/share/codeg/acp-binaries",
@@ -222,8 +230,12 @@
       "max_age_days": 30,
       "max_rows": 200000
     },
+    "telemetry_history": {
+      "max_age_days": 30,
+      "max_rows": 200000
+    },
     "wal_checkpoint_mode": "TRUNCATE",
-    "safety": "delegates to bridge db prune-lane-events / prune-lane-inbox / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
+    "safety": "delegates to bridge db prune-lane-events / prune-lane-inbox / prune-telemetry-history / checkpoint-wal (explicit-only maintenance); dry-run inventory is zero-write (passive read / stat), and only low/critical tiers execute under the round cap"
   },
   "guards": {
     "zero_means_unlimited": true,

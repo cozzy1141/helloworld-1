@@ -1,0 +1,26 @@
+# /etc/cron.d/bridge-zombieclose
+#
+# 僵尸 session 收口调度双胞胎（systemd user timer 优先，见
+# deploy/systemd/bridge-zombieclose.timer；恰好一个调度器可启用，
+# timer 与本文件不要双开——共用同一把 flock -n 锁是兜底，不是许可）。
+# 判定：codeg in_progress 停长 >=6h + 双快照转录不增长 + 无活连接
+# -> 经官方 API 置 cancelled，fail-closed（internal/sched/zombieclose.go）。
+# 周期依据：hourly（minute 17 避开整点扎堆）；6h 阈值下至多多等 ~1h，
+# 更密只加 codeg API 调用与每候选 30s 采样窗，不改变判定。
+#
+# 两段开关（仿 disk-retention apply-ack）：活跃行是 dry-run（只判定 +
+# 写审计 ~/.local/state/bridge/zombie-closeout.jsonl，不改状态；
+# BRIDGE_ZOMBIE_CLOSE_AUDIT_PATH 可覆盖审计路径）。
+# 启用 apply：把活跃行换成下面注释行（-apply 与 -apply-ack 必须同时
+# 在；或活跃行加 -apply 并在行首设
+# BRIDGE_ZOMBIE_CLOSE_APPLY_ACK=keeper-reviewed-zombie-dryrun）。
+# ack 缺失/未知值时 CLI 一律降级 dry-run fail-closed。
+# 回滚：换回 dry-run 行并去掉 ack，或删除本文件 /
+# systemctl --user disable --now bridge-zombieclose.timer。
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+MAILTO=""
+
+17 * * * * collin /usr/bin/flock -n /tmp/bridge-zombieclose.lock /home/collin/.local/bin/bridge sched close-zombies >> /home/collin/.local/state/bridge/zombie-close.log 2>&1
+# apply（审过至少一轮 dry-run 审计后再换上本行，不要与活跃行同时启用）：
+# 17 * * * * collin /usr/bin/flock -n /tmp/bridge-zombieclose.lock /home/collin/.local/bin/bridge sched close-zombies -apply -apply-ack keeper-reviewed-zombie-dryrun >> /home/collin/.local/state/bridge/zombie-close.log 2>&1
