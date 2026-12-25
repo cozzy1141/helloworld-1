@@ -182,16 +182,3 @@ func writeLaneBlocked(root, lane string, payload map[string]any) error {
 	}
 	return nil
 }
-
-// migrationExhaustedRequeue decides whether an exhausted migration terminal
-// carries successor requeue marking. Repo probe transient is resumable by
-// nature (broker/network blip, same sid/workspace): without requeue marking
-// the blocked inbox row is a dead end and the session is lost terminally,
-// unlike deploy-window which already marks requeue. Permanent codes and
-// non-transient classifications never mark.
-func migrationExhaustedRequeue(code string, transient bool) (bool, string) {
-	if transient && code == "repo_probe_transient" {
-		return true, "repo-probe-transient"
-	}
-	return false, ""
-}
