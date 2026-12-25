@@ -83,6 +83,23 @@ var templatePathAllowlist = []struct {
 	},
 }
 
+// flagExprAllowlist exempts specific flag definitions whose name is
+// not a string literal (concatenation, variable, constant
+// identifier, function call) from the AST rule "non-literal flag
+// name with a non-zero literal default must be allowlisted": the
+// scan cannot tell whether such a flag is a capacity ceiling, so
+// each exemption must state why it is not one (or why its non-zero
+// default is an explicit operator/measured limit, not a
+// bridge-invented cap). Keyed by repo-relative file + the name
+// expression text exactly as rendered in the violation message.
+// Prefer a literal name over an entry here.
+var flagExprAllowlist = []struct {
+	File     string
+	NameExpr string
+	Reason   string
+	Review   string
+}{}
+
 // deployConfigAllowlist exempts specific deploy config files (compose /
 // systemd unit / env, see ScanDeployConfig) from the "must be 0" scan.
 // Keyed by repo-relative path. Same bar as the other allowlists: a
