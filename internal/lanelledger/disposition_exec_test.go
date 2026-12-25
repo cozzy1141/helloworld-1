@@ -331,7 +331,7 @@ func TestDispositionResumeSplitNotImplementedVisibleNoEnqueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	fixtures := map[string]struct{ laneID, file, wantClass, wantAction, wantReason string }{
-		"silent": {"lane-disp-resume", "end_turn_tool_zero_text.jsonl", "silent_length", "resume", "not_implemented"},
+		"silent": {"lane-disp-resume", "end_turn_tool_zero_text.jsonl", "silent_length", "resume", "kill_switch_off:BRIDGE_DISPOSITION_RESUME"},
 		"repeat": {"lane-disp-split", "repetition_tool_loop.jsonl", "repetition", "split_race", "kill_switch_off:BRIDGE_DISPOSITION_SPLIT"},
 	}
 	old := now.Add(-2 * time.Hour).UnixMilli()

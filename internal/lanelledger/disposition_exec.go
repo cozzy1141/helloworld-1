@@ -3,8 +3,8 @@ package lanelledger
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"strings"
 	"time"
@@ -36,7 +36,6 @@ func dispositionAbandonDispatchID(laneID string) string {
 	sum := sha256.Sum256([]byte(laneID))
 	return "disposition-abandon:" + hex.EncodeToString(sum[:])[:16]
 }
-
 
 // dispositionAbandonEnabled gates abandon execution. Landing is not
 // enabling: BRIDGE_DISPOSITION_ABANDON defaults off and only an explicit
@@ -76,7 +75,10 @@ func (l *Ledger) executeDisposition(ctx context.Context, lane Lane, class, actio
 	}
 	lane = fresh
 	if evidenceString(lane.Evidence, "disposition_executed") != "" {
-		return dispositionOutcome{}, nil // already executed: idempotent
+		return dispositionOutcome{executed: action == "resume"}, nil // already executed: idempotent (resume row stays executed)
+	}
+	if action == "resume" {
+		return l.executeDispositionResume(ctx, lane, class, reason, nowMS)
 	}
 	if action == "split_race" {
 		return l.executeDispositionSplit(ctx, lane, class, reason, stoppedMS, zombieAfter, nowMS)
@@ -243,4 +245,3 @@ func (l *Ledger) requeueSuccessorOnce(ctx context.Context, lane Lane, reason str
 	}
 	return !dedup, ticket.TicketID, nil
 }
-
