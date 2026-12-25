@@ -98,7 +98,7 @@ func TestApplyComponentHealthOnlineOfflineStaleDynamic(t *testing.T) {
 		"colab-b":   {"disabled", "offline"},
 		"colab-dyn": {"draining", "online"},  // provider dynamic card, total scope
 		"kaggle-a":  {"disabled", "unknown"}, // stale provider file
-		"local-a":   {"disabled", "unknown"}, // no health source
+		"local-a":   {"active", "online"}, // local_synthetic mirrors router.healthy b.Local
 	}
 	for name, w := range want {
 		g, ok := byName[name]
@@ -166,7 +166,45 @@ func TestApplyComponentHealthColabSuppressedAndRosterAbsentOffline(t *testing.T)
 	if byName["kaggle-gone"] != "offline" {
 		t.Fatalf("kaggle-gone absent from fresh roster health=%q want offline: %v", byName["kaggle-gone"], byName)
 	}
-	if byName["local-a"] != "unknown" {
-		t.Fatalf("local-a health=%q want unknown (no resident source)", byName["local-a"])
+	if byName["local-a"] != "online" {
+		t.Fatalf("local-a health=%q want online (local_synthetic, dash21-local-health)", byName["local-a"])
+	}
+}
+
+// local resident: legacy router.healthy synthesizes OK for b.Local
+// unconditionally (router.go:549); collector must mirror that口径 or
+// local/components_online is UNKNOWN forever and blocks the evidence gate.
+// A resident row without local=true (remote resident) stays unknown.
+func TestApplyComponentHealthLocalSyntheticOnline(t *testing.T) {
+	dir := t.TempDir()
+	now := int64(1700000100)
+	path := filepath.Join(dir, "backends.json")
+	writeFile(t, path, `{"backends":[
+		{"name":"local","local":true,"session":true,"max_concurrent":2},
+		{"name":"unicom-win","kind":"resident","url":"http://127.0.0.1:19003","session":true,"max_concurrent":1}
+	]}`)
+	present, comps, err := ReadComponents(path, now*1000)
+	if err != nil || !present || len(comps) != 2 {
+		t.Fatalf("present=%v comps=%+v err=%v", present, comps, err)
+	}
+	got := ApplyComponentHealth(comps, []string{filepath.Join(dir, "no-provider-status")}, now*1000)
+	byName := map[string]map[string]any{}
+	states := map[string]string{}
+	for _, c := range got {
+		var meta map[string]any
+		if err := json.Unmarshal([]byte(c.MetadataJSON), &meta); err != nil {
+			t.Fatal(err)
+		}
+		byName[c.Name] = meta
+		states[c.Name] = c.State
+	}
+	if byName["local"]["health_state"] != "online" || byName["local"]["health_source"] != "local_synthetic" || states["local"] != "active" {
+		t.Fatalf("local meta=%v state=%s want online/local_synthetic/active", byName["local"], states["local"])
+	}
+	if byName["local"]["health_observed_at"] != float64(now) {
+		t.Fatalf("local observed=%v want %d", byName["local"]["health_observed_at"], now)
+	}
+	if byName["unicom-win"]["health_state"] != "unknown" || states["unicom-win"] == "active" {
+		t.Fatalf("remote resident meta=%v state=%s want unknown/not active", byName["unicom-win"], states["unicom-win"])
 	}
 }

@@ -340,6 +340,20 @@ func ApplyComponentHealth(comps []bridgedb.DashComponent, dirs []string, nowMS i
 			m["health_source"] = "provider_status_absent"
 			raw, _ := json.Marshal(m)
 			c.MetadataJSON = string(raw)
+		} else if isLocal, _ := meta["local"].(bool); isLocal {
+			// Legacy口径: router.healthy synthesizes OK for b.Local
+			// unconditionally (internal/router/router.go:549, no probe:
+			// the local backend executes on this host). Mirroring it is
+			// the only way local/components_online can ever converge;
+			// unknown here blocks the evidence gate forever. Remote
+			// resident rows (local=false) stay unknown below.
+			h := providerHealth{name: c.Name, provider: "local",
+				updatedAt: nowS, state: "healthy", healthOK: true}
+			setComponentHealth(&c, &h, nowS)
+			m := componentMeta(&c)
+			m["health_source"] = "local_synthetic"
+			raw, _ := json.Marshal(m)
+			c.MetadataJSON = string(raw)
 		} else {
 			setComponentHealth(&c, nil, nowS)
 		}
