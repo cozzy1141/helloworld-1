@@ -79,6 +79,7 @@ type reconcilerOwnerFlags struct {
 	materializePipe   bool
 	materializeTasks  bool
 	materializeCanary bool
+	materializeGuard  bool
 
 	scheduleMode         string
 	scheduleProject      string
@@ -123,6 +124,8 @@ func newReconcilerOwnerFlags(name string) (*flag.FlagSet, *reconcilerOwnerFlags)
 	// BRIDGE_OWNER_SPAWN_CANARY=0 is the explicit escape hatch; CLI
 	// reconcile-lanes/--watch never opts in (no竞写).
 	fs.BoolVar(&f.materializeCanary, "materialize-spawn-canary", envBool("BRIDGE_OWNER_SPAWN_CANARY", true), "materialize spawn canary probe rows (env BRIDGE_OWNER_SPAWN_CANARY)")
+	// Default ON: owner is the single spawn-guard writer.
+	fs.BoolVar(&f.materializeGuard, "materialize-spawn-guard", envBool("BRIDGE_OWNER_SPAWN_GUARD", true), "materialize spawn true-row guard rows (env BRIDGE_OWNER_SPAWN_GUARD)")
 	// lane_queue scheduling is default-off: off -> shadow -> single -> full.
 	// The kill switch forces off regardless of the mode flag.
 	fs.StringVar(&f.scheduleMode, "schedule-mode", envString("BRIDGE_OWNER_SCHEDULE", "off"), "lane_queue schedule stage: off|shadow|single|full (env BRIDGE_OWNER_SCHEDULE)")
@@ -336,6 +339,7 @@ func runOwnerReconcile(ctx context.Context, f reconcilerOwnerFlags) (lanelledger
 		MaterializePipeline:      f.materializePipe,
 		MaterializeTasks:         f.materializeTasks,
 		MaterializeSpawnCanary:   f.materializeCanary,
+		MaterializeSpawnGuard:    f.materializeGuard,
 	}
 	if mode, merr := lanelledger.NormalizeScheduleMode(f.scheduleMode); merr == nil && mode != lanelledger.ScheduleOff {
 		shadowLedger := f.scheduleShadowLedger
