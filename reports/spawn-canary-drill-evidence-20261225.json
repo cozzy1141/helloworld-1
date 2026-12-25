@@ -1,0 +1,50 @@
+{
+ "drill": "spawn-canary-drill",
+ "marker": "SPAWN-CANARY-DRILL-DONE",
+ "binary": "PASS",
+ "cases": [
+  {
+   "case": "pass",
+   "want": "PASS",
+   "got": "PASS",
+   "streak": 20.0,
+   "growing": [
+    "ext-drill-1"
+   ],
+   "reasons": []
+  },
+  {
+   "case": "unknown-agents0",
+   "want": "UNKNOWN",
+   "got": "UNKNOWN",
+   "streak": null,
+   "growing": [],
+   "reasons": [
+    "agents/frames=0: no denominator, UNKNOWN not 0%"
+   ]
+  },
+  {
+   "case": "unknown-streak<20",
+   "want": "UNKNOWN",
+   "got": "UNKNOWN",
+   "streak": 7.0,
+   "growing": [
+    "ext-drill-1"
+   ],
+   "reasons": [
+    "streak 7.0 < 20, counting"
+   ]
+  },
+  {
+   "case": "fail-noexternal",
+   "want": "FAIL",
+   "got": "FAIL",
+   "streak": null,
+   "growing": [],
+   "reasons": [
+    "agents>0 but no external"
+   ]
+  }
+ ],
+ "note": "fixture 演练不算真行；真行待 agents>0 供给恢复后采集判读"
+}
