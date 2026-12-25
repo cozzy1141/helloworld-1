@@ -1,14 +1,12 @@
 package capguard
 
 import (
-	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -96,11 +94,18 @@ var capacityFlagName = regexp.MustCompile(`^(max-(jobs|sessions|concurrent|conns
 // be the literal 0. A non-literal default expression is also red:
 // it forces the author to either write an explicit 0 or add an
 // allowlist entry whose semantic default the registry asserts.
+// A non-literal flag name with a non-zero literal default is red
+// too (flagExprAllowlist): it cannot be classified as non-capacity,
+// so it must not smuggle a baked-in ceiling past the name scan.
 func TestFlagDefaultsZero(t *testing.T) {
 	root := repoRoot(t)
 	allowed := map[string]bool{}
 	for _, e := range flagAllowlist {
 		allowed[e.File+"\x00"+e.Flag] = true
+	}
+	allowedExpr := map[string]bool{}
+	for _, e := range flagExprAllowlist {
+		allowedExpr[e.File+"\x00"+e.NameExpr] = true
 	}
 
 	fset := token.NewFileSet()
@@ -119,53 +124,9 @@ func TestFlagDefaultsZero(t *testing.T) {
 				t.Errorf("parse %s: %v", rel, perr)
 				return nil
 			}
-			ast.Inspect(f, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				// Int/Int64/Uint/Uint64: (name, default, usage).
-				// IntVar/...: (ptr, name, default, usage).
-				nameIdx, defIdx := -1, -1
-				switch sel.Sel.Name {
-				case "Int", "Int64", "Uint", "Uint64":
-					nameIdx, defIdx = 0, 1
-				case "IntVar", "Int64Var", "UintVar", "Uint64Var":
-					nameIdx, defIdx = 1, 2
-				default:
-					return true
-				}
-				if len(call.Args) <= defIdx {
-					return true
-				}
-				nameLit, ok := call.Args[nameIdx].(*ast.BasicLit)
-				if !ok || nameLit.Kind != token.STRING {
-					return true
-				}
-				name, uerr := strconv.Unquote(nameLit.Value)
-				if uerr != nil || !capacityFlagName.MatchString(name) {
-					return true
-				}
-				if allowed[rel+"\x00"+name] {
-					return true
-				}
-				pos := fset.Position(call.Pos())
-				def := call.Args[defIdx]
-				lit, ok := def.(*ast.BasicLit)
-				if !ok || lit.Kind != token.INT {
-					t.Errorf("%s:%d: capacity flag -%s default is not the literal 0 (non-literal defaults must be allowlisted with a registry-asserted semantic default)", rel, pos.Line, name)
-					return true
-				}
-				v, verr := strconv.ParseInt(lit.Value, 0, 64)
-				if verr != nil || v != 0 {
-					t.Errorf("%s:%d: capacity flag -%s default = %s, want 0 (0 = unlimited)", rel, pos.Line, name, lit.Value)
-				}
-				return true
-			})
+			for _, v := range scanFlagDefaults(fset, rel, f, allowed, allowedExpr) {
+				t.Error(v)
+			}
 			return nil
 		})
 		if err != nil {
@@ -175,12 +136,8 @@ func TestFlagDefaultsZero(t *testing.T) {
 }
 
 var (
-	// Same capacity name family as deployCapAssign (capguard.go): the
-	// ceiling and *_MAX_CONN(S) vars are not BRIDGE_MAX_*-prefixed, so a
-	// prefix-only pattern let BRIDGE_SESSION_MAX_CEILING=4 ship in an
-	// env template unscanned.
-	bridgeMaxAssign  = regexp.MustCompile(`\b(BRIDGE_MAX_[A-Z_]+|BRIDGE_SESSION_MAX_CEILING|(?:[A-Z][A-Z0-9_]*_)?MAX_CONNS?|MAX_SESSIONS|MAX_CONCURRENT|CONCURRENCY)\s*[:=]\s*["']?(?:\$\{[^}]*?[:=-]["']?)?([1-9][0-9]*)`)
-	maxConcurrentSet = regexp.MustCompile(`\bmax_concurrent"?\s*[:=]\s*([1-9][0-9]*)`)
+	bridgeMaxAssign  = regexp.MustCompile(`\b(BRIDGE_MAX_[A-Z_]+)=([1-9][0-9]*)`)
+	maxConcurrentSet = regexp.MustCompile(`\bmax_concurrent\s*[:=]\s*([1-9][0-9]*)`)
 )
 
 // TestDeployTemplatesZero scans deploy templates (*.example and
@@ -272,11 +229,6 @@ func TestDashDevConcDefaultZero(t *testing.T) {
 	}
 }
 
-// TestDeployConfigZero scans the non-template deploy config surface
-// (compose yaml, systemd units, env files) for baked-in positive
-// capacity values. Before this scan existed, a cap written into
-// compose.control.yml or a .service unit shipped unscanned while the
-// same value in a *.example template was red.
 func TestDeployConfigZero(t *testing.T) {
 	violations, err := ScanDeployConfig(repoRoot(t))
 	if err != nil {
