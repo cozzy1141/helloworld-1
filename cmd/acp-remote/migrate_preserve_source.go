@@ -182,7 +182,10 @@ func (d *isoDirHarvest) dirty() bool {
 
 // isolationHarvest 是一次迁移的源端收获总结果。
 type isolationHarvest struct {
-	Dirs        []*isoDirHarvest
+	Dirs []*isoDirHarvest
+	// Dropped 是 cap 截断丢弃的候选隔离目录路径：内容未收获，必须显形
+	// （判定件据此判 degraded），不得静默丢。
+	Dropped     []string
 	Unreachable bool
 	Err         error
 }
@@ -255,6 +258,13 @@ func isolationPathHasTrace(p, trace string) bool {
 // 入选条件（任一）：显式声明（BRIDGE_PRESERVE_DIRS）、名字含 trace、
 // mtime 落在会话开始（减宽限）之后。排序：显式 > trace 命中 > mtime 新。
 func selectIsolationDirs(cands []isoCandidate, trace string, explicit []string, sessionStart time.Time, capN int) []isoCandidate {
+	picked, _ := selectIsolationDirsDropped(cands, trace, explicit, sessionStart, capN)
+	return picked
+}
+
+// selectIsolationDirsDropped 同 selectIsolationDirs，另返回 cap 截断丢弃的
+// 候选（入选资格内但超 cap），供收获记录显形。
+func selectIsolationDirsDropped(cands []isoCandidate, trace string, explicit []string, sessionStart time.Time, capN int) ([]isoCandidate, []isoCandidate) {
 	exp := map[string]bool{}
 	for _, e := range explicit {
 		if e = strings.TrimSpace(e); e != "" {
@@ -287,14 +297,18 @@ func selectIsolationDirs(cands []isoCandidate, trace string, explicit []string, 
 		}
 		return picked[i].c.MtimeUnix > picked[j].c.MtimeUnix
 	})
+	var dropped []isoCandidate
 	if capN > 0 && len(picked) > capN {
+		for _, p := range picked[capN:] {
+			dropped = append(dropped, p.c)
+		}
 		picked = picked[:capN]
 	}
 	out := make([]isoCandidate, len(picked))
 	for i, p := range picked {
 		out[i] = p.c
 	}
-	return out
+	return out, dropped
 }
 
 // explicitPreserveDirs 从会话 env 里取 BRIDGE_PRESERVE_DIRS（冒号分隔绝对路径）。
@@ -404,7 +418,10 @@ func harvestIsolation(ctx context.Context, src isoSource, trace string, explicit
 		h.Err = fmt.Errorf("isolation discovery exit %d", code)
 		return h
 	}
-	cands := selectIsolationDirs(parseIsolationDiscovery(out), trace, explicit, sessionStart, maxIsolationDirs)
+	cands, dropped := selectIsolationDirsDropped(parseIsolationDiscovery(out), trace, explicit, sessionStart, maxIsolationDirs)
+	for _, d := range dropped {
+		h.Dropped = append(h.Dropped, d.Path)
+	}
 	for _, cand := range cands {
 		d := &isoDirHarvest{Path: cand.Path, Trace: trace, Size: cand.SizeBytes}
 		harvestOneDir(ctx, src, d, explicit)

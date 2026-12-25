@@ -135,7 +135,15 @@ func ProviderStatusDirsFor(leasePaths ...string) []string {
 // Same provider in several dirs: newest updated_at wins (dash rule). Same
 // backend name from several providers: newest observation wins, tie broken
 // by health_ok so an offline history entry cannot mask a live one.
-func loadProviderHealth(dirs []string) map[string]providerHealth {
+// providerRoster is one provider file's roster fact: when it was published
+// and how many backends it lists. A fresh roster is authoritative for its
+// pool: a leased config row absent from it is offline, not unknown.
+type providerRoster struct {
+	updatedAt int64
+	backends  int
+}
+
+func loadProviderHealth(dirs []string) (map[string]providerHealth, map[string]providerRoster) {
 	byProvider := map[string]providerStatusFile{}
 	var order []string
 	for _, dir := range dirs {
@@ -179,8 +187,10 @@ func loadProviderHealth(dirs []string) map[string]providerHealth {
 		}
 	}
 	out := map[string]providerHealth{}
+	rosters := map[string]providerRoster{}
 	for _, key := range order {
 		st := byProvider[key]
+		rosters[key] = providerRoster{updatedAt: st.UpdatedAt, backends: len(st.Backends)}
 		kind := normalizeProviderKind(st)
 		for _, b := range st.Backends {
 			name := strings.TrimSpace(b.Name)
@@ -202,7 +212,7 @@ func loadProviderHealth(dirs []string) map[string]providerHealth {
 			}
 		}
 	}
-	return out
+	return out, rosters
 }
 
 func normalizeProviderKind(st providerStatusFile) string {
@@ -289,13 +299,61 @@ func setComponentHealth(c *bridgedb.DashComponent, h *providerHealth, nowS int64
 // a health fact stay unknown/disabled.
 func ApplyComponentHealth(comps []bridgedb.DashComponent, dirs []string, nowMS int64) []bridgedb.DashComponent {
 	nowS := nowMS / 1000
-	health := loadProviderHealth(dirs)
+	health, rosters := loadProviderHealth(dirs)
+	freshRoster := func(provider string) (providerRoster, bool) {
+		r, ok := rosters[provider]
+		return r, ok && r.updatedAt > 0 && nowS-r.updatedAt <= ProviderHealthFreshAfterS
+	}
 	seen := map[string]bool{}
 	out := make([]bridgedb.DashComponent, 0, len(comps)+len(health))
 	for _, c := range comps {
-		seen[strings.ToLower(strings.TrimSpace(c.Name))] = true
-		if h, ok := health[strings.ToLower(strings.TrimSpace(c.Name))]; ok {
+		name := strings.ToLower(strings.TrimSpace(c.Name))
+		meta := componentMeta(&c)
+		runtimeKind, _ := meta["runtime_kind"].(string)
+		runtimeKind = strings.ToLower(strings.TrimSpace(runtimeKind))
+		// Mirror legacy card suppression (dash.go suppressed): when
+		// colab lease/provider cards exist, kind=colab config cards
+		// (incl. the historical "colab" single card) yield. Collecting
+		// the suppressed row inflates DB total by 1 and, with no
+		// provider backend of that name, pins health unknown forever.
+		if runtimeKind == "colab" || name == "colab" {
+			if r, ok := freshRoster("colab"); ok && r.backends > 0 {
+				// Yield like legacy: do not mark seen, so a provider
+				// backend of the same name is appended as the dynamic
+				// row below (config card out, provider card in).
+				continue
+			}
+		}
+		seen[name] = true
+		if h, ok := health[name]; ok {
 			setComponentHealth(&c, &h, nowS)
+		} else if r, ok := freshRoster(runtimeKind); ok &&
+			(runtimeKind == "kaggle" || runtimeKind == "modelscope") {
+			// Absent from a fresh authoritative roster: offline is a
+			// health fact, unknown would block convergence forever
+			// for decommissioned config rows. Stale/missing roster
+			// keeps unknown below.
+			h := providerHealth{name: c.Name, provider: runtimeKind,
+				updatedAt: r.updatedAt, state: "offline"}
+			setComponentHealth(&c, &h, nowS)
+			m := componentMeta(&c)
+			m["health_source"] = "provider_status_absent"
+			raw, _ := json.Marshal(m)
+			c.MetadataJSON = string(raw)
+		} else if isLocal, _ := meta["local"].(bool); isLocal {
+			// Legacy口径: router.healthy synthesizes OK for b.Local
+			// unconditionally (internal/router/router.go:549, no probe:
+			// the local backend executes on this host). Mirroring it is
+			// the only way local/components_online can ever converge;
+			// unknown here blocks the evidence gate forever. Remote
+			// resident rows (local=false) stay unknown below.
+			h := providerHealth{name: c.Name, provider: "local",
+				updatedAt: nowS, state: "healthy", healthOK: true}
+			setComponentHealth(&c, &h, nowS)
+			m := componentMeta(&c)
+			m["health_source"] = "local_synthetic"
+			raw, _ := json.Marshal(m)
+			c.MetadataJSON = string(raw)
 		} else {
 			setComponentHealth(&c, nil, nowS)
 		}
