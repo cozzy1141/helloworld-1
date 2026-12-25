@@ -66,8 +66,12 @@ const (
 	CodeNonFastForward  DenialCode = "non-fast-forward"
 	CodeRepoNotAllowed  DenialCode = "repo-not-allowed"
 	CodeDeleteDenied    DenialCode = "delete-denied"
-	CodeBadRequest      DenialCode = "bad-request"
-	CodeAuditDown       DenialCode = "audit-unavailable"
+	// CodeDirectFetchRequired refuses broker-relayed fetch for a repository
+	// mapped to the direct-fetch GitHub App installation, once the enforce
+	// switch is on: the packfile must travel direct, never through the broker.
+	CodeDirectFetchRequired DenialCode = "direct-fetch-required"
+	CodeBadRequest          DenialCode = "bad-request"
+	CodeAuditDown           DenialCode = "audit-unavailable"
 	// Stage2 (AI virtual keys).
 	CodeTokenInvalid    DenialCode = "token-invalid"
 	CodeModelNotAllowed DenialCode = "model-not-allowed"
@@ -265,56 +269,6 @@ func DefaultLaneRefAllow() []string {
 	return append([]string(nil), defaultLaneRefAllow...)
 }
 
-// wipRefPrefix is the session checkpoint early-push namespace
-// (cmd/acp-remote/session_checkpoint.go pushes refs/heads/wip/<id> every
-// checkpoint interval). It is deliberately NOT part of defaultLaneRefAllow
-// or laneRefPolicy: a wip/* pattern in ref_allow would let any session
-// overwrite any other session's checkpoint. Instead Authorize admits
-// exactly the capability's own wip ref, derived from its bound identity.
-const wipRefPrefix = "refs/heads/wip/"
-
-// sanitizeWipID mirrors sanitizeCheckpointRefPart in
-// cmd/acp-remote/session_checkpoint.go byte for byte, except that an empty
-// identity stays empty here: the checkpoint side falls back to
-// wip/unknown, and a shared anonymous ref must never become writable, so
-// the broker fails closed instead of reproducing that fallback.
-func sanitizeWipID(s string) string {
-	s = strings.TrimSpace(s)
-	var b strings.Builder
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('-')
-		}
-	}
-	out := strings.Trim(b.String(), ".-/")
-	if len(out) > 80 {
-		out = out[:80]
-	}
-	return out
-}
-
-// ownWipRef reports whether ref is this capability's own checkpoint ref.
-// The checkpoint side picks one identity (lane > trace > sid) from lease
-// env the broker cannot see, so any of the capability's three bound
-// identities is admitted; all three are bound to this one capability at
-// issue time, so this cannot reach another session's checkpoint. Exact
-// match only: subpaths and prefix extensions are foreign refs.
-func (c *Capability) ownWipRef(ref string) bool {
-	rest, ok := strings.CutPrefix(ref, wipRefPrefix)
-	if !ok || rest == "" {
-		return false
-	}
-	for _, id := range []string{c.Lane, c.Trace, c.Session} {
-		if s := sanitizeWipID(id); s != "" && rest == s {
-			return true
-		}
-	}
-	return false
-}
-
 // BridgeLeaseRefAllow returns a copy of the ceiling for an explicitly
 // privileged lease declaration. Beta and the closed crawl integration ref
 // still require their single-target merge bindings.
@@ -455,7 +409,6 @@ var protectedDeletePatterns = []string{
 	"*-backup", "*-backup-*", "*-backup.*",
 	"*_backup", "*_backup-*",
 	"live", "live/*", "live-*", "live_*",
-	"wip", "wip/*",
 }
 
 func protectedDelete(ref string) bool {
@@ -742,13 +695,6 @@ func (c *Capability) Authorize(now time.Time, entry, repo, op, ref string) *Deni
 	if boundMerge {
 		return nil
 	}
-	// Session checkpoint early-push: the capability's own wip ref is
-	// admitted implicitly (identity-bound, see ownWipRef). It sits after
-	// the ref_deny loop so an explicit deny still wins, and it requires
-	// the push op already checked by AuthorizeOp above.
-	if c.ownWipRef(ref) {
-		return nil
-	}
 	for _, pat := range g.RefAllow {
 		// A persisted pre-policy pattern must not grant writes beyond the
 		// ceiling (or grant crawl via a repo-wide wildcard).
@@ -796,17 +742,6 @@ func (c *Capability) mergeBetaSourceDeleteAllowed(entry, ref string) bool {
 // pushes are judged exactly like Authorize.
 func (c *Capability) AuthorizePush(now time.Time, entry, repo, ref string, deleteRef bool) *Denial {
 	d := c.Authorize(now, entry, repo, OpPush, ref)
-	if deleteRef && strings.HasPrefix(ref, wipRefPrefix) {
-		// Checkpoint refs are never deletable through the relay, not even
-		// one's own: expiry is the control-plane retention path, so a
-		// session cannot erase its (or a namesake's) recovery point.
-		// Earlier hard gates (expired/op/repo/protected) keep their code.
-		if d != nil && d.Code != CodeScopeExceeded {
-			return d
-		}
-		return &Denial{Code: CodeDeleteDenied, Entry: entry, Op: OpPush, Scope: ref,
-			Hint: "wip checkpoint refs are not deletable through the relay; retention owns expiry"}
-	}
 	if d == nil || !deleteRef {
 		return d
 	}
