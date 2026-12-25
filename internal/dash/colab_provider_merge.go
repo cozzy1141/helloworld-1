@@ -144,7 +144,7 @@ func applyColabProviderStatus(card *Backend, b ProviderBackendStatus, updatedAtS
 	if b.MemPct > 0 {
 		card.MemPct = b.MemPct
 	}
-	card.Telemetry = providerTelemetryView(card.Name, updatedAtSec, b.Load, b.MemPct, now)
+	card.Telemetry = providerTelemetryView(card.Name, updatedAtSec, b.Load, b.MemPct, b.MemTotalMB, b.MemAvailMB, b.CapturedAtMS, b.ACPSessions, now)
 	if card.Region == "" {
 		card.Region = b.Region
 	}

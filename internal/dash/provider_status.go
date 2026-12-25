@@ -8,9 +8,12 @@ package dash
 // 目录约定：<dir>/<provider>.json，内容即冻结契约：
 // {provider, kind: resident|leased, updated_at,
 //  backends:[{name, state, health_ok, load, mem_pct, sessions:{active,max},
+//             mem_total_mb?, mem_avail_mb?, captured_at_ms?, acp_sessions?,
 //             lease:{role,remaining_s,expires_at}|null,
 //             balance:{amount,currency,runway_h}|null, region, size, instance_id}],
 //  events:[{ts,event,backend,detail}]}
+// 带 ? 的遥测字段为可选扩展（兜底残帧）：缺失即未知（nil），不得以 0 冒充；
+// acp_sessions=0 是真实上报，与缺失严格区分。
 
 import (
 	"encoding/json"
@@ -124,20 +127,25 @@ type ProviderBalance struct {
 // Priority 是契约外可选扩展：文件写了才参与卡片排序，未写时回退到
 // backends.json 里同名后端的 priority，再回退 0。
 type ProviderBackendStatus struct {
-	Name       string           `json:"name"`
-	State      string           `json:"state,omitempty"` // healthy|draining|degraded|offline
-	HealthOK   bool             `json:"health_ok"`
-	Load       float64          `json:"load,omitempty"`
-	MemPct     float64          `json:"mem_pct,omitempty"`
-	Sessions   ProviderSessions `json:"sessions,omitempty"`
-	Lease      *ProviderLease   `json:"lease,omitempty"`
-	Balance    *ProviderBalance `json:"balance,omitempty"`
-	Region     string           `json:"region,omitempty"`
-	Size       string           `json:"size,omitempty"`
-	InstanceID string           `json:"instance_id,omitempty"`
-	Priority   int              `json:"priority,omitempty"`
-	// Error 是发布方上报的失败原因（2026-12-24 H1 实测：onboard 1s 死
-	// 且无 error 字段，死因不可观测）。可选扩展，缺失=未知，不得填 0/空冒充。
+	Name     string  `json:"name"`
+	State    string  `json:"state,omitempty"` // healthy|draining|degraded|offline
+	HealthOK bool    `json:"health_ok"`
+	Load     float64 `json:"load,omitempty"`
+	MemPct   float64 `json:"mem_pct,omitempty"`
+	// 兜底遥测残帧（可选）：指针保留“缺失≠0”；负值/非法由
+	// telemetry.Normalize 在投影层清为 nil，解析层原样保留供排查。
+	MemTotalMB   *int64           `json:"mem_total_mb,omitempty"`
+	MemAvailMB   *int64           `json:"mem_avail_mb,omitempty"`
+	CapturedAtMS *int64           `json:"captured_at_ms,omitempty"`
+	ACPSessions  *int64           `json:"acp_sessions,omitempty"`
+	Sessions     ProviderSessions `json:"sessions,omitempty"`
+	Lease        *ProviderLease   `json:"lease,omitempty"`
+	Balance      *ProviderBalance `json:"balance,omitempty"`
+	Region       string           `json:"region,omitempty"`
+	Size         string           `json:"size,omitempty"`
+	InstanceID   string           `json:"instance_id,omitempty"`
+	Priority     int              `json:"priority,omitempty"`
+	// Error 是发布方上报的失败原因。可选扩展，缺失=未知。
 	Error string `json:"error,omitempty"`
 }
 
@@ -147,8 +155,7 @@ type ProviderEvent struct {
 	Event   string `json:"event"`
 	Backend string `json:"backend,omitempty"`
 	Detail  string `json:"detail,omitempty"`
-	// Error 是该事件的失败原因（可选扩展，见 ProviderBackendStatus.Error）。
-	Error string `json:"error,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // ProviderStatus 是契约里的整份 status JSON（每 provider 一份）。
@@ -158,8 +165,7 @@ type ProviderStatus struct {
 	UpdatedAt int64                   `json:"updated_at,omitempty"`
 	Backends  []ProviderBackendStatus `json:"backends"`
 	Events    []ProviderEvent         `json:"events,omitempty"`
-	// Error 是 provider 级失败原因（如 rotation 无账号），可选扩展。
-	Error string `json:"error,omitempty"`
+	Error     string                  `json:"error,omitempty"`
 
 	// Path 是源文件路径，仅供池区展示与排查，不属于契约字段。
 	Path string `json:"path,omitempty"`
@@ -463,6 +469,12 @@ func cloneProviderStatuses(in []ProviderStatus) []ProviderStatus {
 				bl := *b.Balance
 				nb.Balance = &bl
 			}
+			for _, p := range []**int64{&nb.MemTotalMB, &nb.MemAvailMB, &nb.CapturedAtMS, &nb.ACPSessions} {
+				if *p != nil {
+					v := **p
+					*p = &v
+				}
+			}
 			cp.Backends[j] = nb
 		}
 		cp.Events = append([]ProviderEvent(nil), st.Events...)
@@ -507,7 +519,7 @@ func providerCards(statuses []ProviderStatus, priorityByName map[string]int, now
 				Region:             b.Region,
 				Size:               b.Size,
 				InstanceID:         b.InstanceID,
-				Telemetry:          providerTelemetryView(b.Name, st.UpdatedAt, b.Load, b.MemPct, now),
+				Telemetry:          providerTelemetryView(b.Name, st.UpdatedAt, b.Load, b.MemPct, b.MemTotalMB, b.MemAvailMB, b.CapturedAtMS, b.ACPSessions, now),
 			}
 			switch b.State {
 			case "healthy":
