@@ -584,3 +584,14 @@ func (c *coldStartWriter) Flush() error {
 func coldStartContext() (context.Context, context.CancelFunc) {
 	return context.WithCancel(context.Background())
 }
+
+// initSeenObserved reports whether the adapter itself answered initialize
+// (real readiness) for the current candidate.
+func (c *coldStart) initSeenObserved() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.initSeen
+}

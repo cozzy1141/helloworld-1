@@ -2235,6 +2235,14 @@ type acpRunner struct {
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
+	// spawnTargets mirrors the runTargets candidate list so the transient
+	// failure path can expand from the full pool when the last candidate
+	// fails transiently (G3). pendingTransientAlts carries the expanded
+	// alternatives back into the loop; transientExpandFn is a test hook
+	// (nil = resolveSpawnAlternatives).
+	spawnTargets         []preflight.Target
+	pendingTransientAlts []preflight.Target
+	transientExpandFn    func(tried []preflight.Target) []preflight.Target
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
 	writeMu          sync.Mutex
@@ -3495,7 +3503,18 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	var precheckDefects []*spawnCandidateDefect
 	precheckPassed := false
 	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
-	for i := 0; i < len(targets); i++ {
+	for i := 0; ; i++ {
+		// G3: transient expansion appends healthy alternatives beyond the
+		// initial list; drain them before the bounds check so stepNext
+		// from the former last candidate lands on an expanded candidate.
+		if len(r.pendingTransientAlts) > 0 {
+			targets = append(targets, r.pendingTransientAlts...)
+			r.pendingTransientAlts = nil
+		}
+		if i >= len(targets) {
+			break
+		}
+		r.spawnTargets = targets
 		target := targets[i]
 		// Budget-exhausted/canceled run must not select another candidate:
 		// classify as queue/spawn_budget_exhausted instead of continuing.
@@ -3614,7 +3633,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				target.Health, r.pathRules(), r.cfg.trace)
 			stepCancel()
 			if err != nil {
-				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
+				var s stepResult
+				targets, s = r.handleGenericStepFailure(target, err, "agent_config_invalid", targets, i, configStep)
+				if s.action != stepNext {
 					if s.action == stepRetry {
 						if i == len(targets)-1 {
 							i = -1
@@ -3763,7 +3784,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if piCredErr != nil {
 			r.revokeDispatchCred("pi-cred-ref-failed", false)
-			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, piCredErr, "pi_cred_ref_failed", targets, i, credRefreshStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3786,7 +3809,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if errCode, err := refreshCode, refreshErr; err != nil {
 			r.revokeDispatchCred("cred-refresh-failed", false)
-			if s := r.handleStepError(target, err, errCode, i, len(targets), credRefreshStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, err, errCode, targets, i, credRefreshStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3820,7 +3845,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				b.Name, target.Lease.ID, cerr)
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
-			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, cerr, "capability_unavailable", targets, i, capabilityStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3839,7 +3866,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
-			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
+			var s stepResult
+			targets, s = r.handleGenericStepFailure(target, err, "env_upload_failed", targets, i, argvStep)
+			if s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3951,6 +3980,9 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// JSON-RPC 错误（不是沉默 60s 的空壳），这里只做记账与快速回收：
 		// 交还在途预留、按 coldstart_timeout 结束，不再换端/本地回退。
 		if r.cold != nil && r.cold.timedOut() {
+			if markSessionTerminalBreaker(target, res, true, r.cold.initSeenObserved()) {
+				r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s code=coldstart_no_progress reason=%s", r.cfg.trace, b.Name, res.Reason)
+			}
 			r.revokeDispatchCred("coldstart-timeout", false)
 			msg := r.cold.timeoutMessage()
 			r.inflight.releaseAll()
@@ -5165,6 +5197,15 @@ func (r *acpRunner) finishSettledMigrationSkip(target preflight.Target, c *clien
 
 func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
 	b := targets[i].Backend
+	// G2: session-stage no-progress terminal marks the short spawn breaker
+	// so this backend is skipped next spawn instead of re-selected poison.
+	// Operator cancel (ctx done) never marks.
+	if r.ctx == nil || r.ctx.Err() == nil {
+		coldTO := r.cold != nil && r.cold.timedOut()
+		if markSessionTerminalBreaker(targets[i], res, coldTO, r.cold.initSeenObserved()) {
+			r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s code=%s reason=%s", r.cfg.trace, b.Name, sessionTerminalBreakerCode(res, coldTO, r.cold.initSeenObserved()), res.Reason)
+		}
+	}
 	healthName := migrationTargetName(targets[i])
 	instanceID := targetInstanceID(targets[i])
 	if cause := r.spawnBudgetCause(); cause != nil && !(res.Exited && res.Code == 0) {
