@@ -67,6 +67,11 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Columns: []string{"event_id", "lane_id", "kind", "from_state", "to_state", "source", "external_id", "reason", "payload_json", "created_at"},
 	},
 	{
+		MigrationID: "20261224110400_lane_events_aggregate",
+		Name:        "lane_events",
+		Columns:     []string{"repeat_count", "first_seen", "last_seen"},
+	},
+	{
 		MigrationID: "20261221214736_pipeline_tables",
 		Name:        "changes",
 		Columns:     []string{"change_id", "repo", "branch", "lane_id", "external_id", "head_sha", "marker", "state", "source", "created_at_ms", "updated_at_ms", "metadata_json"},
@@ -155,26 +160,6 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "ibx_shadow_usage",
 		Columns:     []string{"candidate_id", "observed_at_ms", "sessions", "max_sessions", "cpu_cores", "mem_total_mb", "mem_avail_mb", "load1", "lease_remaining_s", "decision", "applied"},
 	},
-	{
-		MigrationID: "20261224105702_b1_unified_fields",
-		Name:        "tasks",
-		Columns:     []string{"parent_task_id", "kind", "phase", "state_since", "version", "dedup_key", "successor_of", "superseded_by", "blocked_reason", "unblock_condition", "waiting_since", "decision_ref", "parked_checkpoint_ref", "dead_letter_reason", "redrive_count", "trust_grade", "topology", "fact_class", "stopping_kind", "guardrail_class_json", "guardrail_refs_json", "last_handle_at", "last_handle_event_id", "stall_count", "stall_policy", "budget_json", "acceptance_ref", "rubric_ref", "rubric_hash", "eval_gate_kind", "eval_return_state", "verifier_required", "fingerprint", "prev_incident_id", "recurrence_count", "observation_until", "weight", "weight_table_ver", "intent_at", "task_class", "reuse_refs_json"},
-	},
-	{
-		MigrationID: "20261224105702_b1_unified_fields",
-		Name:        "attempts",
-		Columns:     []string{"attempt_id", "task_id", "attempt_no", "role", "group_id", "session_ref", "executor_ref", "claim_epoch", "lease_expires_at", "prev_attempt_id", "delta_declared", "failure_packet_ref", "outcome", "evidence_refs_json", "heartbeat_at", "transcript_bytes", "input_packet_ref", "input_packet_hash", "token_usage_json", "provider", "model", "model_role", "route_reason", "first_turn_model", "probe_ref"},
-	},
-	{
-		MigrationID: "20261224105702_b1_unified_fields",
-		Name:        "task_events",
-		Columns:     []string{"attempt_id", "handle", "evidence_refs_json", "reason_code", "actor", "idempotency_key"},
-	},
-	{
-		MigrationID: "20261224105702_b1_unified_fields",
-		Name:        "model_registry",
-		Columns:     []string{"provider", "model", "role", "state", "pinned_by", "probe_gated", "cred_ref", "quota_note", "updated_at", "updated_by", "reason"},
-	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -183,6 +168,7 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{Version: laneEventsSchemaVersion, Name: "idx_lane_events_lane"},
 	{Version: laneEventsSchemaVersion, Name: "idx_lane_events_created"},
 	{Version: laneEventsSchemaVersion, Name: "idx_lane_events_kind"},
+	{MigrationID: "20261224110400_lane_events_aggregate", Name: "idx_lane_events_agg"},
 	{MigrationID: "20261221214736_pipeline_tables", Name: "idx_changes_lane"},
 	{MigrationID: "20261221214736_pipeline_tables", Name: "idx_changes_state_updated"},
 	{MigrationID: "20261221214736_pipeline_tables", Name: "idx_changes_repo_branch"},

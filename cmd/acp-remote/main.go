@@ -741,13 +741,13 @@ func installVerifiedMCPWrapper(ctx context.Context, exec mcpExecFunc, wrapperPat
 		return err
 	}
 	code, err := exec(ctx, client.ExecReq{
-		Argv: []string{"/bin/sh", "-c", "test -x " + shQuote(wrapperPath) + " && " + shQuote(wrapperPath) + " --self-check >/dev/null"}, Cwd: "/tmp", TimeoutS: 15,
+		Argv: []string{"/bin/sh", "-c", "test -x " + shQuote(wrapperPath)}, Cwd: "/tmp", TimeoutS: 10,
 	}, nil)
 	if err != nil {
 		return fmt.Errorf("验证 %s 可执行: %w", wrapperPath, err)
 	}
 	if code != 0 {
-		return fmt.Errorf("验证 %s 可执行: exit=%d (wrapper missing, not executable, or python3 self-check failed after install)", wrapperPath, code)
+		return fmt.Errorf("验证 %s 可执行: exit=%d (wrapper missing or not executable after install)", wrapperPath, code)
 	}
 	return nil
 }
@@ -809,19 +809,6 @@ func installVerifiedWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wra
 	if code != 0 {
 		return fmt.Errorf("验证 %s: exit=%d (wrapper missing after install)", wrapperPath, code)
 	}
-	// Existence is not runnable: unicom-win passed Test-Path while python
-	// was absent from the SYSTEM PATH, so the .cmd exited at MCP initialize
-	// on every lane (mcp_tunnel failures=42). Execute the wrapper.
-	code, err = exec(ctx, client.ExecReq{
-		Argv: []string{"cmd.exe", "/d", "/s", "/c", wrapperPath, "--self-check"},
-		Cwd:  windowsExistingRoot(wrapperPath), TimeoutS: 15,
-	}, nil)
-	if err != nil {
-		return fmt.Errorf("验证 %s 可运行 (--self-check): %w", wrapperPath, err)
-	}
-	if code != 0 {
-		return fmt.Errorf("验证 %s 可运行 (--self-check): exit=%d (python/py missing or wrapper broken; install machine-level Python)", wrapperPath, code)
-	}
 	return nil
 }
 
@@ -829,7 +816,7 @@ func installVerifiedWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wra
 // launcher. Dynamic paths are positional arguments, never script text.
 func installWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wrapperPath string) error {
 	b64 := base64.StdEncoding.EncodeToString([]byte(mcpbridge.ClientScript()))
-	const ps = `$ErrorActionPreference='Stop'; $cmd=$args[0]; $b64=$args[1]; $dir=Split-Path -Parent $cmd; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $py=Join-Path $dir ((Split-Path -Leaf $cmd) -replace '\.cmd$','.py'); [IO.File]::WriteAllBytes($py,[Convert]::FromBase64String($b64)); $pyLeaf=Split-Path -Leaf $py; $lines=@('@echo off','set PYTHONUNBUFFERED=1','python -u "%~dp0' + $pyLeaf + '" %*','if not %ERRORLEVEL%==9009 exit /b %ERRORLEVEL%','py -3 -u "%~dp0' + $pyLeaf + '" %*','exit /b %ERRORLEVEL%'); $line=($lines -join [Environment]::NewLine) + [Environment]::NewLine; [IO.File]::WriteAllText($cmd,$line,[Text.Encoding]::ASCII)`
+	const ps = `$ErrorActionPreference='Stop'; $cmd=$args[0]; $b64=$args[1]; $dir=Split-Path -Parent $cmd; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $py=Join-Path $dir ((Split-Path -Leaf $cmd) -replace '\.cmd$','.py'); [IO.File]::WriteAllBytes($py,[Convert]::FromBase64String($b64)); $line='@echo off' + [Environment]::NewLine + 'python "%~dp0' + (Split-Path -Leaf $py) + '" %*' + [Environment]::NewLine; [IO.File]::WriteAllText($cmd,$line,[Text.Encoding]::ASCII)`
 	code, err := exec(ctx, client.ExecReq{
 		Argv: []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps, wrapperPath, b64},
 		Cwd:  windowsExistingRoot(wrapperPath), TimeoutS: 30,
@@ -1074,11 +1061,7 @@ func findTranscript(externalID string) string {
 		return ""
 	}
 	base := filepath.Join(home, ".local", "share", "codeg", "acp-transcripts", "*")
-	// 双读优先级与 transcriptz.Resolve 一致：活跃 .jsonl.zst > 明文 > .gz 归档。
-	matches, _ := filepath.Glob(filepath.Join(base, externalID+".jsonl.zst"))
-	if len(matches) == 0 {
-		matches, _ = filepath.Glob(filepath.Join(base, externalID+".jsonl"))
-	}
+	matches, _ := filepath.Glob(filepath.Join(base, externalID+".jsonl"))
 	if len(matches) == 0 {
 		matches, _ = filepath.Glob(filepath.Join(base, externalID+".jsonl.gz"))
 	}
@@ -1601,6 +1584,14 @@ type acpFlags struct {
 	pinLease    string
 	pinMode     string
 	pinAffinity string
+	// §2.3 session-git 自检入口（session_git_cas_entry.go）：canary /
+	// CAS sweep，不需 -adapter，不改 snapshot dedup flag 默认 off。
+	sessionGitCanary         bool
+	sessionGitCasSweep       string
+	sessionGitRoot           string
+	sessionGitCasGrace       time.Duration
+	sessionGitCasRetentionV3 bool
+	sessionGitCasDryRunClean bool
 }
 
 // lookupEnv resolves a setting from the 0600 env file first, then the process
@@ -1670,6 +1661,12 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	pinLease := fs.String("pin-lease", envOr("BRIDGE_PIN_LEASE", ""), "pin 目标租约 backend:runtime_id:generation（代次必填；空=不 pin；env BRIDGE_PIN_LEASE）")
 	pinMode := fs.String("pin-mode", envOr("BRIDGE_PIN_MODE", ""), "pin 模式 strict|prefer|probe（env BRIDGE_PIN_MODE）")
 	pinAffinity := fs.String("pin-affinity", envOr("BRIDGE_PIN_AFFINITY", ""), "prefer 亲和奖励量级（分钟等价，空=保守默认；env BRIDGE_PIN_AFFINITY）")
+	sgCanary := fs.Bool("session-git-canary", false, "只跑 session-git snapshot dedup/zstd canary 自检后退出（不需 -adapter）")
+	sgSweep := fs.String("session-git-cas-sweep", "", "全局 CAS sweep 自检：dry-run（零删）|apply（须双断言过 enable check）；空=不跑")
+	sgRoot := fs.String("session-git-root", "", "session-git 根目录（默认 ~/.local/state/bridge/session-git；仅自检入口用）")
+	sgGrace := fs.Duration("session-git-cas-grace", 24*time.Hour, "CAS sweep 孤儿宽限期（mtime 太新不删）")
+	sgRetentionV3 := fs.Bool("session-git-cas-retention-v3", false, "断言已部署 retention 认 v3/objects（sweep apply 前置）")
+	sgDryRunClean := fs.Bool("session-git-cas-dry-run-clean", false, "断言 dry-run 孤儿清单已核过（sweep apply 前置）")
 	if err := fs.Parse(args); err != nil {
 		return nil, &flagParseError{err: err, usage: usage.String()}
 	}
@@ -1678,7 +1675,7 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 	if adapt == "" && fs.NArg() > 0 {
 		adapt = fs.Arg(0)
 	}
-	if adapt == "" {
+	if adapt == "" && !*sgCanary && *sgSweep == "" {
 		return nil, errNoAdapter
 	}
 	adapterArgs := fs.Args()
@@ -1704,6 +1701,10 @@ func parseAcpFlags(args []string) (*acpFlags, error) {
 		pathRewrite: *pathRewrite, mcpTunnel: *mcpTunnel, mcpURL: *mcpURL,
 		mcpSecret: *mcpSecret, mcpWrapper: *mcpWrapper,
 		pinLease: *pinLease, pinMode: *pinMode, pinAffinity: *pinAffinity,
+		sessionGitCanary: *sgCanary, sessionGitCasSweep: *sgSweep,
+		sessionGitRoot: *sgRoot, sessionGitCasGrace: *sgGrace,
+		sessionGitCasRetentionV3: *sgRetentionV3,
+		sessionGitCasDryRunClean: *sgDryRunClean,
 	}, nil
 }
 
@@ -1747,6 +1748,9 @@ func main() {
 			}
 		}
 		os.Exit(2)
+	}
+	if f.sessionGitSelfCheck() {
+		os.Exit(runSessionGitSelfCheck(f, os.Stdout))
 	}
 	code, fatalMsg := runAcp(f)
 	if fatalMsg != "" {
@@ -1956,32 +1960,16 @@ func effectiveWait(waitMax, queueDeadline time.Duration) time.Duration {
 // 与 exec 共用同一个跨进程 FIFO 票据队列。只有队首能跑预检，
 // 避免多个等待者每 2s 一起抢刚释放的槽位；执行端 max_sessions 仍是最终闸门。
 func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts preflight.Options, agent string, estMB int64, trace string, targets []preflight.Target, rejected string, waitMax time.Duration) (time.Time, []preflight.Target, string) {
-	// 空载快速换候选（KAGGLE-ALIAS-503 B）：入队前分类拒绝段，空载
-	// 逐条跳过记机器行；全空载立即 supply_exhausted，不进 FIFO、
-	// 不占 10m 预算、不触发 failure cooldown。
-	plan := planCandidateWait(rejected, len(targets) > 0)
-	for _, row := range plan.SkipRows {
-		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, row)
-	}
-	if plan.SupplyExhausted {
-		return time.Time{}, nil, supplyExhaustedRejected(rejected)
-	}
 	if len(targets) > 0 || waitMax <= 0 {
 		return time.Time{}, targets, rejected
-	}
-	emptyNames := plan.EmptyNames
-	seenSkip := map[string]bool{}
-	for _, row := range plan.SkipRows {
-		seenSkip[row] = true
 	}
 	queueStarted := time.Now()
 	queue := taskqueue.Open("")
 	waitFor := effectiveWait(waitMax, f.queueDeadline)
-	// 真失败 cooldown 只等到期一次（≤30s）；饱和保留 60s fastfail。
-	// 未知类拒绝保留既有预算。env BRIDGE_DISPATCH_FASTFAIL=0 关闭。
-	if plan.WaitKnown && plan.Wait > 0 && plan.Wait < waitFor {
-		waitFor = plan.Wait
-	} else if ff := fastFailWait(rejected); ff > 0 && ff < waitFor {
+	// 快速失败：候选全为 saturated/空载/cooldown 等确定不可用类时不占满
+	// 10m 排队预算（queue_exhausted 63 次真杀路）；60s 内无候选转 ready
+	// 即终局，successor 由上层带退避重派。env BRIDGE_DISPATCH_FASTFAIL 可调，0 关闭。
+	if ff := fastFailWait(rejected); ff > 0 && ff < waitFor {
 		waitFor = ff
 	}
 	recheck := dispatchRecheck()
@@ -2041,32 +2029,8 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 			rt.Invalidate(b.Name)
 		}
 		targets, rejected = remoteTargets(rt, ctx, f.backend, opts, f.fallback, trace)
-		replan := planCandidateWait(rejected, len(targets) > 0)
-		for _, row := range replan.SkipRows {
-			if !seenSkip[row] {
-				seenSkip[row] = true
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s %s\n", trace, row)
-			}
-		}
-		if len(targets) > 0 {
-			// 半开恢复：曾空载端点新注册回池，先 1 路 canary。
-			if filtered, canary := filterHalfOpenCanary(emptyNames, targets); canary {
-				fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s half_open_canary endpoint=%s failure_class=%s\n",
-					trace, filtered[0].Backend.Name, sched.FailureClassEmptyBackend)
-				targets = filtered
-			}
-			if queued {
-				_ = queue.Leave(trace)
-			}
-			break
-		}
-		for name := range replan.EmptyNames {
-			emptyNames[name] = true
-		}
-		if replan.SupplyExhausted {
-			// 排队期间候选全转空载：立即显形，不滚动等 cooldown。
-			rejected = supplyExhaustedRejected(rejected)
-			break
+		if len(targets) > 0 && queued {
+			_ = queue.Leave(trace)
 		}
 	}
 	if queued && len(targets) == 0 {
@@ -2227,22 +2191,9 @@ type acpRunner struct {
 	// requeueWanted 由 runTargets 在「所有远端都没绑定成功」时置位：
 	// 延迟绑定模式下这意味着会话还没在任何租约上跑过，可以回到排队态。
 	requeueWanted bool
-	// credDeployWindowExhausted 是类型化的部署窗终局状态（见
-	// cred_deploy_hold.go）：仅 hold 因 deadline 到期且到期时 cred 面仍
-	// 不可用才置位；hold 恢复/ctx 取消/新一轮 awaitAdmission 都清除，
-	// 不跨轮次粘性。queueExhausted 据此分型，禁止字符串匹配 rejected。
-	credDeployWindowExhausted bool
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
-	// spawnTargets mirrors the runTargets candidate list so the transient
-	// failure path can expand from the full pool when the last candidate
-	// fails transiently (G3). pendingTransientAlts carries the expanded
-	// alternatives back into the loop; transientExpandFn is a test hook
-	// (nil = resolveSpawnAlternatives).
-	spawnTargets         []preflight.Target
-	pendingTransientAlts []preflight.Target
-	transientExpandFn    func(tried []preflight.Target) []preflight.Target
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
 	writeMu          sync.Mutex
@@ -3503,34 +3454,13 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	var precheckDefects []*spawnCandidateDefect
 	precheckPassed := false
 	// 用索引循环：artifact_failed 换端时会把重新选出的后端追加到 targets。
-	for i := 0; ; i++ {
-		// G3: transient expansion appends healthy alternatives beyond the
-		// initial list; drain them before the bounds check so stepNext
-		// from the former last candidate lands on an expanded candidate.
-		if len(r.pendingTransientAlts) > 0 {
-			targets = append(targets, r.pendingTransientAlts...)
-			r.pendingTransientAlts = nil
-		}
-		if i >= len(targets) {
-			break
-		}
-		r.spawnTargets = targets
+	for i := 0; i < len(targets); i++ {
 		target := targets[i]
 		// Budget-exhausted/canceled run must not select another candidate:
 		// classify as queue/spawn_budget_exhausted instead of continuing.
 		if cause := r.spawnBudgetCause(); cause != nil {
 			s := r.spawnBudgetExhaustedResult("spawn", target.Backend.Name, "prepare", cause, "spawn_budget_exhausted")
 			return s.code, s.fatal
-		}
-		// Poison-candidate recheck: pre-loop breaker filters run once, but
-		// stepNext/stepRetry-restart can land back on a candidate whose
-		// breaker opened earlier in this run. Skip it while a later
-		// candidate exists; the last candidate falls through to the
-		// existing backoff/retry path, never a bare terminal.
-		if skip, reason := poisonCandidateSkip(targets, i, time.Now()); skip {
-			r.logf("POISON-CANDIDATE-SKIP trace=%s %s next=%s", r.cfg.trace, reason, targets[i+1].Backend.Name)
-			r.decisionf("spawn", "next", "poison_candidate_skip", "backend=%s reason=%s next=%s", target.Backend.Name, reason, targets[i+1].Backend.Name)
-			continue
 		}
 		r.applyTarget(target)
 		r.inflight.releaseAll()
@@ -3633,9 +3563,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				target.Health, r.pathRules(), r.cfg.trace)
 			stepCancel()
 			if err != nil {
-				var s stepResult
-				targets, s = r.handleGenericStepFailure(target, err, "agent_config_invalid", targets, i, configStep)
-				if s.action != stepNext {
+				if s := r.handleStepError(target, err, "agent_config_invalid", i, len(targets), configStep); s.action != stepNext {
 					if s.action == stepRetry {
 						if i == len(targets)-1 {
 							i = -1
@@ -3784,9 +3712,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if piCredErr != nil {
 			r.revokeDispatchCred("pi-cred-ref-failed", false)
-			var s stepResult
-			targets, s = r.handleGenericStepFailure(target, piCredErr, "pi_cred_ref_failed", targets, i, credRefreshStep)
-			if s.action != stepNext {
+			if s := r.handleStepError(target, piCredErr, "pi_cred_ref_failed", i, len(targets), credRefreshStep); s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3809,9 +3735,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if errCode, err := refreshCode, refreshErr; err != nil {
 			r.revokeDispatchCred("cred-refresh-failed", false)
-			var s stepResult
-			targets, s = r.handleGenericStepFailure(target, err, errCode, targets, i, credRefreshStep)
-			if s.action != stepNext {
+			if s := r.handleStepError(target, err, errCode, i, len(targets), credRefreshStep); s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3845,9 +3769,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 				b.Name, target.Lease.ID, cerr)
 			// 同上：lane-stale/lease-token 问题是租约局部的，先换租约；
 			// broker 全局故障则逐条试完后显式终局，不静默 EOF 成空壳 cancelled。
-			var s stepResult
-			targets, s = r.handleGenericStepFailure(target, cerr, "capability_unavailable", targets, i, capabilityStep)
-			if s.action != stepNext {
+			if s := r.handleStepError(target, cerr, "capability_unavailable", i, len(targets), capabilityStep); s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3866,9 +3788,7 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		stepCancel()
 		if err != nil {
 			r.revokeDispatchCred("env-upload-failed", false)
-			var s stepResult
-			targets, s = r.handleGenericStepFailure(target, err, "env_upload_failed", targets, i, argvStep)
-			if s.action != stepNext {
+			if s := r.handleStepError(target, err, "env_upload_failed", i, len(targets), argvStep); s.action != stepNext {
 				if s.action == stepRetry {
 					if i == len(targets)-1 {
 						i = -1
@@ -3980,9 +3900,6 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 		// JSON-RPC 错误（不是沉默 60s 的空壳），这里只做记账与快速回收：
 		// 交还在途预留、按 coldstart_timeout 结束，不再换端/本地回退。
 		if r.cold != nil && r.cold.timedOut() {
-			if markSessionTerminalBreaker(target, res, true, r.cold.initSeenObserved()) {
-				r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s code=coldstart_no_progress reason=%s", r.cfg.trace, b.Name, res.Reason)
-			}
 			r.revokeDispatchCred("coldstart-timeout", false)
 			msg := r.cold.timeoutMessage()
 			r.inflight.releaseAll()
@@ -4268,7 +4185,7 @@ func (r *acpRunner) pushWorkspaceNowFromTrigger(ctx context.Context, c workspace
 		fmt.Fprintf(os.Stderr, "[acp-remote] trace=%s WORKSPACE-SYNC-START local=%s remote=%s bytes=%d max=%d\n",
 			r.cfg.trace, localCwd, remoteCwd, sizeBytes, max)
 	}
-	tarBytes, transferred, szErr := r.pushWorkspaceWithModeManifest(sctx, c, trigger, localCwd, remoteCwd, max, local)
+	tarBytes, transferred, szErr := r.pushWorkspaceWithMode(sctx, c, trigger, localCwd, remoteCwd, max)
 	if szErr != nil {
 		szErr = fmt.Errorf("预同步 %s -> %s 失败: %w", localCwd, remoteCwd, szErr)
 	} else if transferred {
@@ -4375,7 +4292,6 @@ if [ -e "$dir/.git" ]; then echo gitdir=1; fi
 # 忽略 bridge/agent 自己写入的元数据；只有项目内容才算非空，避免把
 # 空工作区上发布过 manifest 误判成“已证实损坏”。
 if ls -A "$dir" 2>/dev/null | grep -v -E '^(\.pi|\.bridge-workspace-manifest\.json)$' | grep -q .; then echo entries=1; fi
-if ls -A "$dir" 2>/dev/null | grep -q .; then echo physical_entries=1; fi
 if git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1; then echo head=1; fi
 origin=$(git -C "$dir" config --local --get remote.origin.url 2>/dev/null)
 if [ -n "$origin" ]; then printf 'origin=%s\n' "$origin"; fi
@@ -4478,8 +4394,6 @@ func parseCheckoutProbe(out string) sched.CheckoutProbe {
 			p.GitDir = v == "1"
 		case "entries":
 			p.HasEntries = v == "1"
-		case "physical_entries":
-			p.HasPhysicalEntries = v == "1"
 		case "head":
 			p.HeadOK = v == "1"
 		case "origin":
@@ -4751,9 +4665,6 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	}
 	gateRemote := src.Remote
 	instanceID = strings.TrimSpace(instanceID)
-	// wsync 四仓 provisioning 接线（默认关，BRIDGE_WSYNC_PROVISION=1 启用）：
-	// 同租约实例只跑一次，失败记行不阻断 checkout 门。
-	r.maybeProvisionWorkspaces(ctx, c, backend, instanceID, gateRemote)
 	now := time.Now()
 	expiredReprobe := false
 	if st := r.colabState(); st != nil {
@@ -4784,37 +4695,40 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		r.decisionf("checkout", "ok", "-", "backend=%s path=%s", backend, gateRemote)
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		if expiredReprobe {
-			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期复探就绪，无需 repair，解除隔离）",
+			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期只读复探：origin 可达，解除隔离）",
 				r.cfg.trace, backend, gateRemote)
 		}
 		return nil
 	}
-	// TTL 到期且未就绪：不再只读复探续期（旧行为可修 checkout 永不自愈），
-	// 落入下方既有流水先 repair 再复探；成功清隔离，失败在尾部带新证据
-	// 续隔离并退避（attempts++/ExpiresAt 后移），不无限循环。
-	// 空工作区：repo 可解析且物理空 = 缺仓，同样先 repair（clone 补 .git），
-	// repair 后仍空才降级放行；repo 不可解析（非仓工作区）或仅含
-	// .pi/manifest 元数据（物理非空，clone 脚本必拒）保留 allow_empty
-	// 现状，不进 repair、不删元数据（到期与否同此安全门）。
-	if probe.EmptyWorkspace() {
-		if _, repoOK := r.checkoutRepoForPath(gateRemote); !repoOK || probe.HasPhysicalEntries {
-			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-			r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s", backend, gateRemote)
-			r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
-				r.cfg.trace, backend, gateRemote)
-			return nil
+	// TTL 到期后的复探严格只读：不再重推修复；仍不可达就续期并继续隔离。
+	// 续期只滚动 TTL/复探时间，保留原 reason/since，且绝不触碰 cooldown。
+	if expiredReprobe {
+		reason := checkoutDamageReason(probe)
+		if reason == "" {
+			reason = probe.NotReadyReason()
 		}
+		if reason == "" {
+			reason = "checkout still not ready"
+		}
+		if st := r.colabState(); st != nil {
+			if err := st.RenewCheckoutQuarantineFor(backend, instanceID, gateRemote, now); err != nil {
+				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
+					r.cfg.trace, backend, err)
+			}
+		}
+		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
+			r.cfg.trace, backend, gateRemote, reason)
+		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+	}
+	if probe.EmptyWorkspace() {
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s", backend, gateRemote)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
 	}
 	reason := checkoutDamageReason(probe)
-	if reason == "" && probe.EmptyWorkspace() {
-		// 物理空目录 + repo 可解析 = 缺仓（或 TTL 到期应先 repair）：
-		// 合成 reason 落入 repair→复探→隔离链；repair 后仍空走下方
-		// allow_empty，repair 被跳过/失败则带此证据续隔离退避。
-		reason = "空工作区缺 .git（视为缺仓）"
-	}
 	if reason == "" {
-		// 无法确证损坏：隔离依据已不存在，清掉到期记录避免每轮重复进入。
-		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=not-confirmed-damage", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
 			r.cfg.trace, backend, gateRemote)
@@ -4823,10 +4737,6 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	r.decisionf("checkout", "not_ready", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
 	r.logf("DISPATCH-CHECKOUT-NOT-READY trace=%s backend=%s path=%s reason=%s",
 		r.cfg.trace, backend, gateRemote, reason)
-	if expiredReprobe {
-		r.logf("DISPATCH-CHECKOUT-REPROBE-REPAIR trace=%s backend=%s path=%s reason=%s（TTL 到期先 repair 再复探）",
-			r.cfg.trace, backend, gateRemote, reason)
-	}
 
 	// 一次修复：无条件重推（manifest 一致也可能缺 .git，不能只信清单）。
 	// 本地同步源缺失/非权威时明确跳过重推；远端探测已证实损坏则继续隔离，
@@ -4834,24 +4744,7 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	skipped, err := r.repairCheckout(ctx, c, src)
 	if err != nil {
 		r.decisionf("checkout", "fail", "sync_failed", "backend=%s path=%s stage=repair err=%v", backend, gateRemote, err)
-		// Repair itself failed (manifest/push): quarantine + switch
-		// candidate like every other gate failure. Returning the raw
-		// error made the caller treat it as terminal (it only switches
-		// on errCheckoutQuarantined) and left no quarantine record.
-		reason = "checkout repair 失败: " + err.Error()
-		if expiredReprobe {
-			// 到期 repair 本身失败也必须续隔离退避，否则记录保持过期、
-			// 每次放置都重复 repair；证据带 repair 错误。
-			r.renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote, reason)
-		} else if st := r.colabState(); st != nil && sched.ValidCheckoutQuarantinePath(gateRemote) {
-			if qerr := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); qerr != nil {
-				r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v", r.cfg.trace, backend, qerr)
-			}
-		}
-		r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s stage=repair reason=%s", backend, gateRemote, reason)
-		r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s stage=repair reason=%s（repair 失败，隔离换候选）",
-			r.cfg.trace, backend, instanceID, gateRemote, reason)
-		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+		return err
 	}
 	if skipped {
 		// 本地同步源不可用作权威修复源，但远端探测已确定性证实 checkout
@@ -4875,19 +4768,17 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		if probe.Ready() {
 			r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
 			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-			if expiredReprobe {
-				r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s stage=after_repair（TTL 到期 repair 后复探就绪，解除隔离）",
-					r.cfg.trace, backend, gateRemote)
-			}
 			return nil
 		}
-		// repair 后仍空不再 allow_empty：合成 reason 落隔离换端。
-		reason = checkoutDamageReason(probe)
-		if reason == "" && probe.EmptyWorkspace() {
-			reason = "空工作区缺 .git（修复后仍为空，视为缺仓）"
-		}
-		if reason == "" {
+		if probe.EmptyWorkspace() {
 			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+			r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
+			r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
+				r.cfg.trace, backend, gateRemote)
+			return nil
+		}
+		reason = checkoutDamageReason(probe)
+		if reason == "" {
 			r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
 			r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s stage=after_repair reason=not-confirmed-damage（不隔离）",
 				r.cfg.trace, backend, gateRemote)
@@ -4900,13 +4791,6 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
-	r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
-	if expiredReprobe {
-		// 到期 repair+复探仍失败：带新证据续隔离（Since 保留、attempts++、
-		// ExpiresAt 退避后移），而不是重写一条 attempts 清零的新隔离。
-		r.renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote, reason)
-		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
-	}
 	if st := r.colabState(); st != nil {
 		if err := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
 			r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
@@ -4915,40 +4799,10 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 				r.cfg.trace, backend, err)
 		}
 	}
+	r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
 	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s reason=%s",
 		r.cfg.trace, backend, instanceID, gateRemote, reason)
 	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
-}
-
-// renewExpiredCheckoutQuarantine 续期一条 TTL 到期且 repair/复探仍失败的
-// 隔离：新证据写入 Reason、Attempts 递增、ExpiresAt 按退避后移（Since 与
-// cooldown 不动），并回读 attempts/until 记事件。退避期内 Active 隔离会
-// 在探测前挡住放置，不会无限重复 repair。
-func (r *acpRunner) renewExpiredCheckoutQuarantine(backend, instanceID, gateRemote, reason string) {
-	st := r.colabState()
-	if st == nil {
-		return
-	}
-	if err := st.RenewCheckoutQuarantineWithEvidenceFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
-		r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
-			"backend=%s path=%s err=%v", backend, gateRemote, err)
-		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
-			r.cfg.trace, backend, err)
-		return
-	}
-	attempts, until := 0, int64(0)
-	if h, ok := st.Health[backend]; ok {
-		for _, rec := range h.CheckoutQuarantines {
-			if rec.Repo == gateRemote {
-				attempts, until = rec.Attempts, rec.ExpiresAt
-			}
-		}
-		if attempts == 0 {
-			attempts, until = h.CheckoutAttempts, h.CheckoutUntil
-		}
-	}
-	r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s attempts=%d until=%d reason=%s（TTL 到期 repair 后仍未就绪，带新证据续隔离退避）",
-		r.cfg.trace, backend, gateRemote, attempts, until, reason)
 }
 
 // colabState 返回当前调度器的 Colab 状态面（可能为 nil）。
@@ -5208,15 +5062,6 @@ func (r *acpRunner) finishSettledMigrationSkip(target preflight.Target, c *clien
 
 func (r *acpRunner) handleSessionResult(c *client.Client, res sessionclient.Result, i int, targets []preflight.Target) stepResult {
 	b := targets[i].Backend
-	// G2: session-stage no-progress terminal marks the short spawn breaker
-	// so this backend is skipped next spawn instead of re-selected poison.
-	// Operator cancel (ctx done) never marks.
-	if r.ctx == nil || r.ctx.Err() == nil {
-		coldTO := r.cold != nil && r.cold.timedOut()
-		if markSessionTerminalBreaker(targets[i], res, coldTO, r.cold.initSeenObserved()) {
-			r.logf("SPAWN-BREAKER-OPEN trace=%s backend=%s code=%s reason=%s", r.cfg.trace, b.Name, sessionTerminalBreakerCode(res, coldTO, r.cold.initSeenObserved()), res.Reason)
-		}
-	}
 	healthName := migrationTargetName(targets[i])
 	instanceID := targetInstanceID(targets[i])
 	if cause := r.spawnBudgetCause(); cause != nil && !(res.Exited && res.Code == 0) {

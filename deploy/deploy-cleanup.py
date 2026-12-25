@@ -104,7 +104,8 @@ def _run(argv, timeout=120):
 
 def _cleanup_images(args, effective_apply, out):
     res = {"source": "images", "candidates": 0, "deleted": 0, "failed": 0,
-           "skipped": False, "error": ""}
+           "skipped": False, "error": "", "reclaimed_bytes": 0,
+           "container_candidates": 0, "containers_removed": 0}
     mod = _load_image_retention()
     disabled = _truthy(os.environ.get(mod.ENV_DISABLED))
     if disabled:
@@ -150,23 +151,41 @@ def _cleanup_images(args, effective_apply, out):
             return res
         source_label = "docker"
     running, live, records, errors = mod.normalize_inventory(doc)
+    containers = mod.normalize_containers(doc)
     plan, skipped = mod.plan_retention(
-        records, running, live, args.repo_prefix, keep, errors)
-    candidates = [p for p in plan if p.get("decision") == "delete-candidate"]
+        records, running, live, args.repo_prefix, keep, errors,
+        container_protected_ids=mod.protected_container_image_ids(containers))
+    candidates = sorted(
+        [p for p in plan if p.get("decision") == "delete-candidate"],
+        key=lambda c: (c.get("ts") or 0, c["id"]))
     res["candidates"] = len(candidates)
     res["source_label"] = source_label
     res["kept_rollbacks"] = keep
     if errors:
         res["error"] = "inventory-errors:%s" % ",".join(errors[:3])
+    cont_candidates = mod.plan_container_candidates(
+        containers, {c["id"] for c in candidates})
+    res["container_candidates"] = len(cont_candidates)
     if not effective_apply or args.inventory:
+        res["reclaimed_bytes"] = sum(c.get("size_bytes") or 0
+                                     for c in candidates
+                                     if c.get("size_known"))
         for c in candidates:
             _emit(out, "item", source="images", action="would-delete",
                   id=c["id"], repo=c.get("repo"), created_ts=c.get("ts"),
+                  size_bytes=c.get("size_bytes") or 0,
                   reason="older-than-live-plus-%d-rollbacks" % keep)
+        for cont in cont_candidates:
+            _emit(out, "item", source="images",
+                  action="would-delete-container", id=cont["id"],
+                  image_id=cont["image_id"], state=cont["state"])
         return res
     lines = []
+    stats = {}
     deleted, rc = mod.run_docker_prune(
-        candidates, args.repo_prefix, lines.append)
+        candidates, args.repo_prefix, lines.append, stats=stats)
+    res["reclaimed_bytes"] = stats.get("reclaimed_bytes", 0)
+    res["containers_removed"] = stats.get("containers_removed", 0)
     for line in lines:
         action = "delete" if line.startswith("deleted ") else "image-result"
         _emit(out, "item", source="images", action=action, detail=line)
