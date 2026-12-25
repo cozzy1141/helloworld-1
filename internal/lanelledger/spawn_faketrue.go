@@ -1,5 +1,11 @@
 package lanelledger
 
+import (
+	"os"
+	"strconv"
+	"strings"
+)
+
 // Fake true-row intercept: with zero executor agents there is no spawn
 // sample denominator, so a guard verdict of PASS or a cancelled rate of
 // 0% cannot be a true row — it is fabricated. Honest UNKNOWN with nil
@@ -40,4 +46,21 @@ func ApplyFakeTrueRowGuard(g SpawnGuard, agents *int) SpawnGuard {
 		g.Verdict = "UNKNOWN"
 	}
 	return g
+}
+
+// ResolveSpawnGuardAgents: explicit option > env BRIDGE_SPAWN_GUARD_AGENTS
+// > nil (unknown, never guessed 0). Invalid env is unknown.
+func ResolveSpawnGuardAgents(opt *int) *int {
+	if opt != nil {
+		return opt
+	}
+	raw := strings.TrimSpace(os.Getenv("BRIDGE_SPAWN_GUARD_AGENTS"))
+	if raw == "" {
+		return nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return nil
+	}
+	return &n
 }
