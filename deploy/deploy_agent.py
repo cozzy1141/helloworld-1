@@ -845,7 +845,7 @@ def check_gates(args, state_dir: Path, control_env: dict, conn, state, persist=T
 def run_deployment_cleanup(args, state_dir: Path, run_id: str, status: str):
     """Run deploy/deploy-cleanup.py on the post-deploy PASS path.
 
-    Keeps live image + 2 rollbacks, newest 1 DB snapshot (+ current run), and
+    Keeps live image + 1 rollback, newest 1 DB snapshot (+ current run), and
     removes stale -bak-* containers. Never called on FAIL/ROLLED_BACK/UNKNOWN;
     the script itself also refuses destructive work unless --status PASS.
     Failures are reported in the deploy report, never converted into a failed

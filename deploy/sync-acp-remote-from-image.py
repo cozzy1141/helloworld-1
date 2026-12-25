@@ -96,6 +96,18 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def backup_file(src: Path, dst: Path) -> str:
+    """Back up by hardlink when possible (zero extra bytes; the old binary
+    stays reachable for manifest rollback without a 15MB copy per deploy).
+    Falls back to copy across filesystems. Returns the mode used."""
+    try:
+        os.link(src, dst)
+        return "hardlink"
+    except OSError:
+        shutil.copy2(src, dst)
+        return "copy"
+
+
 def atomic_install(src: Path, dst: Path) -> None:
     """同目录临时文件 + fsync + os.replace 原子替换。保留原属主（root 时）。"""
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -340,7 +352,7 @@ def run_sync(args: argparse.Namespace) -> int:
                     backup_run_dir = new_backup_run_dir(backup_root)
                 backup_path = backup_run_dir / rel
                 backup_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, backup_path)
+                backup_mode = backup_file(target, backup_path)
                 if sha256_file(backup_path) != old_sha or file_size(backup_path) != old_size:
                     raise SyncError("备份校验失败: %s" % backup_path)
                 backup_at = utc_now()
@@ -353,6 +365,7 @@ def run_sync(args: argparse.Namespace) -> int:
                     "backup_sha256": old_sha,
                     "backup_size": old_size,
                     "backup_at": backup_at,
+                    "backup_mode": backup_mode,
                     "action": "updated",
                 })
                 manifest["targets"].append(rec)

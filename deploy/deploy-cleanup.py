@@ -127,7 +127,7 @@ def _cleanup_images(args, effective_apply, out):
             keep = int(str(raw_keep).strip(), 10)
         except ValueError:
             keep = mod.DEFAULT_KEEP_ROLLBACKS
-    if keep < 2 or keep > 100:
+    if keep < 1 or keep > 100:
         keep = mod.DEFAULT_KEEP_ROLLBACKS
     if args.inventory:
         try:
