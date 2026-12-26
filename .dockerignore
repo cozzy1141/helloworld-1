@@ -26,3 +26,17 @@ docs/
 test/
 README.md
 Makefile
+
+# 高风险清除P2(2026-12-27)
+reports/
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*
+**/.env
+**/.env.*
+**/*.token
+**/credentials*.json
+**/*secret*.json
