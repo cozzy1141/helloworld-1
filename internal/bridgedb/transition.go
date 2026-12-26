@@ -3,6 +3,7 @@ package bridgedb
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -180,15 +181,42 @@ func (s *Store) recordRejectionSample(ctx context.Context, taskID, from, to, act
 	if !sample {
 		return
 	}
-	var cnt int
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT count FROM transition_rejections WHERE task_id=? AND from_state=? AND to_state=? AND reason_code=? AND actor_class=? AND window_bucket=?`,
-		taskID, from, to, reason, actor, window).Scan(&cnt); err == nil && cnt == 1 {
-		_, _ = s.db.ExecContext(ctx,
-			`INSERT INTO task_events(task_id,kind,from_state,to_state,source,reason,payload_json,created_at,reason_code,actor)
-			 VALUES(?,'transition_rejected_sample',?,?,?,?, '{}',?,?,?)`,
-			taskID, from, to, actor, reason, now, reason, actor)
+	// K-V per-task attribution sample: at most one row per
+	// (task_id, reason_code) per 1h window bucket, regardless of
+	// from/to/actor tuple, so a diverging task cannot flood
+	// task_events (1.486M-row lesson) while the aggregate above stays
+	// exact. The NOT EXISTS guard makes the cap one atomic statement.
+	// Exit condition: retire/shrink this sample when shadow enforce
+	// lands and per-task attribution is no longer needed for the
+	// S1-2 >=20-sample acceptance; the aggregate remains the truth.
+	// Payload aligns with the K-U collector: reason_code column +
+	// payload shadow_red (true only for true divergence;
+	// known_legacy is explicitly false so it never reads as a red).
+	payload := map[string]any{
+		"reason_code": reason,
+		"from_state":  from,
+		"to_state":    to,
 	}
+	switch reason {
+	case "shadow_divergence":
+		payload["shadow_red"] = true
+	case "shadow_divergence_known_legacy":
+		payload["shadow_red"] = false
+	}
+	payloadJSON, err := json.Marshal(payload)
+	if err != nil {
+		payloadJSON = []byte("{}")
+	}
+	windowStart := window * 60 * 60 * 1000
+	_, _ = s.db.ExecContext(ctx,
+		`INSERT INTO task_events(task_id,kind,from_state,to_state,source,reason,payload_json,created_at,reason_code,actor)
+		 SELECT ?,'transition_rejected_sample',?,?,?,?,?,?,?,?
+		 WHERE NOT EXISTS (
+		   SELECT 1 FROM task_events
+		   WHERE task_id=? AND kind='transition_rejected_sample'
+		     AND reason_code=? AND created_at>=? AND created_at<?)`,
+		taskID, from, to, actor, reason, string(payloadJSON), now, reason, actor,
+		taskID, reason, windowStart, windowStart+60*60*1000)
 }
 
 // Transition is the single state-write entry. Shadow judges and
