@@ -42,10 +42,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-_HF = HERE.parent.parent  # hidden_files/
-DEFAULT_GATE = _HF / "trunk-fanout-20261225/b-combination-gate/combination_gate.py"
-DEFAULT_CANARY = _HF / "trunk-fanout-20261225/c-canary/canary_probe.py"
-DEFAULT_SHADOW = _HF / "trunk-shadow1-20261225/b-implement/shadow_runner.py"
+DEFAULT_GATE = HERE / "combination_gate.py"
+DEFAULT_CANARY = HERE / "canary_probe.py"
+DEFAULT_SHADOW = HERE / "shadow_runner.py"
 _TRUTHY = {"1", "true", "yes", "on"}
 
 

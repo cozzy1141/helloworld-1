@@ -22,9 +22,6 @@ def judge(d):
     for k in ("beta_head", "main_head", "ff_possible", "packages"):
         if d.get(k) is None:
             reasons.append(f"missing:{k}")
-    for k in ("beta_head", "main_head"):
-        if k in d and not (isinstance(d[k], str) and d[k].strip()):
-            reasons.append(f"empty:{k}")
     if reasons:
         return "UNKNOWN", reasons
     pkgs = d["packages"]

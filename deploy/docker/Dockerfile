@@ -20,6 +20,14 @@
 #   - 不带 systemd：relay/serve 本身就是单进程，信号由 PID 1 直接处理。
 
 ARG GO_VERSION=1.27
+# acp-base digest pin（2026-12-24 开源C）：executor/control 的 apk+acp-bun
+# 大层拆独立 base 镜像，CNB 先 ensure-base-image.sh 构建/复用并按
+# ghcr.io/stickland1101/bridge-acp-base@sha256:<digest> 传入；本地默认
+# 用同文件 acp-base stage，零外部依赖。acp 不升级则 base digest 不变，
+# 所有版本共享同一大层（此前每版 unique 717MB）。
+ARG BRIDGE_BASE_IMAGE=acp-base
+# 固定时间戳保层可复现：动态值（commit 时间）会每版破缓存，须恒定 0。
+ARG SOURCE_DATE_EPOCH=0
 
 # ---------- 编译 ----------
 FROM golang:${GO_VERSION}-alpine AS build
@@ -70,6 +78,28 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/acp-remote ./cmd/acp-remote
 
+
+# ---------- acp-base：apk 工具集 + acp-bun（digest pin 的共享大层） ----------
+# executor 与 control 的 apk 并集 + claude-agent-acp 发布包。只在 acp
+# 版本/apk 集变化时重建；其余版本 FROM 同一 digest，层零新增。
+FROM alpine:3.22 AS acp-base
+RUN apk add --no-cache ca-certificates tzdata bash git openssh-client curl procps \
+        su-exec nodejs npm python3 py3-yaml rsync wget
+ARG CLAUDE_AGENT_ACP_VERSION=0.109.1
+ARG CLAUDE_AGENT_ACP_SHA256=e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70
+RUN mkdir -p /opt/bridge/acp-bun \
+    && cd /tmp \
+    && curl -fsSL -o claude-agent-acp.tar.gz "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v${CLAUDE_AGENT_ACP_VERSION}/claude-agent-acp-linux-x64.tar.gz" \
+    && echo "${CLAUDE_AGENT_ACP_SHA256}  claude-agent-acp.tar.gz" | sha256sum -c - \
+    && tar -xzf claude-agent-acp.tar.gz -C /opt/bridge/acp-bun \
+    && chmod 0755 /opt/bridge/acp-bun/claude-agent-acp /opt/bridge/acp-bun/claude \
+    && rm -f claude-agent-acp.tar.gz \
+    && chmod -R a+rX /opt/bridge/acp-bun \
+    && find /opt/bridge/acp-bun -exec touch -d @0 {} + \
+    && test -x /opt/bridge/acp-bun/claude-agent-acp
+LABEL org.opencontainers.image.title="bridge-acp-base" \
+      org.opencontainers.image.description="shared apk + acp-bun base layer, digest-pinned"
+
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
 
@@ -104,14 +134,12 @@ ENTRYPOINT ["/usr/local/bin/entrypoint"]
 CMD ["relay"]
 
 # ---------- 执行端：serve ----------
-FROM alpine:3.22 AS executor
+FROM ${BRIDGE_BASE_IMAGE} AS executor
 
 # bash/git/ssh 是 agent 在 workspace 里工作的最低工具集；node/python/pi/claude
 # 等运行时请按需从本镜像扩展（见 docs/docker-deploy.md "扩展执行端镜像"）。
 # nodejs/npm 在此是必需的：pi-acp adapter 是 Node 包，运行时也要 node。
-RUN apk add --no-cache ca-certificates tzdata bash git openssh-client curl procps \
-        su-exec nodejs npm \
-    && addgroup -g 10001 bridge \
+RUN addgroup -g 10001 bridge \
     && adduser -D -u 10001 -G bridge -h /home/bridge -s /bin/bash bridge \
     && mkdir -p /work /home/bridge/.local/state \
     && chown -R bridge:bridge /work /home/bridge
@@ -156,15 +184,9 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/he
 # 路径 /opt/bridge/*：需同步把 BRIDGE_ROOTS 加上 /opt/bridge（executor.env），
 # 否则 bridge 后端会以 403 拒绝该 adapter 路径。
 # pi CLI（/usr/local/bin/pi）仍由宿主挂载提供（与 node/python 同属 agent 运行时）。
-ARG CLAUDE_AGENT_ACP_VERSION=0.109.1
-ARG CLAUDE_AGENT_ACP_SHA256=e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70
-RUN mkdir -p /opt/bridge/acp-bun /opt/bridge/pi-acp-pkg \
-    && cd /tmp \
-    && curl -fsSL -o claude-agent-acp.tar.gz "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v${CLAUDE_AGENT_ACP_VERSION}/claude-agent-acp-linux-x64.tar.gz" \
-    && echo "${CLAUDE_AGENT_ACP_SHA256}  claude-agent-acp.tar.gz" | sha256sum -c - \
-    && tar -xzf claude-agent-acp.tar.gz -C /opt/bridge/acp-bun \
-    && chmod 0755 /opt/bridge/acp-bun/claude-agent-acp /opt/bridge/acp-bun/claude \
-    && rm -f claude-agent-acp.tar.gz \
+# acp-bun 已在 acp-base 大层（digest pin），此处只装 pi-acp。
+RUN mkdir -p /opt/bridge/pi-acp-pkg \
+    && test -x /opt/bridge/acp-bun/claude-agent-acp \
     && npm install --prefix /tmp/pi-acp-install --no-audit --no-fund "pi-acp@0.0.35" \
     && cp -r /tmp/pi-acp-install/node_modules/pi-acp/. /opt/bridge/pi-acp-pkg/ \
     && mkdir -p /opt/bridge/pi-acp-pkg/node_modules \
@@ -314,10 +336,9 @@ ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 #   并给 uid 1000 补一个 /etc/passwd 入口（collin，home /home/bridge）：
 #   没有它，Go 的 user.Current() 与 ssh 的 getpwuid 都会失败，
 #   dash 读不到 backends.json、executor-link 的 ssh 连不上执行端。
-FROM alpine:3.22 AS control
+FROM ${BRIDGE_BASE_IMAGE} AS control
 
-RUN apk add --no-cache ca-certificates tzdata bash git python3 py3-yaml rsync openssh-client curl wget procps nodejs npm \
-    && mkdir -p /home/bridge \
+RUN mkdir -p /home/bridge \
     && chown 1000:1000 /home/bridge \
     && addgroup -g 1000 collin \
     && adduser -D -u 1000 -G collin -h /home/bridge -s /bin/bash collin
@@ -351,7 +372,17 @@ COPY --from=build /out/acp-remote /usr/local/bin/acp-remote
 # /lib64/ld-linux-x86-64.so.2），Alpine/musl 镜像自身跑不起来；运行时依赖由
 # compose.control.yml 的 a2a-server 挂宿主 /lib64、/lib/x86_64-linux-gnu、
 # /etc/ld.so.cache 提供（与 mcp-relay 跑 glibc 版 codeg-mcp 同一做法）。
-COPY --from=executor /opt/bridge/acp-bun /opt/bridge/acp-bun
+# acp-bun 已在 acp-base 大层（digest pin），control 不再 COPY。
+# trunk combination-gate/canary + shadow caller (default off, fail-closed):
+# scripts were in repo but never packaged (2026-12-26 deploy probe FAIL).
+COPY scripts/trunk-combination-gate.py scripts/trunk-canary-probe.py /app/scripts/
+COPY scripts/trunk/ /app/scripts/trunk/
+RUN chmod 0755 /app/scripts/trunk-combination-gate.py /app/scripts/trunk-canary-probe.py /app/scripts/trunk/trunk_caller.py \
+    && python3 /app/scripts/trunk-combination-gate.py --selftest \
+    && python3 /app/scripts/trunk-canary-probe.py --selftest \
+    && test -f /app/scripts/trunk/combination_gate.py \
+    && test -f /app/scripts/trunk/canary_probe.py \
+    && test -f /app/scripts/trunk/shadow_runner.py
 COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
 COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
 # 保留非 Compose 的默认 aggregator 副本及其构建期校验。Compose 的 mcp-relay

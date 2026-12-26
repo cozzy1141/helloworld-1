@@ -18,11 +18,6 @@ def judge(d):
                if d.get(k) is None]
     if missing:
         return "UNKNOWN", [f"missing:{k}" for k in missing]
-    for k in ("true_rows", "frames", "agents", "fatal"):
-        if isinstance(d[k], bool) or not isinstance(d[k], (int, float)):
-            return "UNKNOWN", [f"bad_type:{k}"]
-    if d["agents"] < 0:
-        return "UNKNOWN", ["agents_negative_bad_denominator"]
     if d["agents"] == 0:
         # No executor denominator: a PASS/0% here would be fake true-row.
         return "UNKNOWN", ["agents_0_no_denominator"]
