@@ -1,0 +1,30 @@
+name: Content hash (shadow)
+# Shadow only: computes hashes, never skips/retags. Enable skip after
+# two shadow runs with digest consistency (see report 04/06).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  packages: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Compute content hashes
+        run: |
+          python3 scripts/ci/content_hash.py | tee content-hash.json
+          cat content-hash.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: content-hash-${{ github.sha }}
+          path: content-hash.json
+          retention-days: 7
