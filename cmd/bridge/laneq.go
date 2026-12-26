@@ -89,7 +89,7 @@ func cmdLaneq(args []string) {
 	priority := fs.Int("priority", 0, "enqueue: 优先级（越大越先）")
 	estMB := fs.Int64("est-mb", 0, "enqueue: 预计内存 MB（可选）")
 	requestedBackend := fs.String("backend", "", "enqueue: 指定后端（可选）")
-	ttl := fs.Duration("ttl", lanequeue.DefaultTTL, "enqueue: 票据存活时间")
+	ttl := fs.Duration("ttl", 0, "enqueue: queued 存活时间（0=备票长存不设 queued deadline）")
 	deadline := fs.String("deadline", "", "enqueue: 绝对截止时间 RFC3339（优先于 -ttl）")
 	batchFile := fs.String("batch-file", "", "enqueue-batch: JSONL 供给文件（空=stdin）")
 	taskClass := fs.String("task-class", "", "enqueue: 任务类别（如 backtest.check/gate/post；一期透传元数据）")
@@ -460,9 +460,12 @@ func laneqEnqueue(rest []string, dbPath, ledgerPath string, maxDepth, maxBacktes
 		dedup = "（已存在，返回原票）"
 	}
 	fmt.Printf("ticket: %s%s\n", res.Ticket.TicketID, dedup)
+	deadlineText := "none (queued no-expiry)"
+	if res.Ticket.DeadlineMS > 0 {
+		deadlineText = time.UnixMilli(res.Ticket.DeadlineMS).UTC().Format(time.RFC3339)
+	}
 	fmt.Printf("dispatch_id: %s\nstate: %s\nposition: %d\ndepth: %d/%d\ndeadline: %s\n",
-		res.Ticket.DispatchID, res.Ticket.State, res.Position, res.Depth, store.MaxDepth(),
-		time.UnixMilli(res.Ticket.DeadlineMS).UTC().Format(time.RFC3339))
+		res.Ticket.DispatchID, res.Ticket.State, res.Position, res.Depth, store.MaxDepth(), deadlineText)
 	if res.Ticket.TaskClass != "" {
 		fmt.Printf("task_class: %s\n", res.Ticket.TaskClass)
 	}

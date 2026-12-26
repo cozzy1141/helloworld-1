@@ -83,7 +83,7 @@ func (s *Store) AcceptDispatchStart(ctx context.Context, start DispatchStart) (D
 	if err != nil {
 		return decision, err
 	}
-	if paused != "0" || t.State != StateGranted || t.DeadlineMS <= now ||
+	if paused != "0" || t.State != StateGranted || (t.DeadlineMS > 0 && t.DeadlineMS <= now) ||
 		t.GrantedAtMS <= 0 || t.GrantedAtMS <= now-DefaultGrantLease.Milliseconds() {
 		return decision, ErrDispatchNotGrantable
 	}

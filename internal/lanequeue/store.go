@@ -149,9 +149,9 @@ func normalizeOptions(o Options) Options {
 		o.MaxBacktestDepth = 0
 	}
 	o.EnvPolicy = o.EnvPolicy.Normalize()
-	if o.DefaultTTL <= 0 {
-		o.DefaultTTL = DefaultTTL
-	}
+	// DefaultTTL is opt-in: <=0 means queued tickets carry no deadline
+	// (备票长存). Claim/dispatched windows are anchored by the grant
+	// lease and DefaultDispatchedTTL, not by the queued deadline.
 	if o.LedgerPath == "" {
 		o.LedgerPath = dispatch.DefaultLedgerPath()
 	}
@@ -194,6 +194,7 @@ type Ticket struct {
 	FinishedAtMS     int64    `json:"finished_at_ms,omitempty"`
 	NextAttemptAtMS  int64    `json:"next_attempt_at_ms,omitempty"`
 	LastError        string   `json:"last_error,omitempty"`
+	LastFailureClass string   `json:"last_failure_class,omitempty"`
 	// UpdatedAtMS advances monotonically per row for shadow ordering. Use
 	// events for physical timing, not this field (ties advance by 1ms).
 	UpdatedAtMS int64 `json:"updated_at_ms"`
@@ -370,6 +371,7 @@ CREATE TABLE IF NOT EXISTS tickets (
 	finished_at_ms INTEGER NOT NULL DEFAULT 0,
 	next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
 	last_error TEXT NOT NULL DEFAULT '',
+	last_failure_class TEXT NOT NULL DEFAULT '',
 	updated_at_ms INTEGER NOT NULL,
 	env_tier TEXT NOT NULL DEFAULT 'prod',
 	lane_id TEXT NOT NULL DEFAULT '',
@@ -606,6 +608,7 @@ func (s *Store) migrateTicketColumns(ctx context.Context) error {
 		// so beta columns (env_tier etc.) and future heartbeat columns are
 		// never overwritten by the fencing migration.
 		{"epoch", `ALTER TABLE tickets ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0`},
+		{"last_failure_class", `ALTER TABLE tickets ADD COLUMN last_failure_class TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, c := range cols {
 		if have[c.name] {
@@ -992,7 +995,7 @@ func ticketDeadline(req EnqueueRequest, opts Options, now time.Time) (int64, err
 		ttl = opts.DefaultTTL
 	}
 	if ttl <= 0 {
-		return 0, fmt.Errorf("%w: ttl must be positive", ErrInvalid)
+		return 0, nil // no queued expiry;备票长存
 	}
 	return now.Add(ttl).UnixMilli(), nil
 }
@@ -1174,7 +1177,7 @@ const ticketCols = `ticket_id, dispatch_id, agent_type, env_tier, lane_id, worki
 	prompt_ref, prompt, model,
 	priority, est_mb, requested_backend, state, backend, external_id, attempts, epoch,
 	enqueued_at_ms, deadline_ms, granted_at_ms, dispatched_at_ms, finished_at_ms,
-	next_attempt_at_ms, last_error, updated_at_ms, task_class, depends_on`
+	next_attempt_at_ms, last_error, last_failure_class, updated_at_ms, task_class, depends_on`
 
 // ticketColsCompat is the pre-v2/v3 (v1) column shape: base ticket columns
 // plus constant expressions, in exactly ticketCols/scanTicket order, for
@@ -1184,7 +1187,7 @@ const ticketColsCompat = `ticket_id, dispatch_id, agent_type, 'prod' AS env_tier
 	0 AS max_runtime_s, prompt_ref, prompt, model,
 	priority, est_mb, requested_backend, state, backend, external_id, attempts,
 	enqueued_at_ms, deadline_ms, granted_at_ms, dispatched_at_ms, finished_at_ms,
-	next_attempt_at_ms, last_error, updated_at_ms, '' AS task_class, '[]' AS depends_on`
+	next_attempt_at_ms, last_error, '' AS last_failure_class, updated_at_ms, '' AS task_class, '[]' AS depends_on`
 
 // ticketReadCols returns the SELECT column list in ticketCols order for a
 // read-only view of a possibly unmigrated tickets table: each optional
@@ -1233,7 +1236,7 @@ func ticketReadCols(ctx context.Context, db *sql.DB) (string, error) {
 		"prompt_ref", "prompt", "model", "priority", "est_mb", "requested_backend",
 		"state", "backend", "external_id", "attempts", opt("epoch", "0 AS epoch"), "enqueued_at_ms", "deadline_ms",
 		"granted_at_ms", "dispatched_at_ms", "finished_at_ms", "next_attempt_at_ms",
-		"last_error", "updated_at_ms",
+		"last_error", opt("last_failure_class", "'' AS last_failure_class"), "updated_at_ms",
 		opt("task_class", "'' AS task_class"),
 		opt("depends_on", "'[]' AS depends_on"),
 	}
@@ -1262,7 +1265,7 @@ func scanTicket(sc rowScanner) (Ticket, error) {
 		&t.PromptRef, &t.Prompt, &t.Model, &t.Priority, &t.EstMB, &t.RequestedBackend,
 		&t.State, &t.Backend, &t.ExternalID, &t.Attempts, &t.Epoch, &t.EnqueuedAtMS, &t.DeadlineMS,
 		&t.GrantedAtMS, &t.DispatchedAtMS, &t.FinishedAtMS, &t.NextAttemptAtMS,
-		&t.LastError, &t.UpdatedAtMS, &t.TaskClass, &dependsRaw,
+		&t.LastError, &t.LastFailureClass, &t.UpdatedAtMS, &t.TaskClass, &dependsRaw,
 	)
 	if err != nil {
 		return t, err
@@ -1491,7 +1494,7 @@ func (s *Store) PeekNext(ctx context.Context) (*Ticket, error) {
 	now := s.nowMS()
 	var id string
 	err := s.db.QueryRowContext(ctx, `SELECT t.ticket_id FROM tickets t
-		WHERE t.state=? AND t.deadline_ms > ? AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
+		WHERE t.state=? AND (t.deadline_ms = 0 OR t.deadline_ms > ?) AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
 		AND `+readyDependencyClause("t")+`
 		ORDER BY t.priority DESC, t.enqueued_at_ms ASC, t.ticket_id ASC LIMIT 1`,
 		StateQueued, now, now, StateCompleted).Scan(&id)
@@ -1524,7 +1527,7 @@ func (s *Store) PeekNextExcluding(ctx context.Context, excluded map[string]bool)
 	// eligible in any tier, so the engine (which peeks via this method)
 	// never probes capacity for it either.
 	q := `SELECT t.ticket_id FROM tickets t
-		WHERE t.state=? AND t.deadline_ms > ? AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
+		WHERE t.state=? AND (t.deadline_ms = 0 OR t.deadline_ms > ?) AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
 		AND ` + readyDependencyClause("t")
 	args := []any{StateQueued, now, now, StateCompleted}
 	if len(excluded) > 0 {
@@ -1569,7 +1572,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 	defer tx.Rollback()
 	var id string
 	err = tx.QueryRowContext(ctx, `SELECT t.ticket_id FROM tickets t
-		WHERE t.state=? AND t.deadline_ms > ? AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
+		WHERE t.state=? AND (t.deadline_ms = 0 OR t.deadline_ms > ?) AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
 		AND `+readyDependencyClause("t")+`
 		ORDER BY t.priority DESC, t.enqueued_at_ms ASC, t.ticket_id ASC LIMIT 1`,
 		StateQueued, now, now, StateCompleted).Scan(&id)
@@ -1580,7 +1583,7 @@ func (s *Store) ClaimNext(ctx context.Context) (*Ticket, error) {
 		return nil, fmt.Errorf("lanequeue: select next: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
-		attempts=attempts+1, epoch=epoch+1, updated_at_ms=MAX(updated_at_ms+1,?), last_error='' WHERE ticket_id=? AND state=?`,
+		attempts=attempts+1, epoch=epoch+1, updated_at_ms=MAX(updated_at_ms+1,?) WHERE ticket_id=? AND state=?`,
 		StateGranted, now, now, id, StateQueued); err != nil {
 		return nil, fmt.Errorf("lanequeue: grant: %w", err)
 	}
@@ -1616,7 +1619,7 @@ func (s *Store) ClaimTicket(ctx context.Context, ticketID string) (*Ticket, erro
 	}
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=?, next_attempt_at_ms=0,
-		attempts=attempts+1, epoch=epoch+1, updated_at_ms=MAX(updated_at_ms+1,?), last_error='' WHERE ticket_id=? AND state=? AND deadline_ms > ?
+		attempts=attempts+1, epoch=epoch+1, updated_at_ms=MAX(updated_at_ms+1,?) WHERE ticket_id=? AND state=? AND (deadline_ms = 0 OR deadline_ms > ?)
 		AND (next_attempt_at_ms = 0 OR next_attempt_at_ms <= ?)
 		AND `+readyDependencyClause("tickets"),
 		StateGranted, now, now, ticketID, StateQueued, now, now, StateCompleted)
@@ -1755,7 +1758,7 @@ func (s *Store) RequeueFenced(ctx context.Context, ticketID string, epoch int64,
 			state = StateUnknown
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0, finished_at_ms=?,
-			updated_at_ms=MAX(updated_at_ms+1,?), last_error=? WHERE ticket_id=? AND epoch=?`, state, nowMS, nowMS, reason, ticketID, epoch)
+			updated_at_ms=MAX(updated_at_ms+1,?), last_error=?, last_failure_class=? WHERE ticket_id=? AND epoch=?`, state, nowMS, nowMS, reason, ClassifyFailureClass(reason), ticketID, epoch)
 		if err != nil {
 			return Ticket{}, fmt.Errorf("lanequeue: mark failed: %w", err)
 		}
@@ -1772,8 +1775,8 @@ func (s *Store) RequeueFenced(ctx context.Context, ticketID string, epoch int64,
 		}
 		next := now.Add(backoff).UnixMilli()
 		res, err := tx.ExecContext(ctx, `UPDATE tickets SET state=?, granted_at_ms=0,
-			next_attempt_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?), last_error=? WHERE ticket_id=? AND epoch=?`,
-			StateQueued, next, nowMS, reason, ticketID, epoch)
+			next_attempt_at_ms=?, updated_at_ms=MAX(updated_at_ms+1,?), last_error=?, last_failure_class=? WHERE ticket_id=? AND epoch=?`,
+			StateQueued, next, nowMS, reason, ClassifyFailureClass(reason), ticketID, epoch)
 		if err != nil {
 			return Ticket{}, fmt.Errorf("lanequeue: requeue: %w", err)
 		}
@@ -1955,7 +1958,7 @@ func (s *Store) Expire(ctx context.Context) ([]Ticket, error) {
 	}
 	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `SELECT t.ticket_id FROM tickets t
-		WHERE t.state IN (?,?) AND t.deadline_ms <= ?
+		WHERE t.state IN (?,?) AND t.deadline_ms > 0 AND t.deadline_ms <= ?
 		AND NOT EXISTS (SELECT 1 FROM dispatch_starts a WHERE a.ticket_id=t.ticket_id)
 		ORDER BY t.enqueued_at_ms ASC`, StateQueued, StateGranted, nowMS)
 	if err != nil {
