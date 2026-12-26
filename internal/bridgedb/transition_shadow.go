@@ -7,9 +7,12 @@ import (
 
 // K-K transition shadow wiring: every legacy state UPDATE in
 // task_tracking.go is judged by Transition() in forced shadow mode
-// after its transaction commits. Shadow only aggregates divergences
-// into transition_rejections; it never mutates tasks and never blocks
-// or fails the main flow. Enforce is NOT wired here: the main session
+// after its transaction commits. Shadow aggregates divergences into
+// transition_rejections and (K-V) writes one attributable
+// transition_rejected_sample row per task+reason_code per hour so
+// the S1-2 sample collector can name diverging tasks; it never
+// mutates tasks and never blocks or fails the main flow. Enforce is
+// NOT wired here: the main session
 // flips TRANSITION_MODE only after shadow covers >=20 real tasks with
 // P0 divergence=0, and even then this helper keeps forcing shadow so
 // legacy writers cannot double-apply a transition.
@@ -28,7 +31,8 @@ import (
 // UPDATEs never touch phase, so phase still holds the kernel truth).
 //
 // TRANSITION_SHADOW=off disables judging entirely (default on;
-// shadow has no side effects beyond aggregated divergence rows).
+// shadow has no side effects beyond aggregated divergence rows and
+// the capped per-task sample row).
 //
 // Divergence classification (K-M): legacy writers carry no evidence
 // fields at any call site (TransitionTask/ClaimTask/... take only
@@ -39,8 +43,10 @@ import (
 // table-legal ->done without done-gate verdict/layers/head. Those
 // aggregate as shadow_divergence_known_legacy; everything else stays
 // shadow_divergence (true divergence). Classification only picks the
-// aggregate reason_code: guard verdicts, main flow, and enforce
-// semantics are untouched (enforce still rejects both classes).
+// reason_code (aggregate and K-V sample row alike; known_legacy
+// samples carry payload shadow_red=false so they never read as true
+// reds): guard verdicts, main flow, and enforce semantics are
+// untouched (enforce still rejects both classes).
 
 const (
 	shadowDivergenceReason  = "shadow_divergence"
@@ -113,13 +119,16 @@ func shadowCheckTransition(ctx context.Context, s *Store, taskID, fromState, toS
 		from = phase
 	}
 	res, err := s.Transition(ctx, TransitionRequest{
-		TaskID:        taskID,
-		FromState:     from,
-		ToState:       toState,
-		Actor:         actor,
-		ReasonCode:    shadowReasonCode(from, toState, nil),
-		AggregateOnly: true,             // divergence truth is the aggregate; keep task_events clean
-		Mode:          TransitionShadow, // forced: never enforce from legacy writers
+		TaskID:     taskID,
+		FromState:  from,
+		ToState:    toState,
+		Actor:      actor,
+		ReasonCode: shadowReasonCode(from, toState, nil),
+		// K-V: not AggregateOnly — divergence also writes the capped
+		// per-task sample row (<=1 per task+reason/hour) for S1-2
+		// attribution; aggregate counting unchanged. The classified
+		// reason_code flows into both, no double write.
+		Mode: TransitionShadow, // forced: never enforce from legacy writers
 	})
 	if err != nil {
 		s.recordRejectionSample(ctx, taskID, from, toState, actor, "shadow_error", false)

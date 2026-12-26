@@ -84,14 +84,21 @@ func TestTransitionShadowIllegalRecordedMainUnaffected(t *testing.T) {
 	if from != "settled" || to != "merged" {
 		t.Fatalf("rejection %s->%s want settled->merged", from, to)
 	}
-	// Aggregate-only: shadow must not inject sampled events into the
-	// task timeline (existing consumers count task_events exactly).
+	// K-V sample row, K-M classification: settled->merged is
+	// known_legacy, so exactly one capped sample row under that
+	// reason_code (payload shadow_red=false), none as true red.
 	var samples int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id='sh-illegal' AND kind='transition_rejected_sample'`).Scan(&samples); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id='sh-illegal' AND kind='transition_rejected_sample' AND reason_code='shadow_divergence_known_legacy' AND payload_json LIKE '%"shadow_red":false%'`).Scan(&samples); err != nil {
+		t.Fatal(err)
+	}
+	if samples != 1 {
+		t.Fatalf("shadow wrote %d known_legacy sampled task_events, want 1", samples)
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id='sh-illegal' AND kind='transition_rejected_sample' AND reason_code='shadow_divergence'`).Scan(&samples); err != nil {
 		t.Fatal(err)
 	}
 	if samples != 0 {
-		t.Fatalf("shadow wrote %d sampled task_events, want 0", samples)
+		t.Fatalf("known_legacy polluted true divergence samples: %d, want 0", samples)
 	}
 	// Direct helper illegal pair: recorded, state unchanged.
 	mkTask(t, s, "sh-direct-illegal", "queued")
@@ -187,12 +194,15 @@ func TestTransitionShadowKnownLegacyClassification(t *testing.T) {
 	if n := shadowReasonCount(t, s, "km-merged", "shadow_divergence"); n != 0 {
 		t.Fatalf("settled->merged true divergence=%d want 0", n)
 	}
+	// K-V: known_legacy divergence also leaves exactly one capped
+	// attributable sample row (shadow_red=false), aggregate above
+	// stays the counting truth.
 	var samples int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id='km-merged' AND kind='transition_rejected_sample'`).Scan(&samples); err != nil {
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id='km-merged' AND kind='transition_rejected_sample' AND reason_code='shadow_divergence_known_legacy' AND payload_json LIKE '%"shadow_red":false%'`).Scan(&samples); err != nil {
 		t.Fatal(err)
 	}
-	if samples != 0 {
-		t.Fatalf("sampled task_events=%d want 0", samples)
+	if samples != 1 {
+		t.Fatalf("sampled task_events=%d want 1 known_legacy sample", samples)
 	}
 
 	// canary->done via legacy main flow: table-legal, done-gate fields
