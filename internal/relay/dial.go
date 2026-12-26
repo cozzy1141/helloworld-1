@@ -56,6 +56,9 @@ type Identity struct {
 	// relay 落 backend_states.agent_version / agents[].version 供回读判
 	// 「执行端是否已换新 binary」。空 = 旧执行端未上报，显形为空串。
 	Version string
+	// Commit 是执行端 binary 自报 commit（观测口，sig 不覆盖）：
+	// relay 据此标 outdated，区分旧 binary 与新版未协商。旧 relay 忽略。
+	Commit string
 }
 
 // ErrRegisterNoop 表示 relay 判定“健康隧道已由本实例持有，注册是无操作”
@@ -114,6 +117,7 @@ func dial(ctx context.Context, registerURL, name, token, lease string, id Identi
 		Zstd:     relayzstd.Version,
 		Version:  id.Version,
 		Lease:    lease,
+		Commit:   id.Commit,
 		RunID:    id.RunID,
 		IDKey:    id.IDKey,
 		CloseFIN: true, // 本端 Stream.Close 先发 FIN 再补兼容 RST

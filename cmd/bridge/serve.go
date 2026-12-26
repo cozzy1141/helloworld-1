@@ -470,7 +470,7 @@ func runReverseWithCleanup(registerURL, name, token, lease string, handler http.
 		dctx, dcancel := context.WithTimeout(context.Background(), 30*time.Second)
 		// 阶段 3 身份/fencing + beta 的 tunnel 调参：两者都要传下去。
 		tm, err := relay.DialWithIdentity(dctx, registerURL, name, token, lease,
-			relay.Identity{RunID: runID, IDKey: idKey, Version: Version}, topt)
+			relay.Identity{RunID: runID, IDKey: idKey, Version: Version, Commit: commitDisplay()}, topt)
 		dcancel()
 		if err != nil {
 			if errors.Is(err, relay.ErrRegisterDeregistered) || errors.Is(err, relay.ErrRegisterUnauthorized) {

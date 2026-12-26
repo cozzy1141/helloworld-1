@@ -139,7 +139,10 @@ type Config struct {
 	LeaseFilesByName map[string][]string
 	// RequireLease 为 true 时，colab 组注册必须呈现与 LeaseFile 中活跃租约一致的
 	// lease 标识，否则拒绝（无活跃租约或标识不符）。agent 组不走这条校验。
-	RequireLease bool
+	// ExpectedAgentVersion 是期望执行端 binary 版本（空读 env
+	// BRIDGE_RELAY_EXPECTED_AGENT_VERSION；仍空则仅无版本注册标 outdated）。
+	ExpectedAgentVersion string
+	RequireLease         bool
 	// LeaseGrace 为 true 时，colab 组允许缺省 lease 标识的注册（仅告警），供执行端
 	// 升级的过渡窗口使用；lease 标识存在但不符时仍然拒绝。
 	LeaseGrace bool
@@ -239,6 +242,11 @@ type BackendStatus struct {
 	AgentVersion  string `json:"agent_version"`
 	ZstdVersion   int    `json:"zstd_version"`
 	ZstdDowngrade string `json:"zstd_downgrade"`
+	// AgentVersion/AgentCommit/ZstdDeclared 是注册自报真行（批三 K）：
+	// version 空=旧 binary 未声明；zstd_declared 区分未声明/声明未协商。
+	AgentCommit   string `json:"agent_commit,omitempty"`
+	ZstdDeclared  int    `json:"zstd_declared"`
+	AgentOutdated bool   `json:"agent_outdated"`
 }
 
 // StreamDropStats 是 RELAY-STREAM-DROP 的累计口径（进程内单调递增，重启清零）。
@@ -519,8 +527,11 @@ type agent struct {
 	// version 是注册帧上报的执行端 binary 版本（旧端为空）；
 	// zstdDowngrade 是 mode=on 未协商的原因机器码（见 BackendStatus）。
 	zstdVer       int
-	version       string
 	zstdDowngrade string
+	// 相同 codec version 时为 true）。false 时该隧道永远走明文。
+	zstdDeclared int
+	version      string
+	commit       string
 
 	// retiring 标记这条隧道已被同名新注册顶替、正在 drain 旧流。
 	// handleConn 取到旧 agent 时会重新解析到当前 agent，避免顶替竞态里
@@ -1379,9 +1390,16 @@ func (s *Server) BackendStatuses() []BackendStatus {
 	}
 	// 已注册 agent 也必须有一行：只有监听/失败/拒绝集合时，挂载了 agent
 	// 但监听规格未同步的后端在状态里完全缺席，zstd 协商无从探。
-	agentZstd := make(map[string]*agent, len(s.agents))
+	type agentSnap struct {
+		zstd            bool
+		declared        int
+		zstdVer         int
+		zstdDowngrade   string
+		version, commit string
+	}
+	agentZstd := make(map[string]agentSnap, len(s.agents))
 	for name, ag := range s.agents {
-		agentZstd[name] = ag
+		agentZstd[name] = agentSnap{ag.zstd, ag.zstdDeclared, ag.zstdVer, ag.zstdDowngrade, ag.version, ag.commit}
 	}
 	s.mu.RUnlock()
 
@@ -1434,6 +1452,9 @@ func (s *Server) BackendStatuses() []BackendStatus {
 			st.AgentVersion = ag.version
 			st.ZstdVersion = ag.zstdVer
 			st.ZstdDowngrade = ag.zstdDowngrade
+			st.ZstdDeclared = ag.declared
+			st.AgentCommit = ag.commit
+			st.AgentOutdated = s.agentOutdated(ag.version)
 		}
 		out = append(out, st)
 	}
@@ -1679,8 +1700,9 @@ type registerMsg struct {
 	// 阶段 3 新增（老执行端不发，行为保持旧语义）：RunID 是 frp 风格实例
 	// 身份，同一实例重连才允许顶替同名隧道；IDKey 是 NATS 风格幂等键，
 	// 2 分钟内同键请求去重为无操作。
-	RunID string `json:"run_id,omitempty"`
-	IDKey string `json:"id_key,omitempty"`
+	Commit string `json:"commit,omitempty"`
+	RunID  string `json:"run_id,omitempty"`
+	IDKey  string `json:"id_key,omitempty"`
 }
 
 // sourceRemovedName 在 group 停用状态下直接读一次真相源，判断该设备是否
@@ -1926,9 +1948,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		lease:         msg.Lease,
 		closeFIN:      msg.CloseFIN,
 		zstd:          zstdOK,
-		zstdVer:       zstdVer,
+		zstdDeclared:  msg.Zstd,
 		version:       agentVersion,
+		zstdVer:       zstdVer,
 		zstdDowngrade: zstdDowngrade,
+		commit:        sanitizeAgentVersion(msg.Commit),
 	}
 	old, ok := s.commitRegister(msg.Name, msg.RunID, msg.IDKey, now, f, ag)
 	if !ok {
@@ -2086,6 +2110,9 @@ type AgentView struct {
 	RTTMs         int64  `json:"rtt_ms"`
 	BytesIn       uint64 `json:"bytes_in"`
 	BytesOut      uint64 `json:"bytes_out"`
+	Commit        string `json:"commit,omitempty"`
+	ZstdDeclared  int    `json:"zstd_declared"`
+	Outdated      bool   `json:"outdated"`
 }
 
 // Agents 返回当前挂载的执行端，按名字排序。
@@ -2098,9 +2125,7 @@ func (s *Server) Agents() []AgentView {
 			Name: a.name, Remote: a.remote,
 			Since:   a.since.Format(time.RFC3339),
 			UptimeS: int64(time.Since(a.since).Seconds()),
-			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, ZstdNegotiated: a.zstd,
-			Version: a.version, ZstdVersion: a.zstdVer, ZstdDowngrade: a.zstdDowngrade,
-			Streams: st.Streams, Opened: st.Opened,
+			Mux:     muxVer(st.V2), CloseFIN: a.closeFIN, ZstdNegotiated: a.zstd, Version: a.version, ZstdVersion: a.zstdVer, ZstdDowngrade: a.zstdDowngrade, Commit: a.commit, ZstdDeclared: a.zstdDeclared, Outdated: s.agentOutdated(a.version), Streams: st.Streams, Opened: st.Opened,
 			RTTMs:   st.RTT.Milliseconds(),
 			BytesIn: st.BytesIn, BytesOut: st.BytesOut,
 		})
@@ -2137,6 +2162,32 @@ func (s *Server) AgentsPlaintext() int {
 	n := 0
 	for _, ag := range s.agents {
 		if !ag.zstd {
+			n++
+		}
+	}
+	return n
+}
+
+// agentOutdated 判注册版本是否落后：无版本=旧 binary 必 outdated；
+// 期望版本已设且不等=outdated；期望未设且有版本不判（不发明基线）。
+func (s *Server) agentOutdated(version string) bool {
+	if version == "" {
+		return true
+	}
+	exp := s.cfg.ExpectedAgentVersion
+	if exp == "" {
+		exp = os.Getenv("BRIDGE_RELAY_EXPECTED_AGENT_VERSION")
+	}
+	return exp != "" && version != exp
+}
+
+// AgentsOutdated 返回当前 outdated agent 数（group 级探针，0=实测零）。
+func (s *Server) AgentsOutdated() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for _, ag := range s.agents {
+		if s.agentOutdated(ag.version) {
 			n++
 		}
 	}
@@ -2195,6 +2246,7 @@ type StatsView struct {
 	Agents          int                     `json:"agents"`
 	AgentsZstd      int                     `json:"agents_zstd"`
 	AgentsPlaintext int                     `json:"agents_plaintext"`
+	AgentsOutdated  int                     `json:"agents_outdated"`
 	Backends        []string                `json:"backends"`
 	BackendStates   []BackendStatus         `json:"backend_states,omitempty"`
 	StreamDrops     StreamDropStats         `json:"stream_drops"`
@@ -2215,6 +2267,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		Agents:          len(s.Agents()),
 		AgentsZstd:      s.AgentsZstd(),
 		AgentsPlaintext: s.AgentsPlaintext(),
+		AgentsOutdated:  s.AgentsOutdated(),
 		Backends:        s.BackendNames(),
 		BackendStates:   s.BackendStatuses(),
 		StreamDrops:     s.StreamDropStats(),
@@ -2530,6 +2583,10 @@ func (s *Server) handleConn(conn net.Conn, name string, f fence) {
 	}
 	defer st.Close()
 
+	// per-face 计量先包装再 peek：首包请求头须过 faceConn 定面，
+	// 否则 head 被 peek 消费后 face 永不定面、计数恒 0（批二/三重放实测）。
+	// head 回放走 MultiReader 不再过 faceConn.Read，不双计。
+	conn = newFaceConn(conn, &s.wire.faces)
 	// stream kind 分账：读首包请求头分类，已读字节原样回放进上行。
 	head, kind := peekStreamHead(conn)
 

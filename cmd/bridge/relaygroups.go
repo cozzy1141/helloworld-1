@@ -330,6 +330,12 @@ func (g *relayGroup) setErr(s string) {
 	g.mu.Unlock()
 }
 
+// zstdBoolPtr/zstdIntPtr 把 relay 实测值装进 relayctl 探针指针字段：写状态文件
+// 时 false/0 显式落盘，与旧 relay 缺字段（nil=UNKNOWN）可分（§1.2）。
+func zstdBoolPtr(v bool) *bool    { return &v }
+func zstdIntPtr(v int) *int       { return &v }
+func zstdStrPtr(v string) *string { return &v }
+
 func (g *relayGroup) status() relayctl.GroupStatus {
 	g.mu.Lock()
 	enabled, errText := g.enabled, g.err
@@ -341,8 +347,9 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 		Listen:          g.listen,
 		Enabled:         enabled,
 		Agents:          len(agents),
-		AgentsZstd:      g.rs.AgentsZstd(),
 		AgentsPlaintext: g.rs.AgentsPlaintext(),
+		AgentsZstd:      zstdIntPtr(g.rs.AgentsZstd()),
+		AgentsOutdated:  zstdIntPtr(g.rs.AgentsOutdated()),
 		Members:         names,
 		Backends:        names,
 		Error:           errText,
@@ -359,11 +366,14 @@ func (g *relayGroup) status() relayctl.GroupStatus {
 			FailedAt:        bs.FailedAt,
 			Reject:          bs.Reject,
 			RejectAt:        bs.RejectAt,
-			AgentRegistered: bs.AgentRegistered,
-			ZstdNegotiated:  bs.ZstdNegotiated,
-			AgentVersion:    bs.AgentVersion,
 			ZstdVersion:     bs.ZstdVersion,
 			ZstdDowngrade:   bs.ZstdDowngrade,
+			AgentRegistered: zstdBoolPtr(bs.AgentRegistered),
+			ZstdNegotiated:  zstdBoolPtr(bs.ZstdNegotiated),
+			AgentVersion:    zstdStrPtr(bs.AgentVersion),
+			AgentCommit:     zstdStrPtr(bs.AgentCommit),
+			ZstdDeclared:    zstdIntPtr(bs.ZstdDeclared),
+			AgentOutdated:   zstdBoolPtr(bs.AgentOutdated),
 		})
 	}
 	if r, ok := g.rs.LastReject(); ok {
@@ -722,5 +732,19 @@ func wireStatus(w relay.WireStats) *relayctl.WireStats {
 		ShadowCompressedIn: w.ShadowCompressedIn, ShadowCompressedOut: w.ShadowCompressedOut,
 		SkippedAlreadyCompressed: w.SkippedAlreadyCompressed, ZstdStreams: w.ZstdStreams,
 		Streams: w.Streams, ByKind: byKind,
+		FacesTotalIn: w.FacesTotalIn, FacesTotalOut: w.FacesTotalOut,
+		PayloadMinusFacesIn: w.PayloadMinusFacesIn, PayloadMinusFacesOut: w.PayloadMinusFacesOut,
+		Faces: faceBytesStatus(w.Faces),
 	}
+}
+
+func faceBytesStatus(in map[string]relay.FaceBytes) map[string]relayctl.FaceBytes {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]relayctl.FaceBytes, len(in))
+	for k, v := range in {
+		out[k] = relayctl.FaceBytes{In: v.In, Out: v.Out}
+	}
+	return out
 }

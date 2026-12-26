@@ -555,7 +555,7 @@ func brokerRemoteRewriteOK(opts DoctorOptions) (bool, string) {
 			directHelper = true
 		}
 	}
-	if directFlag || directHelper {
+	if directFlag || directHelper || DirectPushEnabled(opts.getenv) {
 		return directRemoteRewriteOK(opts, prefix, vals, directFlag)
 	}
 
@@ -596,6 +596,23 @@ func directRemoteRewriteOK(opts DoctorOptions, prefix string, insteadVals []stri
 		return false, "git config unreadable: " + RedactKeyish(err.Error())
 	}
 
+	pushFlag := DirectPushEnabled(opts.getenv)
+	markerVals, err := gitConfigValue(opts, "url."+directPushPrefix+".pushInsteadOf")
+	if err != nil {
+		return false, "git config unreadable: " + RedactKeyish(err.Error())
+	}
+	markerURL, markerSSH := false, false
+	for _, v := range markerVals {
+		switch strings.TrimSpace(v) {
+		case gitHubURLPrefix:
+			markerURL = true
+		case gitHubSSHPrefix:
+			markerSSH = true
+		}
+	}
+	if len(markerVals) > 0 && !pushFlag {
+		return false, "direct-push marker pushInsteadOf present but " + EnvDirectPush + " is off (roll back with: bridge cred install)"
+	}
 	pushURL, pushSSH := false, false
 	for _, v := range pushVals {
 		switch strings.TrimSpace(v) {
@@ -620,11 +637,20 @@ func directRemoteRewriteOK(opts DoctorOptions, prefix string, insteadVals []stri
 		}
 		return true, "legacy broker insteadOf fetch rewrite present; " + hint
 	}
-	if !pushURL {
-		return false, "direct-fetch pushInsteadOf missing https://github.com/ (run: bridge cred install)"
-	}
-	if !pushSSH {
-		return false, "direct-fetch pushInsteadOf missing git@github.com: (run: bridge cred install)"
+	if pushFlag {
+		if !markerURL || !markerSSH {
+			return false, "direct-push marker pushInsteadOf missing (run: bridge cred install)"
+		}
+		if pushURL || pushSSH {
+			return false, "direct-push gitconfig still rewrites push to the broker (run: bridge cred install)"
+		}
+	} else {
+		if !pushURL {
+			return false, "direct-fetch pushInsteadOf missing https://github.com/ (run: bridge cred install)"
+		}
+		if !pushSSH {
+			return false, "direct-fetch pushInsteadOf missing git@github.com: (run: bridge cred install)"
+		}
 	}
 	if !directHelper {
 		return false, "direct-fetch GitHub helper missing (want credential.https://github.com.helper=" + directHostHelper + "; run: bridge cred install)"
@@ -636,6 +662,9 @@ func directRemoteRewriteOK(opts DoctorOptions, prefix string, insteadVals []stri
 		return false, "direct-fetch gitconfig still rewrites fetch to the broker via insteadOf (run: bridge cred install)"
 	}
 	detail := "direct-fetch rewrite present: pushInsteadOf -> broker, fetch -> https://github.com/, helper --direct"
+	if pushFlag {
+		detail = "direct-push rewrite present: marker pushInsteadOf -> https://github.com/, fetch -> https://github.com/, helper --direct"
+	}
 	if !directFlag {
 		detail += "; hint: " + EnvDirectFetch + " is off (direct helper is active; set it or roll back with bridge cred install)"
 	}

@@ -41,6 +41,14 @@ type RemoteReader interface {
 	ReadAll(ctx context.Context, path string) (data []byte, err error)
 }
 
+// SizedRemoteReader 是可选扩展：增量读同时回报远端总大小（服务端
+// X-Bridge-File-Size），供轮转检测（size < offset）与 would-save 计量。
+// size=-1 表示未知。未实现此接口的 RemoteReader 计量字段保持未知/零，
+// 不冒充增量收益。
+type SizedRemoteReader interface {
+	ReadFromSized(ctx context.Context, path string, off int64) (data []byte, size int64, supported bool, err error)
+}
+
 // PullResult 是一次增量同步的结论（供日志/任务记录使用）。
 type PullResult struct {
 	Action   MergeAction // 本次合并结论（no_new 时为空）
@@ -56,6 +64,13 @@ type PullResult struct {
 	FallbackSkips   int    // 本窗口内累计跳过轮数（全量拉时带出后清零）
 	FullBytes       int    // 本轮全量拉实际传输字节（跳过/增量为 0）
 	FallbackHash    string // 最近一次全量内容的 cursor hash
+	// 增量计量（IncrementalMode shadow/on 时填充；off 时零值）。
+	TransferredBytes int   // 本次实际传输字节（含全量回退/轮转重拉）
+	RemoteSize       int64 // 远端总大小，-1=未知
+	SavedBytes       int64 // 相对全量拉取省下的字节（全量回退/未知时 0）
+	FallbackFull     bool  // 对端不支持 offset 端点，本次整份拉取
+	Rotated          bool  // 远端变短/轮转，本次回退全量（shadow 只标记不回退）
+	CursorRestored   bool  // 本次从落盘游标恢复 offset（免重启全量重拉）
 }
 
 // Puller 是单个会话文件的增量同步游标。
@@ -91,6 +106,17 @@ type Puller struct {
 	FullPullInterval time.Duration
 	// Now 可注入时钟（测试）；nil=time.Now。
 	Now func() time.Time
+
+	// IncrementalMode 控制明文模式的游标持久化/轮转回退/计量：
+	// ""/"off"=旧行为（offset 只在内存，重启全量重拉）；
+	// "shadow"=只计量 would-save 与轮转标记，拉取行为不变；
+	// "on"=游标落盘（LocalPath+".cursor.json"）+ 轮转回退全量。
+	// Zstd 模式已有 .source 持久化，本开关只加计量。
+	IncrementalMode string
+	// CursorPath 覆盖游标文件路径（默认 LocalPath+".cursor.json"）。
+	CursorPath string
+
+	cursorLoaded bool
 
 	off    int64
 	remote []byte
@@ -278,16 +304,21 @@ func (p *Puller) Pull(ctx context.Context, rr RemoteReader, remotePath string) (
 	if remotePath == "" {
 		return PullResult{}, fmt.Errorf("sessionfile: 空的远端会话路径")
 	}
-	res := PullResult{Offset: p.off}
+	res := PullResult{Offset: p.off, RemoteSize: -1}
 	if err := p.ensureStore(); err != nil {
 		return res, err
+	}
+	if p.incrementalOn() && !p.Zstd {
+		res.CursorRestored = p.restoreCursor(remotePath)
 	}
 
 	chunk, err := p.readNew(ctx, rr, remotePath, &res)
 	if err != nil {
 		return res, err
 	}
+	p.meter(&res, len(chunk))
 	if len(chunk) == 0 {
+		p.persistCursor(remotePath)
 		if p.Zstd {
 			res.Lines = int(p.storedLines)
 			res.Offset = p.off
@@ -358,7 +389,11 @@ func (p *Puller) Pull(ctx context.Context, rr RemoteReader, remotePath string) (
 	if lerr != nil {
 		local = nil // 本地还没有副本（或读失败）：按空内容合并，远端整份写入
 	}
-	return p.merge(local, res)
+	out, merr := p.merge(local, res)
+	if merr == nil {
+		p.persistCursor(remotePath)
+	}
+	return out, merr
 }
 
 // appendStore compresses and appends exactly this remote chunk. It is the
@@ -389,6 +424,108 @@ func (p *Puller) appendStore(chunk []byte) error {
 	return p.writeSource()
 }
 
+func (p *Puller) incrementalOn() bool { return p.IncrementalMode == "on" }
+func (p *Puller) incrementalMeter() bool {
+	return p.IncrementalMode == "on" || p.IncrementalMode == "shadow"
+}
+
+func (p *Puller) cursorPath() string {
+	if p.CursorPath != "" {
+		return p.CursorPath
+	}
+	return p.LocalPath + ".cursor.json"
+}
+
+type cursorState struct {
+	RemoteOffset int64  `json:"remote_offset"`
+	RemotePath   string `json:"remote_path"`
+	LocalHash    string `json:"local_hash"`
+}
+
+// restoreCursor 从落盘游标恢复 offset：本地文件 hash 与保存时一致才恢复，
+// 否则（本地被改/文件换了）不恢复、走全量。remote 以本地内容播种
+// （header 已规范化进 hash，cwd 差异不影响判定）。
+func (p *Puller) restoreCursor(remotePath string) bool {
+	if p.cursorLoaded {
+		return false
+	}
+	p.cursorLoaded = true
+	if p.off != 0 || len(p.remote) != 0 {
+		return false
+	}
+	b, err := os.ReadFile(p.cursorPath())
+	if err != nil {
+		return false
+	}
+	var cs cursorState
+	if json.Unmarshal(b, &cs) != nil || cs.RemoteOffset <= 0 || cs.RemotePath != remotePath {
+		return false
+	}
+	local, err := os.ReadFile(p.LocalPath)
+	if err != nil || len(local) == 0 || ComputeCursor(local).Hash != cs.LocalHash {
+		return false
+	}
+	p.off = cs.RemoteOffset
+	p.remote = local
+	return true
+}
+
+// persistCursor 在 on 模式下把游标落盘（明文模式；zstd 已有 .source）。
+// 失败静默：游标只是免重拉优化，写失败下轮全量即可，不许拖死同步。
+func (p *Puller) persistCursor(remotePath string) {
+	if !p.incrementalOn() || p.Zstd || p.off <= 0 {
+		return
+	}
+	local, err := os.ReadFile(p.LocalPath)
+	if err != nil || len(local) == 0 {
+		return
+	}
+	b, err := json.Marshal(cursorState{
+		RemoteOffset: p.off,
+		RemotePath:   remotePath,
+		LocalHash:    ComputeCursor(local).Hash,
+	})
+	if err != nil {
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(p.cursorPath()), ".cursor-*")
+	if err != nil {
+		return
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if tmp.Chmod(0o600) != nil {
+		tmp.Close()
+		return
+	}
+	if _, err := tmp.Write(append(b, '\n')); err != nil {
+		tmp.Close()
+		return
+	}
+	if tmp.Close() != nil {
+		return
+	}
+	_ = os.Rename(name, p.cursorPath())
+}
+
+// meter 填充增量计量。SavedBytes 只在真增量（非全量回退）且远端大小
+// 已知时非零；未知不冒充收益。
+func (p *Puller) meter(res *PullResult, chunkLen int) {
+	if !p.incrementalMeter() {
+		return
+	}
+	res.TransferredBytes = chunkLen
+	if res.FallbackFull {
+		res.SavedBytes = 0
+		return
+	}
+	if res.RemoteSize >= 0 {
+		if saved := res.RemoteSize - int64(chunkLen); saved > 0 {
+			res.SavedBytes = saved
+		}
+	}
+}
+
 // readNew 取本轮新增字节。增量端点可用时只传 offset 后尾部；不支持
 // offset 的旧执行端禁止每周期全量 fallback：降频窗口内零传输跳过，
 // 窗口后全量拉一次但只把新增尾部作为 chunk（hash 未变零新增，内容
@@ -397,14 +534,43 @@ func (p *Puller) readNew(ctx context.Context, rr RemoteReader, remotePath string
 	if rr == nil {
 		return nil, fmt.Errorf("sessionfile: nil RemoteReader")
 	}
-	data, supported, err := rr.ReadFrom(ctx, remotePath, p.off)
+	readFrom := func(off int64) ([]byte, int64, bool, error) {
+		if sr, ok := rr.(SizedRemoteReader); ok {
+			return sr.ReadFromSized(ctx, remotePath, off)
+		}
+		data, supported, err := rr.ReadFrom(ctx, remotePath, off)
+		return data, -1, supported, err
+	}
+	data, size, supported, err := readFrom(p.off)
 	if err != nil {
 		return nil, err
 	}
 	if supported {
-		return data, nil
+		res.RemoteSize = size
+		// 轮转/截断：远端比游标还短，offset 之后已不是同一份文件。
+		if size >= 0 && size < p.off {
+			res.Rotated = true
+			if p.incrementalOn() {
+				p.off = 0
+				p.remote = nil
+				data, size, supported, err = readFrom(0)
+				if err != nil {
+					return nil, err
+				}
+				if supported {
+					res.RemoteSize = size
+					return data, nil
+				}
+			} else {
+				// shadow/off：只标记，行为不变。
+				return data, nil
+			}
+		} else {
+			return data, nil
+		}
 	}
 	res.Fallback = true
+	res.FallbackFull = true
 	now := p.now()
 	if iv := p.fullPullInterval(); iv > 0 && !p.lastFullAt.IsZero() && now.Sub(p.lastFullAt) < iv {
 		p.fallbackSkips++
@@ -413,11 +579,13 @@ func (p *Puller) readNew(ctx context.Context, rr RemoteReader, remotePath string
 		res.FallbackHash = p.lastFullHash
 		return nil, nil
 	}
+	// 旧执行端没有单文件端点：整份拉，游标归零后按整份内容继续增量。
 	all, rerr := rr.ReadAll(ctx, remotePath)
 	if rerr != nil {
 		return nil, rerr
 	}
 	p.lastFullAt = now
+	res.RemoteSize = int64(len(all))
 	hash := ComputeCursor(all).Hash
 	res.FullBytes = len(all)
 	res.FallbackHash = hash
