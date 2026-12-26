@@ -72,3 +72,15 @@ exit：PASS 0 / FAIL 1 / UNKNOWN 3。实跑记录见 `cli-smoke.txt`
 未做（最后一公里，不在本包假装）：keeper/bridge 侧在组 train 与
 部署完成处真正调用本 caller 并设 `TRUNK_CALLER_ENABLED=1`；canary
 真实源接线；真 FF/enable（REAL 打开也 fail-closed，须另包+认领单）。
+
+## advance128-01 修订（2026-12-26）
+- ENABLED 须同时 MODE=shadow，否则 fail-closed HOLD；hook `--env-file`
+  真加载 env 文件（allowlist ENABLED/MODE，REAL 恒剥离）。
+- event_id 命名空间 `train|deploy-YYYYMMDD-HHMM[SS]-<suffix>`，省略自动
+  生成；写回 id/包名 `trunk-shadow:<kind>:<event_id>`，task 状态恒 blocked
+  （ready 会被 keeper 派发），push 状态 shadow_* 永不 queued。
+- 双表写回：文件锁 + CAS（--expect-sha256）+ 两阶段准备/失败回滚；
+  拒绝覆盖非 shadow 同名行。
+- shadow_runner 携带 queue 内六字段证据+provenance；owner≠session_id、
+  commit≠head_sha；overlay 不得改身份；base 陈旧（beta_head 不一致）HOLD。
+- 新增 evidence_audit.py / hold_check.py / accept_shadow.py（隔离验收）。

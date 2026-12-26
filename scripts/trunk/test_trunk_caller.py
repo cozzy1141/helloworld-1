@@ -18,7 +18,7 @@ sys.path.insert(0, str(HERE))
 from trunk_caller import (handle_train_candidate, handle_deploy_event,
                           write_results, main)  # noqa: E402
 
-ON = {"TRUNK_CALLER_ENABLED": "1"}
+ON = {"TRUNK_CALLER_ENABLED": "1", "TRUNK_CALLER_MODE": "shadow"}
 NOW = 1_800_000_000
 A, B, C, E, F = "a" * 40, "b" * 40, "c" * 40, "e" * 40, "f" * 40
 
@@ -45,7 +45,7 @@ def gate_input(**kw):
 
 
 def train_event(**kw):
-    d = {"event_id": "train-20261225-1", "repo": "bridge",
+    d = {"event_id": "train-20261225-1900-000001", "repo": "bridge",
          "gate_input": gate_input()}
     d.update(kw)
     return d
@@ -58,7 +58,7 @@ def sig(v, **extra):
 
 
 def deploy_event(**kw):
-    d = {"event_id": "deploy-sha-abc", "repo": "bridge",
+    d = {"event_id": "deploy-20261225-1900-abc123", "repo": "bridge",
          "deployed_sha": "abc1234", "now": NOW,
          "signals": {
              "healthy": sig(True),
@@ -126,13 +126,13 @@ class Train(unittest.TestCase):
         assert_shadow(self, r)
 
     def test_no_input_at_all_hold(self):
-        r = handle_train_candidate({"event_id": "t-x"}, env=ON)
+        r = handle_train_candidate({"event_id": "train-20261225-1901-xxxxxx"}, env=ON)
         self.assertEqual(r["action"], "SHADOW_HOLD")
         self.assertIn("missing_train_evidence", r["reasons"])
 
     def test_push_queue_shape_via_shadow_runner(self):
         # Real queue shape: 包名/状态 only, no evidence -> honest HOLD.
-        ev = {"event_id": "train-pq", "repo": "bridge",
+        ev = {"event_id": "train-20261225-1903-pq0001", "repo": "bridge",
               "push_queue": {"queue": [{"包名": "c1", "状态": "queued"},
                                        {"包名": "c2", "状态": "queued"},
                                        {"包名": "old", "状态": "merged_S3"}],
@@ -147,7 +147,7 @@ class Train(unittest.TestCase):
         assert_shadow(self, r)
 
     def test_push_queue_with_simulated_overlay_green(self):
-        ev = {"event_id": "train-pq-green", "repo": "bridge",
+        ev = {"event_id": "train-20261225-1902-pqgrn1", "repo": "bridge",
               "push_queue": {"queue": [{"包名": "c1", "状态": "queued"}],
                              "main_head": A, "beta_head": B},
               "task_table": {"tasks": [], "beta_head": B[:7]},
@@ -193,7 +193,7 @@ class Deploy(unittest.TestCase):
         assert_shadow(self, r)
 
     def test_missing_signals_unknown_values_none(self):
-        r = handle_deploy_event({"event_id": "d-x", "deployed_sha": "abc"},
+        r = handle_deploy_event({"event_id": "deploy-20261225-1904-xxxxxx", "deployed_sha": "abc"},
                                 env=ON)
         self.assertEqual((r["verdict"], r["action"]), ("UNKNOWN", "SHADOW_HOLD"))
         assert_shadow(self, r)
@@ -214,7 +214,7 @@ class Deploy(unittest.TestCase):
         assert_shadow(self, r)
 
     def test_canary_config_collect_path_unwired_unknown(self):
-        ev = {"event_id": "d-cfg", "deployed_sha": "abc1234",
+        ev = {"event_id": "deploy-20261225-1905-cfg001", "deployed_sha": "abc1234",
               "canary_config": {"expected_flags": {"relay_zstd": "on"},
                                 "sources": {}}}
         r = handle_deploy_event(ev, env=ON)
@@ -235,7 +235,7 @@ class WriteTables(unittest.TestCase):
         row = tt["tasks"][0]
         for k in ("id", "任务", "状态", "owner", "截止", "句柄", "验收句柄", "下一步", "锁"):
             self.assertIn(k, row)
-        self.assertEqual(row["状态"], "ready")  # shadow pass != done
+        self.assertEqual(row["状态"], "blocked")  # shadow never dispatchable (ready=keeper派发)
         self.assertFalse(row["applied"]); self.assertFalse(row["pushed"])
         entry = pq["queue"][0]
         for k in ("包名", "状态", "repo", "commit", "branch", "session_id",
@@ -262,7 +262,7 @@ class WriteTables(unittest.TestCase):
                           if f.endswith(".tmp")], [])
 
     def test_hold_row_blocked_unknown_not_zero(self):
-        r = handle_train_candidate({"event_id": "t-hold"}, env=ON)
+        r = handle_train_candidate({"event_id": "train-20261225-1906-hold01"}, env=ON)
         write_results(r, self.tt, self.pq)
         row = json.load(open(self.tt))["tasks"][0]
         entry = json.load(open(self.pq))["queue"][0]

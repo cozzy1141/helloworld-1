@@ -62,14 +62,18 @@ def extract_train(push_queue, task_table, states=DEFAULT_STATES, limit=0):
         if cid in seen:
             warnings.append(f"duplicate_change_id_in_queue:{cid}")
         seen.add(cid)
-        candidates.append({
-            "position": pos, "queue_index": idx, "change_id": cid,
-            "source_state": e.get("状态"),
-            "head_sha": e.get("commit") or e.get("head_sha"),
-            "package_sha256": e.get("sha256"),
-            "branch": e.get("branch"), "repo": e.get("repo"),
-            "session_id": e.get("session_id") or e.get("owner"),
-        })
+        # Evidence only from its own field: owner is not a session_id and
+        # commit (often a merge/beta commit) is not the candidate head_sha.
+        cand = {"position": pos, "queue_index": idx, "change_id": cid,
+                "source_state": e.get("状态"),
+                "package_sha256": e.get("sha256"),
+                "branch": e.get("branch"), "repo": e.get("repo"),
+                "owner": e.get("owner"), "commit": e.get("commit")}
+        cand["evidence_source"] = {}
+        for f in CAND_FIELDS:
+            cand[f] = e.get(f)
+            cand["evidence_source"][f] = "push_queue" if e.get(f) is not None else "missing"
+        candidates.append(cand)
     ready = [t.get("id") for t in tasks
              if isinstance(t, dict) and t.get("状态") == "ready"]
     base = {"main_head": push_queue.get("main_head"),
@@ -98,6 +102,25 @@ def extract_train(push_queue, task_table, states=DEFAULT_STATES, limit=0):
                        "task_total": len(tasks)}}
 
 
+def audit_evidence(train):
+    """Per-field binary completeness + provenance for one extracted train."""
+    cands = train["candidates"]
+    per_field = {}
+    for f in CAND_FIELDS:
+        present = sum(1 for c in cands if c.get(f) is not None)
+        per_field[f] = {"present": present, "total": len(cands),
+                        "missing_change_ids": [c["change_id"] for c in cands
+                                               if c.get(f) is None]}
+    complete = sum(1 for c in cands
+                   if all(c.get(f) is not None for f in CAND_FIELDS))
+    return {"total": len(cands), "complete": complete, "per_field": per_field,
+            "candidates": [{"change_id": c["change_id"],
+                            "source_state": c.get("source_state"),
+                            "evidence_source": c.get("evidence_source", {}),
+                            "missing": [f for f in CAND_FIELDS if c.get(f) is None]}
+                           for c in cands]}
+
+
 def _hold(reasons, missing, train, simulated=False):
     return {"verdict": "UNKNOWN", "action": "SHADOW_HOLD", "shadow": True,
             "applied": False, "ff_executed": False,
@@ -124,12 +147,27 @@ def run_shadow(train, evidence=None, gate_path=None):
         return _hold([f"overlay_unknown_change_id:{cid}"
                       for cid in unknown_overlay], [], train, simulated)
 
+    # Overlay may fill evidence, never rewrite identity: a differing
+    # change_id, or session/head contradicting the queue, is a HOLD.
+    for c in cands:
+        ov = ev_cands.get(c["change_id"]) or {}
+        for f in ("change_id", "session_id", "head_sha"):
+            if ov.get(f) is not None and c.get(f) is not None and ov[f] != c[f]:
+                return _hold([f"overlay_identity_override:{c['change_id']}.{f}"],
+                             [], train, simulated)
+            if f == "change_id" and ov.get(f) not in (None, c["change_id"]):
+                return _hold([f"overlay_identity_override:{c['change_id']}.change_id"],
+                             [], train, simulated)
     missing, gate_cands = [], []
     for c in cands:
-        merged = {"change_id": c["change_id"],
-                  "session_id": c.get("session_id"),
-                  "head_sha": c.get("head_sha")}
-        merged.update(ev_cands.get(c["change_id"]) or {})
+        merged = {"change_id": c["change_id"]}
+        src = dict(c.get("evidence_source") or {})
+        for f in CAND_FIELDS:
+            merged[f] = c.get(f)
+        for f, v in (ev_cands.get(c["change_id"]) or {}).items():
+            if f in CAND_FIELDS and v is not None:
+                merged[f] = v; src[f] = "overlay"
+        merged["evidence_source"] = src
         for f in CAND_FIELDS:
             if merged.get(f) is None:
                 missing.append(f"{c['change_id']}.{f}")
@@ -139,6 +177,10 @@ def run_shadow(train, evidence=None, gate_path=None):
     for k in ("candidate_sha", "tree_hash", "ff_possible", "prefix_results"):
         if ev.get(k) is None:
             missing.append(k)
+    stale = [w for w in train["warnings"] if w.startswith("beta_head_mismatch")]
+    if stale:
+        # Judging against a stale base is worse than no verdict.
+        return _hold(["base_stale_beta_head_mismatch"] + stale, missing, train, simulated)
     if missing:
         # No whole-tree evidence -> no verdict beyond UNKNOWN. Never eject
         # a session's change for missing/environment evidence.

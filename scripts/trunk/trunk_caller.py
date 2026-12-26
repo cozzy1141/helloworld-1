@@ -37,7 +37,7 @@ Shadow / fail-closed contract:
 
 CLI exit: PASS 0 / FAIL 1 / UNKNOWN 3 (unified for both events).
 """
-import argparse, hashlib, importlib.util, json, os, sys, tempfile
+import argparse, fcntl, hashlib, importlib.util, json, os, re, sys, tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -62,10 +62,22 @@ def _sha256_file(path):
         return None
 
 
+EVENT_ID_RE = re.compile(r"^(train|deploy)-\d{8}-\d{4,6}-[A-Za-z0-9][A-Za-z0-9._-]{2,63}$")
+
+
+class CASConflict(RuntimeError):
+    pass
+
+
 def _switches(env):
     env = os.environ if env is None else env
-    return (str(env.get("TRUNK_CALLER_ENABLED", "")).strip().lower() in _TRUTHY,
-            str(env.get("TRUNK_CALLER_REAL", "")).strip().lower() in _TRUTHY)
+    mode = str(env.get("TRUNK_CALLER_MODE", "")).strip().lower()
+    enabled = str(env.get("TRUNK_CALLER_ENABLED", "")).strip().lower() in _TRUTHY
+    # MODE is part of the enable contract (prod env: MODE=shadow). Enabled
+    # without explicit shadow mode is fail-closed, never a silent real run.
+    return (enabled and mode == "shadow",
+            str(env.get("TRUNK_CALLER_REAL", "")).strip().lower() in _TRUTHY,
+            mode, enabled)
 
 
 def _now_iso():
@@ -73,18 +85,21 @@ def _now_iso():
 
 
 def _base(kind, event, env):
-    enabled, real = _switches(env)
+    enabled, real, mode, enabled_raw = _switches(env)
     event = event if isinstance(event, dict) else {}
     event_id = event.get("event_id") or event.get("train_id") \
         or event.get("deploy_id")
+    event_id_present = any(k in event for k in ("event_id", "train_id", "deploy_id"))
     canonical = json.dumps(event, ensure_ascii=False, sort_keys=True,
                            default=str)
     return {
-        "kind": kind, "event_id": event_id, "repo": event.get("repo"),
+        "kind": kind, "event_id": event_id,
+        "event_id_present": event_id_present, "repo": event.get("repo"),
         "verdict": "UNKNOWN", "action": "SHADOW_HOLD", "reasons": [],
         "shadow": True, "applied": False, "ff_executed": False,
         "pushed": False, "enable_executed": False,
-        "enabled": enabled, "real_requested": real, "real_executed": False,
+        "enabled": enabled, "mode": mode, "enabled_raw": enabled_raw,
+        "real_requested": real, "real_executed": False,
         "candidate_count": None, "green_prefix_len": None,
         "eject": [], "rebuild_change_ids": [], "ff_suggestion": None,
         "missing_evidence": [], "simulated_evidence": False,
@@ -98,11 +113,22 @@ def _base(kind, event, env):
 def _finalize(r):
     """Apply REAL fail-closed downgrade, then build table rows."""
     event = r.pop("_event")
-    if not r["event_id"]:
+    if r["enabled_raw"] and r["mode"] != "shadow":
         r["verdict"], r["action"] = "UNKNOWN", "SHADOW_HOLD"
-        if "missing_event_id" not in r["reasons"]:
-            r["reasons"].append("missing_event_id")
-        r["event_id"] = f"unknown-{r['input_sha256'][:12]}"
+        r["reasons"] = list(r["reasons"]) + [f"mode_not_shadow:{r['mode'] or 'missing'}"]
+        r["eject"], r["ff_suggestion"] = [], None
+    if not r["event_id"] and not r.get("event_id_present"):
+        # Generated, unique per input; constant defaults (train-hook) made
+        # every run upsert over the previous shadow row.
+        stamp = r["judged_at"].replace("-", "").replace(":", "")[:15]
+        r["event_id"] = (f"{r['kind']}-{stamp[:8]}-{stamp[9:15]}-"
+                         f"{r['input_sha256'][:12]}")
+        r["event_id_generated"] = True
+    elif not (isinstance(r["event_id"], str) and EVENT_ID_RE.match(r["event_id"])
+              and r["event_id"].startswith(r["kind"] + "-")):
+        r["verdict"], r["action"] = "UNKNOWN", "SHADOW_HOLD"
+        r["reasons"] = list(r["reasons"]) + [f"bad_event_id_namespace:{r['event_id']!r}"[:120]]
+        r["eject"], r["ff_suggestion"] = [], None
     if r["enabled"] and r["real_requested"] and r["verdict"] == "PASS":
         r["verdict"], r["action"] = "UNKNOWN", "SHADOW_HOLD"
         r["reasons"] = list(r["reasons"]) + \
@@ -125,9 +151,11 @@ def _finalize(r):
     if not r["enabled"]:
         nxt = "TRUNK_CALLER_ENABLED 未开：caller 未运行判定；开 shadow 后重发事件"
     r["task_row"] = {
-        "id": f"trunk-caller:{r['event_id']}",
+        "id": f"trunk-shadow:{r['kind']}:{r['event_id']}",
         "任务": f"trunk {r['kind']} shadow 判定 {r['event_id']}",
-        "状态": "ready" if r["verdict"] == "PASS" else "blocked",
+        # Never "ready": keeper dispatches ready rows; a shadow verdict is
+        # evidence for a claim, not dispatchable work (防误派).
+        "状态": "blocked",
         "owner": event.get("owner") or "trunk-caller",
         "截止": event.get("deadline"),  # never invented
         "句柄": handle, "验收句柄": handle, "下一步": nxt, "锁": None,
@@ -143,7 +171,9 @@ def _finalize(r):
         "pushed": False, "enable_executed": False,
     }
     r["push_entry"] = {
-        "包名": r["event_id"],
+        # Namespaced: raw event_id could equal a real queued package name
+        # and the upsert would delete that real entry.
+        "包名": f"trunk-shadow:{r['kind']}:{r['event_id']}",
         "状态": {"PASS": "shadow_pass", "FAIL": "shadow_fail",
                  "UNKNOWN": "shadow_hold"}[r["verdict"]],
         "repo": r["repo"], "commit": r["commit"], "head_sha": r["commit"],
@@ -170,7 +200,7 @@ def handle_train_candidate(event, env=None, gate_path=None, shadow_path=None):
     r = _base("train", event, env)
     ev = r["_event"]
     if not r["enabled"]:
-        r["reasons"] = ["caller_disabled"]
+        r["reasons"] = ["mode_not_shadow" if r["enabled_raw"] else "caller_disabled"]
         return _finalize(r)
     gate_path = Path(gate_path) if gate_path else DEFAULT_GATE
     r["judge_sha256"] = _sha256_file(gate_path)
@@ -227,7 +257,7 @@ def handle_deploy_event(event, env=None, canary_path=None):
     ev = r["_event"]
     r["commit"] = ev.get("deployed_sha") or ev.get("commit")
     if not r["enabled"]:
-        r["reasons"] = ["caller_disabled"]
+        r["reasons"] = ["mode_not_shadow" if r["enabled_raw"] else "caller_disabled"]
         return _finalize(r)
     canary_path = Path(canary_path) if canary_path else DEFAULT_CANARY
     r["judge_sha256"] = _sha256_file(canary_path)
@@ -306,35 +336,72 @@ def _load_table(path, key):
     return data
 
 
-def write_results(result, task_table_path=None, push_queue_path=None):
-    """Atomically upsert result rows into task-table / push-queue JSON.
+def _file_sha256(path):
+    p = Path(path)
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else None
 
-    Both existing files are parsed and validated before either is
-    replaced, so a malformed table is never overwritten. Disabled
-    caller results are refused (no silent writes while switched off).
+
+def write_results(result, task_table_path=None, push_queue_path=None,
+                  expected_sha256=None):
+    """Upsert shadow rows under per-file locks, CAS-checked, all-or-nothing.
+
+    expected_sha256: {path: sha256-or-None} captured when the caller read
+    the tables; a mismatch (keeper wrote meanwhile) raises CASConflict and
+    writes nothing. Both payloads are prepared before either replace; if
+    the second replace fails the first file is restored from its snapshot.
+    A pre-existing non-shadow row/entry with the shadow id/包名 is refused,
+    never overwritten (防误派/误删真实包).
     """
     if not result.get("enabled"):
         raise ValueError("caller_disabled: refusing to write tables")
-    tt = _load_table(task_table_path, "tasks") if task_table_path else None
-    pq = _load_table(push_queue_path, "queue") if push_queue_path else None
-    written = []
-    if tt is not None:
-        row = result["task_row"]
-        tt["tasks"] = [t for t in tt["tasks"]
-                       if not (isinstance(t, dict) and t.get("id") == row["id"])]
-        tt["tasks"].append(row)
-        _atomic_write_json(task_table_path, tt)
-        written.append(str(task_table_path))
-    if pq is not None:
-        entry = result["push_entry"]
-        pq["queue"] = [e for e in pq["queue"]
-                       if not (isinstance(e, dict)
-                               and e.get("包名") == entry["包名"])]
-        pq["queue"].append(entry)
-        _atomic_write_json(push_queue_path, pq)
-        written.append(str(push_queue_path))
-    return written
-
+    targets = [(task_table_path, "tasks", result["task_row"], "id"),
+               (push_queue_path, "queue", result["push_entry"], "包名")]
+    targets = [t for t in targets if t[0]]
+    locks = []
+    try:
+        for path, _k, _row, _idk in sorted(targets, key=lambda t: str(t[0])):
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            lf = open(str(path) + ".lock", "a+")
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            locks.append(lf)
+        prepared = []
+        for path, key, row, idk in targets:
+            if expected_sha256 is not None and str(path) in expected_sha256:
+                actual = _file_sha256(path)
+                if actual != expected_sha256[str(path)]:
+                    raise CASConflict(
+                        f"cas_conflict:{path}:expected={expected_sha256[str(path)]}"
+                        f":actual={actual}")
+            data = _load_table(path, key)
+            for old in data[key]:
+                if isinstance(old, dict) and old.get(idk) == row[idk] \
+                        and not old.get("shadow"):
+                    raise ValueError(f"refuse_overwrite_non_shadow:{path}:{row[idk]}")
+            snapshot = Path(path).read_bytes() if Path(path).exists() else None
+            data[key] = [t for t in data[key]
+                         if not (isinstance(t, dict) and t.get(idk) == row[idk])]
+            data[key].append(row)
+            prepared.append((path, data, snapshot))
+        done = []
+        try:
+            for path, data, _snap in prepared:
+                _atomic_write_json(path, data)
+                done.append(path)
+        except BaseException:
+            for path, _data, snap in prepared:
+                if path in done:  # roll back already-replaced files
+                    if snap is None:
+                        Path(path).unlink(missing_ok=True)
+                    else:
+                        fd, tmp = tempfile.mkstemp(dir=str(Path(path).parent))
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(snap); fh.flush(); os.fsync(fh.fileno())
+                        os.replace(tmp, path)
+            raise
+        return [str(p) for p, _d, _s in prepared]
+    finally:
+        for lf in locks:
+            fcntl.flock(lf, fcntl.LOCK_UN); lf.close()
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -349,6 +416,8 @@ def main(argv=None):
         p.add_argument("--gate", help="path to combination_gate.py")
         p.add_argument("--shadow-runner", help="path to shadow_runner.py")
         p.add_argument("--canary", help="path to canary_probe.py")
+        p.add_argument("--expect-sha256", action="append", default=[],
+                       help="PATH=SHA256|null captured at read time (CAS)")
     a = ap.parse_args(argv)
     try:
         event = json.loads(Path(a.event).read_text(encoding="utf-8"))
@@ -366,7 +435,12 @@ def main(argv=None):
         r = handle_deploy_event(event, canary_path=a.canary)
     if r["enabled"] and not a.dry_run and (a.task_table_out or a.push_queue_out):
         try:
-            r["written"] = write_results(r, a.task_table_out, a.push_queue_out)
+            expected = {}
+            for item in a.expect_sha256:
+                path, _, sha = item.rpartition("=")
+                expected[path] = None if sha == "null" else sha
+            r["written"] = write_results(r, a.task_table_out, a.push_queue_out,
+                                         expected_sha256=expected or None)
         except Exception as exc:
             r["verdict"], r["action"] = "UNKNOWN", "SHADOW_HOLD"
             r["reasons"] = list(r["reasons"]) + \
