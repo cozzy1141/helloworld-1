@@ -160,6 +160,12 @@ class Vault:
         self._db_path_override = Path(db_path) if db_path is not None else None
         self._cred_key_override = Path(cred_key_file) if cred_key_file is not None else None
         self._lock = _lock_for(self.path)
+        # H1: unified DB 是 mirror；写失败时 vault 为准，记录降级态并异步重试。
+        self._mirror_state_path = self.path.parent / "cred-mirror.json"
+        self._mirror_failures = 0
+        self._mirror_alert_threshold = 3
+        self._mirror_retry_pending: list[dict[str, Any]] = []
+        self._mirror_retry_lock = threading.Lock()
 
     # —— 统一凭证库（bridge.db cred_secrets）双读配置 ——
 
@@ -310,7 +316,94 @@ class Vault:
 
     # —— 统一 DB 优先 + vault 兜底（COLAB_LAB_CRED_SOURCE=vault 为逃生开关） ——
 
+    # —— H1: mirror (unified DB) fail-open ——
+
+    def _mirror_state_file(self) -> Path:
+        return self._mirror_state_path
+
+    def _load_mirror_state(self) -> dict[str, Any]:
+        try:
+            return json.loads(self._mirror_state_path.read_text())
+        except (OSError, ValueError):
+            return {
+                "degraded": False,
+                "consecutive_failures": 0,
+                "alert": False,
+                "pending": 0,
+                "last_error": "",
+            }
+
+    def _save_mirror_state(self, state: dict[str, Any]) -> None:
+        try:
+            self._mirror_state_path.parent.mkdir(parents=True, exist_ok=True)
+            _write_secure(self._mirror_state_path, json.dumps(state, ensure_ascii=False).encode())
+        except OSError:
+            pass
+
+    def _record_mirror_success(self) -> None:
+        self._mirror_failures = 0
+        self._save_mirror_state({
+            "degraded": False,
+            "consecutive_failures": 0,
+            "alert": False,
+            "pending": len(self._mirror_retry_pending),
+            "last_error": "",
+            "updated_at": time.time(),
+        })
+
+    def _record_mirror_failure(self, exc: Exception) -> None:
+        self._mirror_failures += 1
+        alert = self._mirror_failures >= self._mirror_alert_threshold
+        state = {
+            "degraded": True,
+            "consecutive_failures": self._mirror_failures,
+            "alert": alert,
+            "pending": len(self._mirror_retry_pending) + 1,
+            "last_error": f"{type(exc).__name__}: {str(exc)[:200]}",
+            "updated_at": time.time(),
+        }
+        self._save_mirror_state(state)
+
+    def mirror_status(self) -> dict[str, Any]:
+        state = self._load_mirror_state()
+        state.setdefault("consecutive_failures", self._mirror_failures)
+        state.setdefault("pending", len(self._mirror_retry_pending))
+        state.setdefault("degraded", bool(state.get("consecutive_failures")))
+        state.setdefault("alert", False)
+        return state
+
+    def _schedule_mirror_retry(self, name: str, payload: Any, meta: dict[str, str] | None) -> None:
+        with self._mirror_retry_lock:
+            self._mirror_retry_pending.append({"name": name, "payload": payload, "meta": meta or {}})
+        t = threading.Thread(target=self._mirror_retry_worker, name="cred-mirror-retry", daemon=True)
+        t.start()
+
+    def _mirror_retry_worker(self) -> None:
+        # bounded async retry; never raises into caller
+        for _ in range(3):
+            with self._mirror_retry_lock:
+                if not self._mirror_retry_pending:
+                    return
+                item = self._mirror_retry_pending[0]
+            db_path = self._db_path()
+            if not cred_db.db_available(db_path):
+                time.sleep(0.1)
+                continue
+            try:
+                cred_db.upsert_vault_entry(db_path, self._cred_key_path(), item["name"], item["payload"], item["meta"])
+            except cred_db.CredDBError:
+                time.sleep(0.1)
+                continue
+            with self._mirror_retry_lock:
+                if self._mirror_retry_pending and self._mirror_retry_pending[0] is item:
+                    self._mirror_retry_pending.pop(0)
+            self._record_mirror_success()
+            return
+        # leave pending on long-term failure (alert already set)
+
     def put(self, name: str, payload: Any, meta: dict[str, str] | None = None) -> None:
+        # H1: unified DB 是 mirror；DB 写失败不杀租约，vault 为准继续写入，
+        # 记录降级计数并异步重试，长期失败置告警。
         if self._cred_source() == "db":
             db_path = self._db_path()
             if cred_db.db_available(db_path):
@@ -318,8 +411,10 @@ class Vault:
                     cred_db.upsert_vault_entry(
                         db_path, self._cred_key_path(), name, payload, meta or {}
                     )
+                    self._record_mirror_success()
                 except cred_db.CredDBError as exc:
-                    raise VaultError(f"统一 DB 写入失败：{exc}") from exc
+                    self._record_mirror_failure(exc)
+                    self._schedule_mirror_retry(name, payload, meta)
         self._vault_put(name, payload, meta)
 
     def get(self, name: str) -> Any:
@@ -416,8 +511,10 @@ class Vault:
             if cred_db.db_available(db_path):
                 try:
                     db_deleted = cred_db.delete_entry(db_path, name)
+                    self._record_mirror_success()
                 except cred_db.CredDBError as exc:
-                    raise VaultError(f"统一 DB 删除失败：{exc}") from exc
+                    self._record_mirror_failure(exc)
+                    db_deleted = False
         vault_deleted = self._vault_delete(name)
         return db_deleted or vault_deleted
 

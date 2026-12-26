@@ -1,0 +1,13 @@
+{
+  "verdict": "ACT",
+  "actions": [
+    {
+      "type": "ensure_build",
+      "count": 2
+    },
+    {
+      "type": "ensure_session",
+      "count": 2
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "verdict": "HOLD",
+  "actions": [
+    {
+      "type": "hold",
+      "count": 1
+    }
+  ]
+}
