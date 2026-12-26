@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # bridge 镜像：分发端（relay）、执行端（serve）、A2A 服务端（a2a-server）与控制面
 # （control）共用同一个构建产物；build 阶段构建 cmd/bridge 与 cmd/a2a-server 两个静态二进制。
 #
@@ -31,36 +32,49 @@ ARG SOURCE_DATE_EPOCH=0
 
 # ---------- 编译 ----------
 FROM golang:${GO_VERSION}-alpine AS build
-ARG VERSION=dev
+# VERSION 不进 build 阶段/ldflags：每版不同会破 Go build cache 与层复用；
+# 版本只保留在各最终阶段末尾的 OCI label（见文件下方）。
 WORKDIR /src
 RUN apk add --no-cache git ca-certificates
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux go build \
-        -trimpath -ldflags "-s -w -X main.Version=${VERSION}" \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
         -o /out/bridge ./cmd/bridge
 # cmd/a2a-server has no main.Version symbol (see cmd/a2a-server/main.go), so it
 # must NOT get -X main.Version here or the build fails; keep only -s -w.
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/a2a-server ./cmd/a2a-server
 # 凭据面（lane/控制面共用的租约客户端）二进制没有 main.Version，不能用 -X main.Version。
 #   cred-lease      租约引导：bootstrap/watch/renew/end，写 0600 的 lane env 文件；
 #   cred-git-helper git credential helper：只从 BRIDGE_CRED_TOKEN 读能力票。
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/cred-lease ./cmd/cred-lease
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/cred-git-helper ./cmd/cred-git-helper
 # 凭据面（控制面管理/数据面）两个二进制同样没有 main.Version，不能用 -X main.Version。
 #   cred-key     加密 keystore CLI：init-key / import / rotate / migrate-staged；
 #   cred-broker  数据面(:18996) + 管理 unix socket；默认配置全关，不自启能力面。
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/cred-key ./cmd/cred-key
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/cred-broker ./cmd/cred-broker
 # ACP 远端执行器（cmd/acp-remote）：控制面镜像必须自带一份可提取的二进制。
@@ -74,7 +88,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # 同样没有 main.Version 符号，不能用 -X main.Version。
 # 只进 control：relay/executor/lane 的二进制集合保持原样（lane 的
 # acp-remote 由 codeg 的 acp-binaries 分发，不在镜像里）。
-RUN CGO_ENABLED=0 GOOS=linux go build \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/acp-remote ./cmd/acp-remote
 
