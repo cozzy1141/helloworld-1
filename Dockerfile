@@ -26,26 +26,20 @@
 
 FROM python:3.11-slim
 
-ARG VERSION=dev
-LABEL org.opencontainers.image.title="colab-lab" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.description="Colab GPU runtime lease manager + admin backend"
 
 # glibc 线程 arena 固化（memfix r2）：多线程下默认每线程一个 arena 会长期占住
 # 已释放的堆内存（实测 RSS 250–277MB 中约 200MB 是 arena/pymalloc 留存、活内存仅
 # ~60MB）。与控制面 compose 保持一致：限制 arena 数 + 64K 回收/mmap 阈值。
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
     MALLOC_ARENA_MAX=2 \
     MALLOC_TRIM_THRESHOLD_=65536 \
     MALLOC_MMAP_THRESHOLD_=65536
 
 # rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用；
 # openssh-client 提供 ssh/scp，供运维和远端同步通道使用（镜像里原先没有 ssh）。
-RUN apt-get update \
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked --mount=type=cache,target=/var/lib/apt/lists,sharing=locked apt-get update \
     && apt-get install -y --no-install-recommends curl ca-certificates bash rclone openssh-client \
-    && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 colab \
     && useradd -m -u 1000 -g colab -s /bin/bash colab \
     && mkdir -p /app/results /home/colab/.config /home/colab/.local/state \
@@ -85,7 +79,7 @@ ENV GOTOOLCHAIN=local
 
 WORKDIR /app
 COPY requirements.txt pyproject.toml ./
-RUN pip install --no-cache-dir -r requirements.txt \
+RUN --mount=type=cache,target=/root/.cache/pip pip install -r requirements.txt \
     && kaggle --version
 # executor.yaml 必须在镜像根：executor_lease.default_executor_config() 取
 # harness/ 的上一级（/app/executor.yaml）。漏拷会让租约认领全部 failed
@@ -111,3 +105,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD ["curl", "-f", "http://127.0.0.1:8790/api/session"]
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 CMD ["admin", "--host", "0.0.0.0", "--port", "8790"]
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="colab-lab" org.opencontainers.image.version="${VERSION}" org.opencontainers.image.description="Colab GPU runtime lease manager + admin backend"
