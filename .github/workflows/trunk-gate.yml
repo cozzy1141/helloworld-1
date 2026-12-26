@@ -170,6 +170,80 @@ jobs:
               print(f"  candidate {c['id']} @ {c['sha']} depends={c['depends']}")
           PY
 
+      - name: Schema guard (A门#8 migration collision / registry)
+        # main 已占用迁移 + 各候选相对 base 的迁移 diff 喂 schema_guard:
+        # 撞号/drift/同表双建/非法名 REJECT 整班拒, 输入缺失 UNKNOWN 同拒 (不填 0).
+        # registry 占用登记行落 artifact + summary, 为关闭 #8 的真行证据.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATES: ${{ steps.plan.outputs.candidates }}
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re, subprocess, sys
+          tmp = os.environ.get("RUNNER_TEMP", "/tmp")
+          cands = json.loads(os.environ["CANDIDATES"]); base = os.environ["BASE_SHA"]
+          tok = os.environ.get("GH_TOKEN", ""); hdr = []
+          if tok:
+              basic = base64.b64encode(f"x-access-token:{tok}".encode()).decode()
+              hdr = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
+          def git(*a, check=True):
+              p = subprocess.run(["git", *hdr, *a], capture_output=True)
+              if check and p.returncode != 0:
+                  print(f"::error::git {' '.join(a)} 失败: {p.stderr.decode('utf-8','ignore')[:500]}"); sys.exit(2)
+              return p
+          git("fetch", "--no-tags", "origin", "+refs/heads/cand/*:refs/remotes/origin/cand/*", check=False)
+          CREATE = re.compile(r'CREATE TABLE(?: IF NOT EXISTS)?\s+["`]?\w+', re.I)
+          def mig_files(ref, paths):
+              out = []
+              for path in paths:
+                  if "migration_" not in path: continue
+                  data = git("show", f"{ref}:{path}").stdout
+                  creates = [re.sub(r'.*\s', '', m.group(0)).strip('"`') for m in CREATE.finditer(data.decode('utf-8','ignore'))]
+                  out.append({"path": path, "sha256": hashlib.sha256(data).hexdigest(), "creates": creates})
+              return out
+          main_paths = git("ls-tree", "-r", "--name-only", base).stdout.decode().splitlines()
+          main_files = mig_files(base, [p for p in main_paths if re.search(r'migration_\d{14}_[a-z0-9_]+\.go$', p)])
+          for f in main_files:
+              f["id"] = re.search(r'migration_(\d{14})_', f["path"]).group(1)
+          cand_in = []
+          for c in cands:
+              have = git("cat-file", "-e", f"{c['sha']}^{{commit}}", check=False).returncode == 0
+              if not have:
+                  git("fetch", "--no-tags", "origin", c["sha"], check=False)
+                  have = git("cat-file", "-e", f"{c['sha']}^{{commit}}", check=False).returncode == 0
+              if not have:
+                  print(f"::error::候选 {c['id']} {c['sha']} 不可达, schema UNKNOWN 整班拒"); sys.exit(2)
+              changed = git("diff", "--name-only", f"{base}...{c['sha']}").stdout.decode().splitlines()
+              cand_in.append({"id": c["id"], "files": mig_files(c["sha"], changed)})
+          inp = os.path.join(tmp, "schema-input.json")
+          json.dump({"main": main_files, "candidates": cand_in}, open(inp, "w"))
+          p = subprocess.run(["python3", "scripts/trunk/schema_guard.py", "--judge-file", inp],
+                             capture_output=True, text=True)
+          print(p.stdout); print(p.stderr, file=sys.stderr)
+          verdict = json.loads(p.stdout) if p.stdout.strip() else {"verdict": "UNKNOWN", "reason": "guard_no_output"}
+          verdict.update({"base_sha": base, "candidates": [c["id"] for c in cands],
+                          "main_migrations": len(main_files)})
+          json.dump(verdict, open(os.path.join(tmp, "schema-verdict.json"), "w"), indent=2, ensure_ascii=False)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"## schema guard: {verdict['verdict']}\n")
+              for r in verdict.get("registry", []):
+                  f.write(f"- registry {r['id']}_{r['name']} owner={r['owner']} sha256={r['sha256'][:12]}\n")
+              for r in verdict.get("rejects", []):
+                  f.write(f"- REJECT {r}\n")
+          if p.returncode != 0:
+              print(f"::error::schema guard {verdict['verdict']} 整班拒 (rc={p.returncode})"); sys.exit(p.returncode)
+          PY
+
+      - name: Upload schema verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: schema-verdict
+          path: ${{ runner.temp }}/schema-verdict.json
+          if-no-files-found: warn
+          retention-days: 14
+
   gate:
     name: "gate P${{ matrix.k }} (${{ matrix.id }})"
     needs: plan

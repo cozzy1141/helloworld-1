@@ -19,6 +19,14 @@
 # resources (golang image, claude-agent-acp GitHub release, pi-acp from npm),
 # and .dockerignore keeps secrets and env files out of the image.
 #
+# Artifact reuse (2026-12-27): compile single job builds 7 binaries once
+# (bin-export type=local -> upload-artifact, sha256 manifest); image matrix
+# downloads and injects named context build=./bin-artifact shadowing the
+# build stage, so COPY --from=build is unchanged and Go compile runs once
+# instead of 4x. Dockerfile must contain compile-src/bin-export/build alias
+# (same package). Verify: image job log has no golang pull / go build and
+# binary sha256 matches artifact SHA256SUMS; else shadowing failed.
+#
 # Cache (2026-12-27): per-target GHA cache scope (bridge-<target>, so the
 # four matrix jobs stop evicting each other from the shared 10GB repo cache)
 # plus a GHCR registry cache (bridge-<target>:buildcache, mode=max) that
@@ -56,8 +64,65 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  compile:
+    name: compile (single)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set image version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # Compile once; bin-export is scratch with only /out binaries.
+      # GHA cache only (no registry cache: compile layers contain source
+      # tree, do not publish via buildcache tag). VERSION not passed:
+      # build stage has no VERSION arg/ldflags (label only in image job).
+      - name: Compile binaries once
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: bin-export
+          outputs: type=local,dest=./bin-artifact
+          cache-from: type=gha,scope=bridge-compile
+          cache-to: type=gha,mode=max,scope=bridge-compile
+          provenance: false
+          sbom: false
+
+      - name: Checksum binaries
+        run: |
+          cd bin-artifact
+          ls -la out/
+          for b in bridge a2a-server cred-lease cred-git-helper cred-key cred-broker acp-remote; do
+            test -x "out/$b" || { echo "missing out/$b"; exit 1; }
+          done
+          sha256sum out/* | tee SHA256SUMS
+
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bridge-bin-${{ github.sha }}-${{ github.run_attempt }}
+          path: bin-artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   build:
     name: ${{ matrix.target }}
+    needs: compile
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -67,6 +132,18 @@ jobs:
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download binaries artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bridge-bin-${{ github.sha }}-${{ github.run_attempt }}
+          path: bin-artifact
+
+      - name: Verify binaries checksum
+        run: |
+          cd bin-artifact
+          sha256sum -c SHA256SUMS
+          chmod 0755 out/*
 
       - name: Set image version
         id: version
@@ -108,6 +185,8 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile
           target: ${{ matrix.target }}
+          build-contexts: |
+            build=./bin-artifact
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -133,6 +212,8 @@ jobs:
           context: .
           file: deploy/docker/Dockerfile
           target: ${{ matrix.target }}
+          build-contexts: |
+            build=./bin-artifact
           push: false
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

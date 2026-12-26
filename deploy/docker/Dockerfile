@@ -31,7 +31,7 @@ ARG BRIDGE_BASE_IMAGE=acp-base
 ARG SOURCE_DATE_EPOCH=0
 
 # ---------- 编译 ----------
-FROM golang:${GO_VERSION}-alpine AS build
+FROM golang:${GO_VERSION}-alpine AS compile-src
 # VERSION 不进 build 阶段/ldflags：每版不同会破 Go build cache 与层复用；
 # 版本只保留在各最终阶段末尾的 OCI label（见文件下方）。
 WORKDIR /src
@@ -93,6 +93,16 @@ RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
     CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/acp-remote ./cmd/acp-remote
+
+# ---------- artifact 复用 (2026-12-27) ----------
+# CI compile 单 job: target=bin-export type=local 导出 /out, upload-artifact;
+# image job 以命名 context build=./bin-artifact 遮蔽同名 stage,
+# COPY --from=build /out/... 不变, compile-src 被 BuildKit 剪除不重编。
+# 本地无命名 context 时 build 别名 stage 兜底, 行为不变。
+FROM scratch AS bin-export
+COPY --from=compile-src /out /out
+
+FROM compile-src AS build
 
 
 # ---------- acp-base：apk 工具集 + acp-bun（digest pin 的共享大层） ----------
