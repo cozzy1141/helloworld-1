@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cred import Vault, VaultError  # noqa: E402
+import oauth_scopes  # noqa: E402
 
 ENTRY = "colab/oauth"
 
@@ -48,13 +49,20 @@ def get_credentials():
     from mcp_server_colab_exec import colab_runtime as cr
 
     info = load_authorized_user()
-    creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
+    creds = Credentials.from_authorized_user_info(
+        info, oauth_scopes.refresh_scopes(cr.SCOPES))
     if creds.expired or not creds.valid:
         if not creds.refresh_token:
             raise VaultError("vault 里的凭据已过期且没有 refresh_token，请重新授权导入")
-        creds.refresh(GoogleRequest())
+        try:
+            creds.refresh(GoogleRequest())
+        except Exception as exc:  # noqa: BLE001
+            code = oauth_scopes.classify_oauth_error(str(exc))
+            if code:
+                raise VaultError(f"{code}: colaboratory 未 granted，须重授权（refresh 不扩权）") from exc
+            raise
         fresh = json.loads(creds.to_json())
-        store_authorized_user(fresh, {"refreshed_at": _now(), "source": "vault-bridge"})
+        store_authorized_user(fresh, {"refreshed_at": _now(), "source": "vault-bridge", **oauth_scopes.degraded_meta(fresh.get("scopes"))})
     return creds
 
 
@@ -126,15 +134,24 @@ def get_account_token(slug: str) -> str:
 
     vault = Vault()
     info = vault.get(account_entry(slug))
-    creds = Credentials.from_authorized_user_info(info, cr.SCOPES)
+    creds = Credentials.from_authorized_user_info(
+        info, oauth_scopes.refresh_scopes(cr.SCOPES))
     if creds.expired or not creds.valid:
         if not creds.refresh_token:
             raise VaultError(f"账号 {slug} 的凭据已过期且没有 refresh_token，请重新授权")
-        creds.refresh(GoogleRequest())
+        try:
+            creds.refresh(GoogleRequest())
+        except Exception as exc:  # noqa: BLE001
+            code = oauth_scopes.classify_oauth_error(str(exc))
+            if code:
+                raise VaultError(
+                    f"{code}: 账号 {slug} colaboratory 未 granted，须重授权（refresh 不扩权）"
+                ) from exc
+            raise
         vault.put(
             account_entry(slug),
             json.loads(creds.to_json()),
-            {"refreshed_at": _now(), "source": "admin-app"},
+            {"refreshed_at": _now(), "source": "admin-app", **oauth_scopes.degraded_meta(json.loads(creds.to_json()).get("scopes"))},
         )
     if not creds.token:
         raise VaultError(f"账号 {slug} 没有可用 token（也没有 refresh_token？）")
