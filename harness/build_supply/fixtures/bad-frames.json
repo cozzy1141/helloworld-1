@@ -1,0 +1,57 @@
+{
+ "deployed_image": "sha-0b25955",
+ "expected_image": "sha-0b25955",
+ "queue": {
+  "depth": 2,
+  "busy": 0,
+  "active_leases": 0,
+  "pending_creates": 0,
+  "max_leases": 4
+ },
+ "budget": {
+  "remaining": 6,
+  "backoff_remaining_s": 0,
+  "retry_after_s": 0,
+  "fail_streak": 0
+ },
+ "actions": [
+  {
+   "action": "ensure_lease",
+   "count": 2
+  }
+ ],
+ "activated": {
+  "activated": true,
+  "endpoint_present": true,
+  "stage": "activated",
+  "backend": "lease-1",
+  "error_code": "none",
+  "duration_s": 95
+ },
+ "events": [
+  {
+   "event": "onboard",
+   "backend": "lease-1",
+   "ts": 1000,
+   "error_code": "none"
+  }
+ ],
+ "register": {
+  "ack": "OK lease-1",
+  "agents_before": 0,
+  "agents_after": 2,
+  "heartbeat_fresh": true
+ },
+ "snapshots": [
+  {
+   "ts": 1000,
+   "frames_in": 10,
+   "frames_out": 5
+  },
+  {
+   "ts": 1060,
+   "frames_in": 10,
+   "frames_out": 5
+  }
+ ]
+}

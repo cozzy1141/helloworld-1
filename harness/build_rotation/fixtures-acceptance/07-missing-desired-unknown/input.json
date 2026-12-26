@@ -1,0 +1,11 @@
+{
+  "desired_session": 1,
+  "leases": [
+    {
+      "id": "s1",
+      "role": "session",
+      "state": "active"
+    }
+  ],
+  "queue": []
+}

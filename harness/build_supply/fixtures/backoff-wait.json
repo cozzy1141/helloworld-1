@@ -1,0 +1,28 @@
+{
+ "deployed_image": "sha-0b25955",
+ "expected_image": "sha-0b25955",
+ "queue": {
+  "depth": 2,
+  "busy": 0,
+  "active_leases": 0,
+  "pending_creates": 0,
+  "max_leases": 4
+ },
+ "budget": {
+  "remaining": 3,
+  "backoff_remaining_s": 120,
+  "retry_after_s": 120,
+  "fail_streak": 3
+ },
+ "actions": [
+  {
+   "action": "wait",
+   "reason": "create backoff/budget",
+   "retry_after": 120
+  }
+ ],
+ "activated": null,
+ "events": [],
+ "register": null,
+ "snapshots": []
+}

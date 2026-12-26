@@ -1,0 +1,22 @@
+{
+  "desired_build": 3,
+  "desired_session": 1,
+  "leases": [
+    {
+      "id": "b1",
+      "role": "build",
+      "state": "active"
+    },
+    {
+      "id": "s1",
+      "role": "session",
+      "state": "active"
+    }
+  ],
+  "queue": [
+    {
+      "id": "q1",
+      "kind": "build"
+    }
+  ]
+}

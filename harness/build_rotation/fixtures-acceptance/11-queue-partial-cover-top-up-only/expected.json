@@ -1,0 +1,9 @@
+{
+  "verdict": "ACT",
+  "actions": [
+    {
+      "type": "ensure_build",
+      "count": 1
+    }
+  ]
+}

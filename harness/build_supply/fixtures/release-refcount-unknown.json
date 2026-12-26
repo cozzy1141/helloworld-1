@@ -1,0 +1,27 @@
+{
+ "deployed_image": "sha-0b25955",
+ "expected_image": "sha-0b25955",
+ "queue": {
+  "depth": 0,
+  "busy": 0,
+  "active_leases": 2,
+  "pending_creates": 0,
+  "max_leases": 4
+ },
+ "budget": {
+  "remaining": 6,
+  "backoff_remaining_s": 0,
+  "retry_after_s": 0,
+  "fail_streak": 0
+ },
+ "actions": [
+  {
+   "action": "release_lease",
+   "count": 2
+  }
+ ],
+ "activated": null,
+ "events": [],
+ "register": null,
+ "snapshots": []
+}
