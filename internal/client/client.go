@@ -1180,48 +1180,66 @@ func (c *Client) GetFile(ctx context.Context, path string) ([]byte, error) {
 // GetFileFrom 只取文件 offset 之后的部分（追加写的 JSONL 增量拉取）。
 // 对端不支持单文件端点时返回 supported=false，调用方应改用 GetFile。
 func (c *Client) GetFileFrom(ctx context.Context, path string, offset int64) (data []byte, supported bool, err error) {
-	if c.noFileEndpoint.Load() {
-		return nil, false, nil
-	}
-	data, supported, err = c.getFileDirect(ctx, path, offset)
-	if !supported {
-		c.noFileEndpoint.Store(true)
-	}
+	data, _, supported, err = c.GetFileFromSized(ctx, path, offset)
 	return data, supported, err
 }
 
+// GetFileFromSized 同 GetFileFrom，另回报远端总大小（X-Bridge-File-Size，
+// -1=未知），供增量拉取的轮转检测与 would-save 计量。
+func (c *Client) GetFileFromSized(ctx context.Context, path string, offset int64) (data []byte, size int64, supported bool, err error) {
+	if c.noFileEndpoint.Load() {
+		return nil, -1, false, nil
+	}
+	data, size, supported, err = c.getFileDirectSized(ctx, path, offset)
+	if !supported {
+		c.noFileEndpoint.Store(true)
+	}
+	return data, size, supported, err
+}
+
 func (c *Client) getFileDirect(ctx context.Context, path string, offset int64) (data []byte, supported bool, err error) {
+	data, _, supported, err = c.getFileDirectSized(ctx, path, offset)
+	return data, supported, err
+}
+
+func (c *Client) getFileDirectSized(ctx context.Context, path string, offset int64) (data []byte, size int64, supported bool, err error) {
+	size = -1
 	q := url.Values{"path": {path}}
 	if offset > 0 {
 		q.Set("offset", strconv.FormatInt(offset, 10))
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.B.URL+"/v1/fs/file?"+q.Encode(), nil)
 	if err != nil {
-		return nil, true, fmt.Errorf("new file request: %w", err)
+		return nil, -1, true, fmt.Errorf("new file request: %w", err)
 	}
 	if err := c.sign(req, ""); err != nil {
-		return nil, true, err
+		return nil, -1, true, err
 	}
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, true, fmt.Errorf("get file %s: %w", path, err)
+		return nil, -1, true, fmt.Errorf("get file %s: %w", path, err)
 	}
 	defer resp.Body.Close()
 	if resp.Header.Get(fileHeader) == "" {
-		return nil, false, nil
+		return nil, -1, false, nil
+	}
+	if v := resp.Header.Get("X-Bridge-File-Size"); v != "" {
+		if n, perr := strconv.ParseInt(v, 10, 64); perr == nil && n >= 0 {
+			size = n
+		}
 	}
 	switch resp.StatusCode {
 	case http.StatusOK:
 		data, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		if err != nil {
-			return nil, true, fmt.Errorf("read file %s: %w", path, err)
+			return nil, size, true, fmt.Errorf("read file %s: %w", path, err)
 		}
-		return data, true, nil
+		return data, size, true, nil
 	case http.StatusNotFound:
-		return nil, true, fmt.Errorf("%w: %s", ErrNotFound, path)
+		return nil, size, true, fmt.Errorf("%w: %s", ErrNotFound, path)
 	default:
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, true, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return nil, size, true, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
 }
 

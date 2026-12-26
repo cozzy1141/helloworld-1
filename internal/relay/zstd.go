@@ -119,6 +119,14 @@ type WireStats struct {
 	// 各 kind in/out 之和 == ControlIn/ControlOut，streams 之和 == Streams。
 	// 只出现已观测到的 kind；缺失=未观测，不是 0。
 	ByKind map[string]KindStats `json:"by_kind,omitempty"`
+	// Faces 是 payload per-face 分类计量（faces.go 口径）；合计与
+	// payload 同为应用字节，差额显式在 PayloadMinusFaces*（稳态 0，
+	// 流中途快照可非零）。旧 relay 缺字段 = UNKNOWN，不是 0。
+	Faces                map[string]FaceBytes `json:"faces,omitempty"`
+	FacesTotalIn         uint64               `json:"faces_total_in"`
+	FacesTotalOut        uint64               `json:"faces_total_out"`
+	PayloadMinusFacesIn  int64                `json:"payload_minus_faces_in"`
+	PayloadMinusFacesOut int64                `json:"payload_minus_faces_out"`
 }
 
 type wireCounters struct {
@@ -129,6 +137,7 @@ type wireCounters struct {
 	streams     atomic.Uint64
 	zstdStreams atomic.Uint64
 	kinds       [7]kindCounters // 下标见 streamKinds
+	faces       faceCounters
 }
 
 func (w *wireCounters) noteKindStream(kind string) {
@@ -170,7 +179,11 @@ func (w *wireCounters) snapshot() WireStats {
 		return WireStats{Mode: string(ZstdOff)}
 	}
 	cs := w.codec.Snapshot()
+	faces, facesIn, facesOut := w.faces.snapshot()
 	return WireStats{
+		Faces: faces, FacesTotalIn: facesIn, FacesTotalOut: facesOut,
+		PayloadMinusFacesIn:      int64(cs.PayloadIn) - int64(facesIn),
+		PayloadMinusFacesOut:     int64(cs.PayloadOut) - int64(facesOut),
 		Mode:                     string(w.mode),
 		Streams:                  w.streams.Load(),
 		ControlIn:                w.controlIn.Load(),
@@ -221,8 +234,8 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 type countingWriter struct {
-	w io.Writer
-	n *atomic.Uint64
+	w     io.Writer
+	n     *atomic.Uint64
 	extra *atomic.Uint64
 }
 

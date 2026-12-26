@@ -115,13 +115,17 @@ type BackendStatus struct {
 	RejectAt int64  `json:"reject_at,omitempty"`
 	// AgentRegistered/ZstdNegotiated 与 relay.BackendStatus 同名同义
 	// （§1.2 启用真行探针）：false 显式落盘，旧 relay 缺字段=UNKNOWN。
-	AgentRegistered bool `json:"agent_registered"`
-	ZstdNegotiated  bool `json:"zstd_negotiated"`
-	// AgentVersion/ZstdVersion/ZstdDowngrade 与 relay.BackendStatus
-	// 同名同义：执行端 binary 版本、协商 codec 版本、明文降级原因码。
-	AgentVersion  string `json:"agent_version"`
 	ZstdVersion   int    `json:"zstd_version"`
 	ZstdDowngrade string `json:"zstd_downgrade"`
+	// （§1.2 启用真行探针）。指针区分实测与未知：非 nil 时 false 显式
+	// 落盘；旧 relay 状态文件缺字段解出 nil=UNKNOWN，不得冒充 false。
+	AgentRegistered *bool `json:"agent_registered,omitempty"`
+	ZstdNegotiated  *bool `json:"zstd_negotiated,omitempty"`
+	// 版本握手真行（批三 K）：指针区分实测与旧 relay 缺字段 UNKNOWN。
+	AgentVersion  *string `json:"agent_version,omitempty"`
+	AgentCommit   *string `json:"agent_commit,omitempty"`
+	ZstdDeclared  *int    `json:"zstd_declared,omitempty"`
+	AgentOutdated *bool   `json:"agent_outdated,omitempty"`
 }
 
 // StreamDropStats 是 relay 进程上报的 STREAM-DROP 累计口径。
@@ -146,38 +150,48 @@ type WireStats struct {
 	// Pool/Epoch are settlement attribution, not relay counters. Pool is the
 	// supply pool this group belongs to; Epoch identifies this group's counter
 	// lifetime so a restart is a reset, not a negative delta.
-	Pool                     string `json:"pool,omitempty"`
-	Epoch                    string `json:"epoch,omitempty"`
-	Streams                  uint64 `json:"streams"`
-	ControlIn                uint64 `json:"control_in"`
-	ControlOut               uint64 `json:"control_out"`
-	TunnelIn                 uint64 `json:"tunnel_in"`
-	TunnelOut                uint64 `json:"tunnel_out"`
-	PayloadIn                uint64 `json:"payload_in"`
-	PayloadOut               uint64 `json:"payload_out"`
-	FramesIn                 uint64 `json:"frames_in"`
-	FramesOut                uint64 `json:"frames_out"`
-	ZstdFramesIn             uint64 `json:"zstd_frames_in"`
-	ZstdFramesOut            uint64 `json:"zstd_frames_out"`
-	RawFramesIn              uint64 `json:"raw_frames_in"`
-	RawFramesOut             uint64 `json:"raw_frames_out"`
-	FallbacksIn              uint64 `json:"fallbacks_in"`
-	FallbacksOut             uint64 `json:"fallbacks_out"`
-	DecodeErrors             uint64 `json:"decode_errors"`
-	Truncated                uint64 `json:"truncated"`
-	ShadowCompressedIn       uint64 `json:"shadow_compressed_in"`
-	ShadowCompressedOut      uint64 `json:"shadow_compressed_out"`
-	SkippedAlreadyCompressed uint64 `json:"skipped_already_compressed"`
-	ZstdStreams              uint64 `json:"zstd_streams"`
-	// ByKind 与 relay.WireStats.ByKind 同形：control 面按 stream kind 分账。
-	ByKind map[string]KindStats `json:"by_kind,omitempty"`
+	Pool                     string               `json:"pool,omitempty"`
+	Epoch                    string               `json:"epoch,omitempty"`
+	Streams                  uint64               `json:"streams"`
+	ControlIn                uint64               `json:"control_in"`
+	ControlOut               uint64               `json:"control_out"`
+	TunnelIn                 uint64               `json:"tunnel_in"`
+	TunnelOut                uint64               `json:"tunnel_out"`
+	PayloadIn                uint64               `json:"payload_in"`
+	PayloadOut               uint64               `json:"payload_out"`
+	FramesIn                 uint64               `json:"frames_in"`
+	FramesOut                uint64               `json:"frames_out"`
+	ZstdFramesIn             uint64               `json:"zstd_frames_in"`
+	ZstdFramesOut            uint64               `json:"zstd_frames_out"`
+	RawFramesIn              uint64               `json:"raw_frames_in"`
+	RawFramesOut             uint64               `json:"raw_frames_out"`
+	FallbacksIn              uint64               `json:"fallbacks_in"`
+	FallbacksOut             uint64               `json:"fallbacks_out"`
+	DecodeErrors             uint64               `json:"decode_errors"`
+	Truncated                uint64               `json:"truncated"`
+	ShadowCompressedIn       uint64               `json:"shadow_compressed_in"`
+	ShadowCompressedOut      uint64               `json:"shadow_compressed_out"`
+	SkippedAlreadyCompressed uint64               `json:"skipped_already_compressed"`
+	ZstdStreams              uint64               `json:"zstd_streams"`
+	ByKind                   map[string]KindStats `json:"by_kind,omitempty"`
+	Faces                    map[string]FaceBytes `json:"faces,omitempty"`
+	FacesTotalIn             uint64               `json:"faces_total_in"`
+	FacesTotalOut            uint64               `json:"faces_total_out"`
+	PayloadMinusFacesIn      int64                `json:"payload_minus_faces_in"`
+	PayloadMinusFacesOut     int64                `json:"payload_minus_faces_out"`
 }
 
-// KindStats 与 relay.KindStats 同形（单 kind 累计 streams/in/out）。
+// KindStats 与 relay.KindStats JSON 一致：control 面按 stream kind 分账。
 type KindStats struct {
 	Streams uint64 `json:"streams"`
 	In      uint64 `json:"in"`
 	Out     uint64 `json:"out"`
+}
+
+// FaceBytes 与 relay.FaceBytes JSON 一致：单面累计字节。
+type FaceBytes struct {
+	In  uint64 `json:"in"`
+	Out uint64 `json:"out"`
 }
 
 // ByteFaces returns the byte counters as a face map. Frames, errors, and
@@ -202,6 +216,12 @@ func (w *WireStats) ByteFaces() map[string]uint64 {
 		faces[name+"_in"] = ks.In
 		faces[name+"_out"] = ks.Out
 	}
+	// per-face payload 面进同一结算/对账通道，键 face_<name>_in/out；
+	// trafficslo reconcile 按面打印 delta，占比由此算。
+	for name, fb := range w.Faces {
+		faces["face_"+name+"_in"] = fb.In
+		faces["face_"+name+"_out"] = fb.Out
+	}
 	return faces
 }
 
@@ -225,14 +245,15 @@ type GroupStatus struct {
 	Agents  int    `json:"agents"`
 	// AgentsZstd 是本 group 已协商 stream-level zstd 的 agent 数
 	// （relay.AgentsZstd 透传；0=实测零，缺字段=旧 relay UNKNOWN）。
-	AgentsZstd int `json:"agents_zstd"`
-	// AgentsPlaintext 是 mode=on 却明文降级的 agent 数（旧 binary），
-	// 与 agents_zstd 合看；mode 非 on 恒 0。
-	AgentsPlaintext int      `json:"agents_plaintext"`
-	Members         []string `json:"members,omitempty"`  // 策略里的执行端名
-	Backends        []string `json:"backends,omitempty"` // 当前允许注册的后端名
-	Error           string   `json:"error,omitempty"`
-	Updated         int64    `json:"updated,omitempty"`
+	AgentsPlaintext int `json:"agents_plaintext"`
+	// （relay.AgentsZstd 透传）。指针区分实测与未知：非 nil 时 0 显式
+	// 落盘（实测零）；旧 relay 缺字段解出 nil=UNKNOWN。
+	AgentsZstd     *int     `json:"agents_zstd,omitempty"`
+	AgentsOutdated *int     `json:"agents_outdated,omitempty"`
+	Members        []string `json:"members,omitempty"`  // 策略里的执行端名
+	Backends       []string `json:"backends,omitempty"` // 当前允许注册的后端名
+	Error          string   `json:"error,omitempty"`
+	Updated        int64    `json:"updated,omitempty"`
 	// BackendStates 是后端端口级状态；Reject/RejectName/RejectAt 是最近一次
 	// REGISTER 被拒的 group 级记录（握手期失败时拿不到后端名）。
 	BackendStates []BackendStatus `json:"backend_states,omitempty"`

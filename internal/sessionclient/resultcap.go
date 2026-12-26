@@ -25,6 +25,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/stickland1101/bridge/internal/metrics"
 )
 
 const (
@@ -255,6 +257,16 @@ func (c *resultCapper) capUpdate(sessionID string, upd map[string]json.RawMessag
 
 	if c.metrics != nil && (before > 0 || after > 0) {
 		c.metrics.record(info.Class, before, after, changed, 0, 0)
+	}
+	if changed {
+		// 全局真行：此前只有 terminal_output bound 与 transcriptz
+		// 记 tool_result_truncated，主 cap 路径不进 /metrics，
+		// 截断是否生效无从核。源头/接收侧共用此计数（二次 cap
+		// 无改动不重复记）。
+		metrics.ToolResultTruncated()
+		if before > after {
+			metrics.ToolResultOmitted(int64(before - after))
+		}
 	}
 	return changed
 }

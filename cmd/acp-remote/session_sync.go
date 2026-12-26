@@ -58,6 +58,28 @@ func (rr remoteReader) ReadAll(ctx context.Context, path string) ([]byte, error)
 	return rr.c.GetFile(ctx, path)
 }
 
+func (rr remoteReader) ReadFromSized(ctx context.Context, path string, off int64) ([]byte, int64, bool, error) {
+	data, size, supported, err := rr.c.GetFileFromSized(ctx, path, off)
+	if !supported && err == nil {
+		return nil, -1, false, nil
+	}
+	return data, size, true, err
+}
+
+// transcriptIncrementalMode: BRIDGE_TRANSCRIPT_INCREMENTAL=off|shadow|on，
+// 默认 shadow（只计量 would-save/轮转标记，拉取行为不变）；on 才落游标+
+// 轮转回退。非法值按 shadow。
+func transcriptIncrementalMode() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_INCREMENTAL"))) {
+	case "off", "0", "false":
+		return "off"
+	case "on", "1", "true":
+		return "on"
+	default:
+		return "shadow"
+	}
+}
+
 // sessionSyncer 是一条 ACP 会话的持续同步器。
 type sessionSyncer struct {
 	r         *acpRunner
@@ -188,7 +210,7 @@ func (r *acpRunner) startSessionSync(sid string) *sessionSyncer {
 			fmt.Sprintf("%d_%s.jsonl", time.Now().UnixMilli(), sid))
 	}
 	puller := &sessionfile.Puller{LocalPath: local, LocalCwd: r.cfg.localCwd, MaxBytes: 32 << 20,
-		FullPullInterval: transcriptFullPullIntervalFromEnv(os.Getenv)}
+		FullPullInterval: transcriptFullPullIntervalFromEnv(os.Getenv), IncrementalMode: transcriptIncrementalMode()}
 	if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_ZSTD"))); v == "1" || v == "on" || v == "true" {
 		puller.Zstd = true
 		if v := strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_TRANSCRIPT_PLAINTEXT"))); !(v == "0" || v == "off" || v == "false") {
@@ -385,11 +407,15 @@ func (s *sessionSyncer) pull(ctx context.Context, c *client.Client, reason strin
 		s.r.logf("SESSION-SYNC-FALLBACK sid=%s reason=%s full_bytes=%d new_bytes=%d skipped=%d hash=%s wrote=%t",
 			s.sid, reason, res.FullBytes, res.NewBytes, res.FallbackSkips, short12(res.FallbackHash), res.Wrote)
 	}
+	if res.FallbackFull || res.Rotated || res.CursorRestored {
+		s.r.logf("SESSION-SYNC-METER sid=%s reason=%s transferred=%d remote_size=%d saved=%d fallback_full=%t rotated=%t cursor_restored=%t mode=%s",
+			s.sid, reason, res.TransferredBytes, res.RemoteSize, res.SavedBytes, res.FallbackFull, res.Rotated, res.CursorRestored, transcriptIncrementalMode())
+	}
 	if !res.Wrote {
 		return
 	}
-	s.r.logf("SESSION-SYNC sid=%s reason=%s lines=%d new_bytes=%d action=%s offset=%d",
-		s.sid, reason, res.Lines, res.NewBytes, res.Action, res.Offset)
+	s.r.logf("SESSION-SYNC sid=%s reason=%s lines=%d new_bytes=%d action=%s offset=%d transferred=%d saved=%d",
+		s.sid, reason, res.Lines, res.NewBytes, res.Action, res.Offset, res.TransferredBytes, res.SavedBytes)
 	s.r.sessionEvent(sessionlog.KindHeartbeat, fmt.Sprintf("sync reason=%s lines=%d", reason, res.Lines), false)
 }
 
