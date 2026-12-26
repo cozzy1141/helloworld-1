@@ -1,5 +1,5 @@
 {
-  "event_id": "deploy-sha-abc",
+  "event_id": "deploy-20261225-1900-abc123",
   "repo": "bridge",
   "deployed_sha": "abc1234",
   "now": 1800000000,
