@@ -40,7 +40,7 @@ def deps(cmd):
             continue
         rel = os.path.relpath(d, root)
         for f in sorted(os.listdir(d)):
-            if f.endswith((".go",".s",".h",".c")):
+            if f.endswith((".go",".s",".h",".c")) and not f.endswith("_test.go"):
                 files.append(os.path.join(rel,f))
         for e in embeds.split(","):
             if e:

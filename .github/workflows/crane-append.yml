@@ -1,0 +1,45 @@
+# crane append 快速班（dispatch 手动首跑，验绿后再接 trunk land）
+# 只换二进制层：compile 单 job → 确定性 layer → crane append 到钉 digest 的
+# 上一班镜像。非二进制变更脚本 exit 3，须走 docker.yml 全量构建。
+name: crane-append
+on:
+  workflow_dispatch:
+    inputs:
+      target: {type: choice, options: [relay, executor, control], required: true}
+      base_digest: {type: string, required: true, description: "上一班镜像 sha256 digest（64hex）"}
+      changed_files: {type: string, required: true, description: "逗号分隔变更文件"}
+      execute: {type: boolean, default: false}
+permissions: {contents: read, packages: write}
+jobs:
+  append:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: {go-version-file: go.mod, cache: true}
+      - name: compile (4vCPU)
+        run: |
+          mkdir -p /tmp/bins; pids=""
+          for c in bridge a2a-server cred-lease cred-git-helper cred-key cred-broker acp-remote; do
+            CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o /tmp/bins/$c ./cmd/$c &
+            pids="$pids $!"
+          done; rc=0; for pid in $pids; do wait $pid || rc=1; done; [ $rc -eq 0 ] || exit 1; ls -la /tmp/bins
+      - name: install crane v0.22.1
+        run: |
+          cd /tmp
+          curl -fsSLO https://github.com/google/go-containerregistry/releases/download/v0.22.1/go-containerregistry_Linux_x86_64.tar.gz
+          echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  go-containerregistry_Linux_x86_64.tar.gz" | sha256sum -c -
+          tar -xzf go-containerregistry_Linux_x86_64.tar.gz -C /usr/local/bin crane
+          crane version
+      - name: login GHCR
+        if: inputs.execute
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | crane auth login ghcr.io -u ${{ github.actor }} --password-stdin
+      - name: append (dry-run default)
+        run: |
+          python3 scripts/ci/crane_append.py --target "${{ inputs.target }}" \
+            --base "ghcr.io/${{ github.repository_owner }}/bridge-${{ inputs.target }}@sha256:${{ inputs.base_digest }}" \
+            --tag "ghcr.io/${{ github.repository_owner }}/bridge-${{ inputs.target }}:$(git rev-parse --short HEAD)-append" \
+            --bins-dir /tmp/bins --changed-files "${{ inputs.changed_files }}" \
+            ${{ inputs.execute && '--execute' || '' }} | tee append-report.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: {name: crane-append-report, path: append-report.json, retention-days: 7}
