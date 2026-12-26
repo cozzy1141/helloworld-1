@@ -504,6 +504,19 @@ class PoolConfig:
 
 
 @dataclass(frozen=True)
+class BuildConfig:
+    """build 租约段（rotation.json ``build``）；默认关 shadow。
+
+    enabled=false（缺省/显式）时 rotation tick 只算 build plan 不执行；
+    queue_url/toolchain 仅 enabled=true 时由 create(kind="build") 校验。
+    """
+    enabled: bool = False
+    build_max: int = 4
+    queue_url: str = ""
+    toolchain: tuple = ()
+
+
+@dataclass(frozen=True)
 class RotationConfig:
     #: 默认关闭：轮转会在两个账号上同时占 runtime，必须由运维显式打开。
     enabled: bool = False
@@ -531,6 +544,7 @@ class RotationConfig:
     #: 的口径：N=6、floor=3、寿命 5215.6s 时推导出 12/账号/天。
     budget_safety_factor: float = DEFAULT_BUDGET_SAFETY_FACTOR
     pool: PoolConfig = field(default_factory=PoolConfig)
+    build: BuildConfig = field(default_factory=BuildConfig)
     #: 全局创建速率上限（次/小时，池补位 + warm 补位合计）；0 = 不限制。
     #: 超限时暂停 warm/pool 补位并告警 ``create_rate_limited``；active 接班
     #: （failover / emergency create）永远放行。默认 8 次/小时。
