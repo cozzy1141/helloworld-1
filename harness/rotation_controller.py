@@ -826,6 +826,38 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
     )
 
 
+def _parse_build(raw: Any, warnings: list[str]) -> rot.BuildConfig:
+    """解析 ``build`` 段；缺省/非法一律默认关（enabled=false shadow）。"""
+    if raw is None:
+        return rot.BuildConfig()
+    if not isinstance(raw, dict):
+        warnings.append("rotation.json 的 build 不是对象，忽略（build.enabled=false）")
+        return rot.BuildConfig()
+    toolchain = raw.get("toolchain")
+    return rot.BuildConfig(
+        enabled=_as_bool(raw, "enabled", False, warnings),
+        build_max=_as_int(raw, "build_max", 4, warnings, minimum=0),
+        queue_url=raw.get("queue_url") if isinstance(raw.get("queue_url"), str) else "",
+        toolchain=tuple(toolchain) if isinstance(toolchain, list) else (),
+    )
+
+
+def build_shadow_decision(cfg: rot.BuildConfig, *, queue_depth: int = 0,
+                          queue_busy: int = 0, build_active: int = 0) -> dict[str, Any]:
+    """build tick 判定：enabled=false 只算 plan 不执行（shadow 对账）。
+
+    enabled=true 且队列有深度、未达 build_max 时才 ensure；队列深度
+    未知由调用方传 0 并在 plan 里标 queue_unknown，不发明需求。
+    """
+    ensure = 0
+    if cfg.enabled and queue_depth > 0:
+        ensure = max(0, min(queue_depth, cfg.build_max - build_active))
+    return {"enabled": cfg.enabled, "execute": bool(ensure),
+            "ensure_build": ensure, "queue_depth": queue_depth,
+            "queue_busy": queue_busy, "build_active": build_active,
+            "shadow": not cfg.enabled}
+
+
 def _parse_proactive_reclaim(doc: dict[str, Any], warnings: list[str]) -> bool:
     """解析顶层主动回收开关（默认 OFF，fail-safe）。
 
@@ -957,6 +989,7 @@ def load_rotation_config(
             or rot.DEFAULT_BUDGET_SAFETY_FACTOR
         ),
         pool=_parse_pool(doc.get("pool"), warnings),
+        build=_parse_build(doc.get("build"), warnings),
         # 全局创建速率上限（次/小时）：池补位 + warm 补位合计，active 接班除外。
         max_creates_per_hour=_as_int(
             doc,
@@ -4715,6 +4748,15 @@ class RotationController:
             list_failed = True
         self._settle_ledgers(rows)
         leases = self._lease_views(rows)
+        # build shadow：默认关只算 plan 不执行；enabled=true 才 ensure。
+        _bcfg = getattr(self.config, "build", rot.BuildConfig())
+        _bactive = sum(1 for r in rows if isinstance(r, dict)
+                       and r.get("kind") == "build")
+        self._last_build_plan = build_shadow_decision(
+            _bcfg, build_active=_bactive)
+        if self._last_build_plan["execute"]:
+            self._record_alert("build_ensure_pending",
+                               "build.enabled=true 但队列深度源未接线，hold")
         # relay 证据每 tick 读一次；target 判活、upstream 补名、可达性共用。
         self._load_target_evidence(now, leases)
         # 同一份 relay-status 再采一次供给水位：relay_agents 主口径 + 变薄告警。

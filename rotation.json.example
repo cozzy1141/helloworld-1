@@ -1,0 +1,10 @@
+{
+  "build": {
+    "enabled": false,
+    "build_max": 4,
+    "queue_url": "https://<bridge>/v1",
+    "toolchain": [
+      {"name": "crane", "version": "<pin>", "url": "https://<public-release>", "sha256": "<64hex>"}
+    ]
+  }
+}

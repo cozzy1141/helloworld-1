@@ -3635,7 +3635,18 @@ class LeaseManager:
         role: str = "active",
         ttl_s: float | None = None,
         async_: bool = True,
+        kind: str = "session",
+        build_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        # kind 透传：默认 session 既有调用零改动；build 须带 queue_url+
+        # toolchain，缺失 fail-closed（不 allocate、不回退 session）。
+        if kind not in ("session", "build"):
+            raise LeaseError(f"kind 只能是 session/build：{kind!r}", "invalid_kind")
+        if kind == "build":
+            bc = build_config or {}
+            if not bc.get("queue_url") or not bc.get("toolchain"):
+                raise LeaseError("build 租约缺 queue_url/toolchain",
+                                 "build_config_missing")
         account = (account or "").strip()
         if not account:
             raise LeaseError("必须指定账号", "invalid_account")
@@ -3712,6 +3723,7 @@ class LeaseManager:
             "probe_failures": 0,
             "rotation": None,
             "role": role,
+            "kind": kind,
             "draining": False,
             "draining_since": None,
             "rotated_from": None,
