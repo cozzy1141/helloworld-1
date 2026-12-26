@@ -18,10 +18,20 @@
 # no PAT or repository secret is needed. The build only pulls public
 # resources (golang image, claude-agent-acp GitHub release, pi-acp from npm),
 # and .dockerignore keeps secrets and env files out of the image.
+#
+# Cache (2026-12-27): per-target GHA cache scope (bridge-<target>, so the
+# four matrix jobs stop evicting each other from the shared 10GB repo cache)
+# plus a GHCR registry cache (bridge-<target>:buildcache, mode=max) that
+# survives GHA cache eviction and is shared across branches/runners.
+# Registry cache is written only on non-PR builds of pushed targets:
+# PR builds (possibly from forks, no packages:write) and the unpushed
+# `lane` target use GHA cache only, so lane layers are never published
+# indirectly through a buildcache tag.
 
 name: Docker images
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ["v*"]
@@ -41,12 +51,15 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  # Only PR builds cancel each other; cancelling a main build mid-push
+  # leaves the registry cache half-written for the next train.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -85,17 +98,46 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
+      # Pushed targets on push/tag/dispatch: registry cache + scoped GHA
+      # cache, both mode=max so intermediate stages (Go build) are cached,
+      # not just the final image layers.
+      - name: Build and push (registry + GHA cache)
+        if: github.event_name != 'pull_request' && matrix.target != 'lane'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/Dockerfile
           target: ${{ matrix.target }}
-          # lane 只构建校验，不推送（发布 bridge-lane 是部署动作，不属构建车道）。
-          push: ${{ github.event_name != 'pull_request' && matrix.target != 'lane' }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache
+            type=gha,scope=bridge-${{ matrix.target }}
+          cache-to: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache,mode=max
+            type=gha,mode=max,scope=bridge-${{ matrix.target }}
+          provenance: false
+          sbom: false
+
+      # PR builds and the unpushed lane target: build-only, GHA cache only.
+      # lane 只构建校验，不推送（发布 bridge-lane 是部署动作，不属构建车道），
+      # 也不写 registry cache，避免 lane 层经 buildcache 标签被间接发布。
+      - name: Build only (GHA cache)
+        if: github.event_name == 'pull_request' || matrix.target == 'lane'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: ${{ matrix.target }}
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=bridge-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=bridge-${{ matrix.target }}
+          provenance: false
+          sbom: false
