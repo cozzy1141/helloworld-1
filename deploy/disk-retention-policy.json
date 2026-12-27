@@ -356,9 +356,9 @@
     "codeg_data_reason": "codeg DB/state/config are protected data and never retention deletion candidates",
     "rollback_images": {
       "keep_live": true,
-      "keep_rollbacks": 2,
+      "keep_rollbacks": 1,
       "handled_by": "deploy/image-retention.py",
-      "reason": "live image plus newest 2 rollback images are protected"
+      "reason": "live image plus newest 1 rollback image are protected"
     }
   },
   "out_of_scope": {
