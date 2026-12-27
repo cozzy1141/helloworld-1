@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly bridge image retention apply
+
+[Timer]
+OnCalendar=Sun *-*-* 04:47:00
+Persistent=true
+Unit=bridge-image-retention-apply.service
+
+[Install]
+WantedBy=timers.target
