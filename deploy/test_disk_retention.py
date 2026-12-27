@@ -451,7 +451,7 @@ class DiskRetentionTest(unittest.TestCase):
         self.assertIn(os.path.abspath(os.path.expanduser("~/.local/.codeg")),
                       prot["codeg_data_paths"])
         self.assertTrue(prot["rollback_images"]["keep_live"])
-        self.assertEqual(prot["rollback_images"]["keep_rollbacks"], 1)
+        self.assertEqual(prot["rollback_images"]["keep_rollbacks"], 2)
         self.assertEqual(prot["rollback_images"]["handled_by"],
                          "deploy/image-retention.py")
         self.assertEqual(s["limit_hits"]["round_cap"], 0)
@@ -750,6 +750,20 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
                 "created_at) VALUES(?,?,?,?,?,?)",
                 ("recent-inbox-%d" % i, 1, "ev-recent-%d" % i, "done",
                  "recent", recent_ms + i))
+        for i in range(5):
+            conn.execute(
+                "INSERT INTO executor_telemetry_history(backend,"
+                "observed_at_ms,source) VALUES(?,?,?)",
+                ("exec-old", old_ms + i, "measured"))
+        for i in range(2):
+            conn.execute(
+                "INSERT INTO executor_telemetry_history(backend,"
+                "observed_at_ms,source) VALUES(?,?,?)",
+                ("exec-recent", recent_ms + i, "measured"))
+        conn.execute(
+            "INSERT INTO executor_telemetry_current(backend,"
+            "observed_at_ms,source) VALUES(?,?,?)",
+            ("exec-recent", recent_ms, "measured"))
         conn.commit()
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         conn.commit()
@@ -854,6 +868,13 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
         self.assertEqual(li_items[0].get("action"), "prune-lane-inbox")
         self.assertGreater(li_items[0].get("bytes", 0), 0)
         self.assertIn("age=6", li_items[0].get("reason", ""), li_items[0])
+        th_items = [e for e in items
+                    if e.get("data_class") == "bridge-db-telemetry-history"]
+        self.assertTrue(th_items, items)
+        self.assertEqual(th_items[0].get("action"),
+                         "prune-telemetry-history")
+        self.assertGreater(th_items[0].get("bytes", 0), 0)
+        self.assertIn("age=5", th_items[0].get("reason", ""), th_items[0])
         wal_items = [e for e in items
                      if e.get("data_class") == "bridge-db-wal"]
         self.assertTrue(wal_items, items)
@@ -918,6 +939,11 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
             "SELECT lane_id FROM lane_events ORDER BY event_id")]
         inbox_rows = [r[0] for r in conn.execute(
             "SELECT lane_id FROM lane_inbox ORDER BY lane_id")]
+        hist_rows = [r[0] for r in conn.execute(
+            "SELECT backend FROM executor_telemetry_history "
+            "ORDER BY history_id")]
+        cur_rows = [r[0] for r in conn.execute(
+            "SELECT backend FROM executor_telemetry_current")]
         conn.close()
         self.assertFalse(any(r.startswith("old-lane-") for r in rows), rows)
         self.assertTrue(any(r.startswith("recent-lane-") for r in rows), rows)
@@ -925,6 +951,8 @@ class DiskRetentionUncoveredSourcesTest(unittest.TestCase):
                          inbox_rows)
         self.assertTrue(any(r.startswith("recent-inbox-")
                             for r in inbox_rows), inbox_rows)
+        self.assertEqual(hist_rows, ["exec-recent", "exec-recent"])
+        self.assertEqual(cur_rows, ["exec-recent"])
         # second apply is idempotent / zero reclaim
         proc, ev = self.run_tool(
             "--disk-free-gib", "8.0", "--apply", "--apply-ack", APPLY_ACK)
