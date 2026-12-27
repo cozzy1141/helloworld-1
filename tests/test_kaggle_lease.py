@@ -554,7 +554,7 @@ def test_push_env_maps_token_file_to_compatible_keys_without_logging_value(tmp_p
     assert seen == [str(token_file)]
     assert "KAGGLE_USERNAME" in env
     assert "KAGGLE_KEY" in env
-    assert "KAGGLE_API_TOKEN" in env
+    assert "KAGGLE_API_TOKEN" not in env
     assert "source-secret" not in capsys.readouterr().out
     assert "source-secret" not in capsys.readouterr().err
 
@@ -1617,7 +1617,7 @@ def test_nonce_never_written_to_kernel_files(tmp_path, capsys):
     assert env["BRIDGE_CLAIM_BACKEND"] == "kaggle"
     assert env["BRIDGE_CLAIM_URL"].endswith("/v1/executor/claim")
     assert "KAGGLE_KEY" in env  # 只进子进程 env
-    assert "KAGGLE_API_TOKEN" in env
+    assert "KAGGLE_API_TOKEN" not in env  # legacy key 不双设（KGAT_ 才设 API_TOKEN）
     assert FAKE_KEY not in meta_text
 
     # 状态文件 / 租约文件 / 日志都不含明文。
@@ -2390,3 +2390,19 @@ def test_lead_push_respects_starts_budget(tmp_path, capsys):
     assert len(api.pushed) == pushes, "starts 预算耗尽不得提前 push"
     err = capsys.readouterr().err
     assert "ALERT successor_lead_short" in err and "reason=budget_exhausted" in err
+
+
+def test_push_env_kgat_token_only_sets_api_token(monkeypatch):
+    monkeypatch.setenv("KAGGLE_KEY", "stale")
+    monkeypatch.setattr(kl, "load_kaggle_credentials", lambda p, u: (u, "KGAT_" + "a" * 32))
+    env = kl._push_env(kl.KaggleAccount(slug="a", username="u", token_file="/x"), {}, kl.KaggleLeaseConfig())
+    assert env["KAGGLE_API_TOKEN"].startswith("KGAT_")
+    assert "KAGGLE_KEY" not in env
+
+
+def test_push_env_legacy_key_only_sets_kaggle_key(monkeypatch):
+    monkeypatch.setenv("KAGGLE_API_TOKEN", "stale")
+    monkeypatch.setattr(kl, "load_kaggle_credentials", lambda p, u: (u, "legacy-secret"))
+    env = kl._push_env(kl.KaggleAccount(slug="a", username="u", token_file="/x"), {}, kl.KaggleLeaseConfig())
+    assert env["KAGGLE_KEY"] == "legacy-secret"
+    assert "KAGGLE_API_TOKEN" not in env
