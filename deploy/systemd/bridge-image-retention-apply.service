@@ -1,0 +1,7 @@
+[Unit]
+Description=Bridge image retention apply (weekly)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/flock -n /tmp/image-retention.lock /usr/bin/python3 /opt/bridge/deploy/image-retention.py --keep-rollbacks 2 --apply
