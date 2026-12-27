@@ -1630,8 +1630,14 @@ def _push_env(account: KaggleAccount, nonce_env: dict[str, str], cfg: KaggleLeas
     user, key = load_kaggle_credentials(account.token_file, account.owner)
     env = os.environ.copy()
     env["KAGGLE_USERNAME"] = user
-    env["KAGGLE_KEY"] = key
-    env["KAGGLE_API_TOKEN"] = key
+    # KGAT_ 新式 token 只设 KAGGLE_API_TOKEN（CLI 2.2.6 硬拒绝其入 KAGGLE_KEY）；
+    # legacy key 只设 KAGGLE_KEY。先清继承的陈旧键防双设。
+    env.pop("KAGGLE_KEY", None)
+    env.pop("KAGGLE_API_TOKEN", None)
+    if key.startswith("KGAT_"):
+        env["KAGGLE_API_TOKEN"] = key
+    else:
+        env["KAGGLE_KEY"] = key
     env["BRIDGE_LEASE_TTL_S"] = str(cfg.session_max_s)
     env.update(nonce_env)
     return env
