@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
@@ -123,27 +124,30 @@ type RatingMaterial struct {
 // ReconcileRow is one lane's reconciled, per-route view. Empty identity/model
 // fields mean UNKNOWN, not a guess.
 type ReconcileRow struct {
-	LaneID          string         `json:"lane_id"`
-	ExternalID      string         `json:"external_id,omitempty"`
-	Branch          string         `json:"branch,omitempty"`
-	Project         string         `json:"project,omitempty"`
-	Model           string         `json:"model,omitempty"`
-	Lease           string         `json:"lease,omitempty"`
-	State           string         `json:"state"`
-	Class           string         `json:"class"`
-	Reason          string         `json:"reason,omitempty"`
-	StartedAt       int64          `json:"started_at,omitempty"`
-	LastActivityAt  int64          `json:"last_activity_at,omitempty"`
-	SettledAt       int64          `json:"settled_at,omitempty"`
-	TranscriptBytes int64          `json:"transcript_bytes"`
-	Head            string         `json:"head,omitempty"`
-	RemoteHead      string         `json:"remote_head,omitempty"`
-	RemoteCheckedAt int64          `json:"remote_checked_at,omitempty"`
-	RemoteFresh     bool           `json:"remote_fresh"`
-	Disposition     string         `json:"disposition,omitempty"`
-	DispositionAtMS int64          `json:"disposition_at_ms,omitempty"`
-	Requeued        bool           `json:"requeued,omitempty"`
-	Rating          RatingMaterial `json:"rating"`
+	LaneID                string         `json:"lane_id"`
+	ExternalID            string         `json:"external_id,omitempty"`
+	Branch                string         `json:"branch,omitempty"`
+	Project               string         `json:"project,omitempty"`
+	Model                 string         `json:"model,omitempty"`
+	Lease                 string         `json:"lease,omitempty"`
+	State                 string         `json:"state"`
+	Class                 string         `json:"class"`
+	Reason                string         `json:"reason,omitempty"`
+	StartedAt             int64          `json:"started_at,omitempty"`
+	LastActivityAt        int64          `json:"last_activity_at,omitempty"`
+	SettledAt             int64          `json:"settled_at,omitempty"`
+	TranscriptBytes       int64          `json:"transcript_bytes"`
+	Head                  string         `json:"head,omitempty"`
+	RemoteHead            string         `json:"remote_head,omitempty"`
+	RemoteCheckedAt       int64          `json:"remote_checked_at,omitempty"`
+	RemoteFresh           bool           `json:"remote_fresh"`
+	Disposition           string         `json:"disposition,omitempty"`
+	DispositionAtMS       int64          `json:"disposition_at_ms,omitempty"`
+	DispositionExecuted   bool           `json:"disposition_executed,omitempty"`
+	DispositionSkipped    bool           `json:"disposition_skipped,omitempty"`
+	DispositionSkipReason string         `json:"disposition_skip_reason,omitempty"`
+	Requeued              bool           `json:"requeued,omitempty"`
+	Rating                RatingMaterial `json:"rating"`
 	// PromptOnly marks a spawn-cancelled session whose transcript has no
 	// agent output (bounded-scan evidence; false also means UNKNOWN when
 	// no transcript was scannable).
@@ -173,7 +177,7 @@ type LaneReconcileResult struct {
 	// the probe is disabled; Known=false (nil counts) when UNKNOWN.
 	SpawnGuard  *SpawnGuard       `json:"spawn_guard,omitempty"`
 	SpawnStreak *StreakVerdict    `json:"spawn_streak,omitempty"`
-	FourFail    any               `json:"four_fail,omitempty"`
+	FourFail    *FourFailReport   `json:"four_fail,omitempty"`
 	SpawnSupply *SupplyVerdict    `json:"spawn_supply,omitempty"`
 	SpawnCanary *SpawnCanaryProbe `json:"spawn_canary,omitempty"`
 	Errors      []string          `json:"errors,omitempty"`
@@ -414,7 +418,7 @@ func (l *Ledger) ReconcileLanes(ctx context.Context, opts ReconcileOptions) (Lan
 	}
 	if opts.MaterializeFourFail {
 		ff := ComputeFourFail(res.Rows, opts.Now.UnixMilli(), 0)
-		res.FourFail = ff
+		res.FourFail = &ff
 		if err := l.WriteFourFail(ctx, ff); err != nil {
 			res.Errors = append(res.Errors, "four fail: "+err.Error())
 		}
@@ -657,7 +661,7 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 	// transcript. The bounded scan is the evidence; operator cancels
 	// with agent output stay terminal.
 	promptOnly, promptOnlyChecked := false, false
-	if trPath != "" && CanonicalState(lane.State) == StateAbandoned && spawnCancellationEvidence(lane) {
+	if trPath != "" && CanonicalState(lane.State) == StateAbandoned {
 		promptOnly, promptOnlyChecked = transcriptPromptOnlyChecked(trPath)
 	}
 	class, reason, wantState, failure := classifyLaneFull(lane, tail, tailOK, trPath != "", promptOnly, prevBytes, size, stopped, nowMS, opts)
@@ -724,6 +728,42 @@ func (l *Ledger) reconcileLane(ctx context.Context, lane Lane, index map[string]
 			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition: "+derr.Error())
 		} else {
 			row.Disposition, row.DispositionAtMS = action, at
+			if outcome, eerr := l.executeDisposition(ctx, lane, class, action, reason, stopped, opts.ZombieAfter, nowMS); eerr != nil {
+				res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition execute: "+eerr.Error())
+			} else {
+				row.DispositionExecuted = outcome.executed
+				row.DispositionSkipped = outcome.skipped
+				row.DispositionSkipReason = outcome.skipReason
+				if outcome.requeued {
+					row.Requeued = true
+				}
+				if outcome.executed {
+					if fresh, gerr := l.Get(ctx, lane.LaneID); gerr == nil {
+						row.State = fresh.State
+					}
+				}
+			}
+		}
+	}
+	if dispositionForClass(class) == "" && CanonicalState(lane.State) == StateAbandoned &&
+		evidenceString(lane.Evidence, "disposition") == "abandon" &&
+		evidenceString(lane.Evidence, "disposition_executed") == "" {
+		// Persist-only era: disposition abandon was recorded but the
+		// lane reached terminal before execution; it still gets its
+		// successor exactly once (executeDisposition is idempotent
+		// and kill-switch / prompt_ref / folder gated).
+		dclass := firstNonEmpty(evidenceString(lane.Evidence, "disposition_class"), "stall_zombie")
+		row.Disposition = "abandon"
+		row.DispositionAtMS = evidenceInt64(lane.Evidence, "disposition_at_ms")
+		if outcome, eerr := l.executeDisposition(ctx, lane, dclass, "abandon", reason, stopped, opts.ZombieAfter, nowMS); eerr != nil {
+			res.Errors = append(res.Errors, "lane "+lane.LaneID+" disposition execute: "+eerr.Error())
+		} else {
+			row.DispositionExecuted = outcome.executed
+			row.DispositionSkipped = outcome.skipped
+			row.DispositionSkipReason = outcome.skipReason
+			if outcome.requeued {
+				row.Requeued = true
+			}
 		}
 	}
 	if class == "spawn_no_ext" {
@@ -805,12 +845,16 @@ func classifyLaneFull(l Lane, tail lanequeue.TailEvidence, tailOK, hasTranscript
 	if !terminal && size >= oversize {
 		return "oversize", fmt.Sprintf("transcript bytes %d >= %d", size, oversize), "", "oversize"
 	}
-	if terminal && state == StateAbandoned && hasTranscript && promptOnly && spawnCancellationEvidence(l) {
+	if terminal && state == StateAbandoned && hasTranscript && promptOnly {
 		// Decisive over first-observation transcript growth: the session
 		// was cancelled before producing any agent output (8554-8563
 		// queue-exhaustion shape), so a successor must be requeued via
 		// the spawn-cancelled path instead of reporting live/terminal.
-		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(spawnCancellationSummary(l), 200)), "", "spawn_no_ext"
+		// Prompt-only transcript evidence alone suffices: the error
+		// text of a queue-exhausted session carries no guaranteed
+		// needle, and bare "cancelled" must not stay terminal. Agent
+		// output (promptOnly=false) keeps operator cancels terminal.
+		return "spawn_no_ext", fmt.Sprintf("spawn cancelled prompt-only, no agent output: %s", truncate(firstNonEmpty(spawnCancellationSummary(l), "prompt-only transcript"), 200)), "", "spawn_no_ext"
 	}
 	if size > prevBytes && size > 0 {
 		return "live", fmt.Sprintf("transcript bytes %d->%d (growth overrides DB status)", prevBytes, size), StateRunning, ""
@@ -979,6 +1023,41 @@ func (l *Ledger) persistDisposition(ctx context.Context, lane Lane, class, actio
 	return action, nowMS, nil
 }
 
+// noteSpawnRequeueBlockedNoPromptRef records, exactly once, that a
+// successor was not enqueued because prompt_ref resolved empty at all
+// three levels (metadata -> evidence -> latest lane_queue ticket): the
+// dispatch sink rejects prompt-less tickets, so enqueueing would only
+// manufacture a dead ticket. The marker is not a tombstone: once a
+// prompt_ref appears a later pass enqueues normally.
+func (l *Ledger) noteSpawnRequeueBlockedNoPromptRef(ctx context.Context, lane Lane, nowMS int64) error {
+	if fresh, err := l.Get(ctx, lane.LaneID); err == nil {
+		lane = fresh
+	}
+	if evidenceString(lane.Evidence, "spawn_requeue_blocked_no_prompt_ref") != "" {
+		return nil
+	}
+	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+		x.Evidence = mergeMap(x.Evidence, map[string]any{
+			"spawn_requeue_blocked_no_prompt_ref":       "prompt_ref empty from metadata/evidence/lane_queue",
+			"spawn_requeue_blocked_no_prompt_ref_at_ms": nowMS,
+		})
+		return nil
+	}); err != nil {
+		return err
+	}
+	_, err := l.AppendLaneEvent(ctx, LaneEvent{
+		LaneID: lane.LaneID, Kind: "requeue_blocked", FromState: lane.State, ToState: lane.State,
+		Source: "reconciler", ExternalID: lane.ExternalID,
+		Reason: "spawn requeue blocked: prompt_ref empty from metadata/evidence/lane_queue",
+		Payload: map[string]any{
+			"class": "spawn_no_ext", "reason": "prompt_ref_missing",
+			"blocked_at_ms": nowMS,
+		},
+		CreatedAt: nowMS,
+	})
+	return err
+}
+
 func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string, nowMS int64) (bool, error) {
 	var queued int
 	if err := l.store.SQL().QueryRowContext(ctx,
@@ -989,6 +1068,9 @@ func (l *Ledger) requeueSpawnNoExt(ctx context.Context, lane Lane, reason string
 		return false, nil
 	}
 	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, nowMS)
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_no_ext", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
@@ -1012,10 +1094,27 @@ func spawnCancellationEvidence(l Lane) bool {
 	return spawnCancellationSummary(l) != ""
 }
 
+// spawnCancellationCodes are structured task_error_code values that prove
+// a spawn died before producing output. Exact match only: a code merely
+// mentioned in free text, or an unknown code, is not evidence.
+var spawnCancellationCodes = map[string]bool{
+	"coldstart_timeout": true, "spawn_budget_exhausted": true,
+	"agent_probe_failed": true, "checkout_not_ready": true,
+	"capability_unavailable": true, "spawn_candidate_unavailable": true,
+	"no_available_backend": true, "all_backends_unavailable": true,
+	"deferred_bind_failed": true, "adapter_start_failed": true,
+	"connect_failed": true, "backend_unavailable": true,
+	"dispatch_repo_probe_failed": true, "repo_probe_failed": true,
+	"spawn_cancelled": true, "spawn_no_ext": true,
+	"queue_exhausted": true, "prompt_only": true,
+}
+
 func spawnCancellationSummary(l Lane) string {
+	if code := strings.ToLower(strings.TrimSpace(evidenceString(l.Evidence, "task_error_code"))); spawnCancellationCodes[code] {
+		return code
+	}
 	text := strings.ToLower(strings.Join([]string{
 		l.FailureClass, l.LastError,
-		evidenceString(l.Evidence, "task_error_code"),
 		evidenceString(l.Evidence, "task_error"),
 		evidenceString(l.Evidence, "blocked_summary"),
 		evidenceString(l.Evidence, "settle_reason"),
@@ -1069,12 +1168,35 @@ func transcriptPromptOnly(path string) bool {
 }
 
 // transcriptPromptOnlyChecked is the tri-state form: checked=false means
-// UNKNOWN (open/gzip failure, oversize past the bounded scan, scanner
-// error, or no parseable lines) and the session must not enter the
-// prompt-only denominator. checked=true with promptOnly=false means
-// agent output was positively observed.
+// UNKNOWN (open/gzip/scanner failure or no parseable lines) and the
+// session must not enter the prompt-only denominator. checked=true with
+// promptOnly=false means agent output was positively observed.
+// promptOnlyCache memoizes verdicts by path+size+mtime so reconcile
+// passes do not rescan unchanged transcripts.
+var promptOnlyCache sync.Map // string -> [2]bool
+
 func transcriptPromptOnlyChecked(path string) (promptOnly, checked bool) {
-	const maxScanBytes = 8 << 20
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false, false
+	}
+	key := fmt.Sprintf("%s|%d|%d", path, fi.Size(), fi.ModTime().UnixNano())
+	if v, ok := promptOnlyCache.Load(key); ok {
+		verdict := v.([2]bool)
+		return verdict[0], verdict[1]
+	}
+	promptOnly, checked = scanTranscriptPromptOnly(path)
+	if checked {
+		promptOnlyCache.Store(key, [2]bool{promptOnly, checked})
+	}
+	return promptOnly, checked
+}
+
+// scanTranscriptPromptOnly streams the whole transcript (no size cap:
+// a >8MiB prompt-only transcript is still prompt-only; the scan stops
+// at the first agent-output record). checked=false means UNKNOWN
+// (open/gzip/scanner failure or no parseable lines).
+func scanTranscriptPromptOnly(path string) (promptOnly, checked bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return false, false
@@ -1089,16 +1211,11 @@ func transcriptPromptOnlyChecked(path string) (promptOnly, checked bool) {
 		defer zr.Close()
 		r = zr
 	}
-	sc := bufio.NewScanner(io.LimitReader(r, maxScanBytes+1))
-	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	var scanned int64
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64<<10), 16<<20)
 	lines := 0
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		scanned += int64(len(line)) + 1
-		if scanned > maxScanBytes {
-			return false, false
-		}
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
 		}
@@ -1157,35 +1274,146 @@ func spawnCancelledRequeueDisabled() bool {
 	}
 }
 
-// requeueSpawnCancelled re-dispatches a terminal cancelled spawn exactly once.
-// The deterministic dispatch_id makes the enqueue idempotent across crashes,
-// and the lane evidence marker prevents a still-terminal old lane from being
-// requeued again after the downstream dispatcher consumes the ticket.
+// spawnCancelledMaxGeneration caps successor generations (MaxAttempts):
+// a spawn that keeps dying before output stops after 5 successors and
+// leaves a visible exhausted row instead of looping forever.
+const spawnCancelledMaxGeneration = 5
+
+// spawnCancelledBackoffMS: g1 waits 30s, a consecutive-cancelled streak
+// >=3 raises g1 one tier to 60s, later generations wait the 180s cap.
+func spawnCancelledBackoffMS(generation int64, streak int) int64 {
+	switch {
+	case generation >= 2:
+		return 180_000
+	case streak >= 3:
+		return 60_000
+	default:
+		return 30_000
+	}
+}
+
+// spawnCancelledStreak counts the cohort of abandoned spawn-cancelled
+// lanes sharing this lane's folder and prompt_ref (the same task dying
+// repeatedly), including itself. UNKNOWN cohorts count as 1.
+func (l *Ledger) spawnCancelledStreak(ctx context.Context, lane Lane, promptRef string) int {
+	rows, err := l.store.SQL().QueryContext(ctx,
+		`SELECT `+laneCols+` FROM lanes WHERE state=? AND folder=? LIMIT 5000`,
+		StateAbandoned, lane.Folder)
+	if err != nil {
+		return 1
+	}
+	defer rows.Close()
+	streak := 0
+	for rows.Next() {
+		other, err := scanLane(rows)
+		if err != nil {
+			continue
+		}
+		if !spawnCancellationEvidence(other) {
+			continue
+		}
+		if promptRef != "" && laneMetadataString(other, "prompt_ref") != promptRef &&
+			evidenceString(other.Evidence, "prompt_ref") != promptRef {
+			continue
+		}
+		streak++
+	}
+	if streak < 1 {
+		return 1
+	}
+	return streak
+}
+
+// requeueSpawnCancelled re-dispatches a terminal cancelled spawn.
+// Successors are generation-scoped (spawn-cancelled-requeue:<lane>:g<N>,
+// N=1..5) with capped backoff via not_before_at: while a successor
+// ticket is live (queued/granted/dispatched) nothing is duplicated;
+// when it terminally cancels, the next generation is enqueued; past
+// the cap a visible exhausted row is left exactly once. An empty
+// prompt_ref blocks enqueueing visibly (dead-ticket guard) and a later
+// prompt_ref recovers the requeue.
 func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason string, nowMS int64) (bool, error) {
 	if spawnCancelledRequeueDisabled() {
 		return false, nil
 	}
-	if evidenceString(lane.Evidence, "spawn_cancelled_requeue") != "" {
-		return false, nil
+	if fresh, err := l.Get(ctx, lane.LaneID); err == nil {
+		lane = fresh
 	}
-	dispatchID := "spawn-cancelled-requeue:" + lane.LaneID
 	promptRef := l.lanePromptRef(ctx, lane)
+	if promptRef == "" {
+		return false, l.noteSpawnRequeueBlockedNoPromptRef(ctx, lane, nowMS)
+	}
+	generation := evidenceInt64(lane.Evidence, "spawn_cancelled_requeue_generation")
+	if generation > 0 {
+		var state string
+		err := l.store.SQL().QueryRowContext(ctx,
+			`SELECT state FROM lane_queue WHERE dispatch_id=?`,
+			fmt.Sprintf("spawn-cancelled-requeue:%s:g%d", lane.LaneID, generation)).Scan(&state)
+		if err == nil {
+			switch state {
+			case "cancelled", "failed", "expired":
+				// Successor died the same way: advance generation.
+			default:
+				return false, nil // live or completed successor: exactly once
+			}
+		}
+		// Missing ticket (crash between evidence and enqueue): fall
+		// through and re-enqueue the same generation idempotently.
+		if err != nil {
+			generation--
+		}
+	}
+	generation++
+	if generation > spawnCancelledMaxGeneration {
+		if evidenceString(lane.Evidence, "spawn_cancelled_requeue_exhausted") != "" {
+			return false, nil
+		}
+		if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
+			x.Evidence = mergeMap(x.Evidence, map[string]any{
+				"spawn_cancelled_requeue_exhausted":       fmt.Sprintf("generation cap %d reached", spawnCancelledMaxGeneration),
+				"spawn_cancelled_requeue_exhausted_at_ms": nowMS,
+			})
+			return nil
+		}); err != nil {
+			return false, err
+		}
+		_, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "spawn_cancelled_requeue_exhausted",
+			FromState: lane.State, ToState: lane.State,
+			Source: "reconciler", ExternalID: lane.ExternalID,
+			Reason: "spawn-cancelled successor generations exhausted",
+			Payload: map[string]any{
+				"class": "spawn_no_ext", "generation": generation,
+				"max_generation": spawnCancelledMaxGeneration, "exhausted_at_ms": nowMS,
+			},
+			CreatedAt: nowMS,
+		})
+		return false, err
+	}
+	streak := l.spawnCancelledStreak(ctx, lane, promptRef)
+	backoffMS := spawnCancelledBackoffMS(generation, streak)
+	dispatchID := fmt.Sprintf("spawn-cancelled-requeue:%s:g%d", lane.LaneID, generation)
 	payload, _ := json.Marshal(map[string]any{
 		"reason": "spawn_cancelled", "class": "spawn_no_ext", "detail": reason,
 		"lane_id": lane.LaneID, "prompt_ref": promptRef,
+		"generation": generation, "streak": streak, "backoff_ms": backoffMS,
 	})
 	ticket, dedup, err := l.store.EnqueueLane(ctx, bridgedb.LaneEnqueueInput{
 		DispatchID: dispatchID, LaneID: lane.LaneID, AgentType: "lane",
 		WorkingDir: lane.Folder, PromptRef: promptRef,
-		PayloadJSON: string(payload), MaxAttempts: 5,
+		PayloadJSON: string(payload), MaxAttempts: spawnCancelledMaxGeneration,
+		NotBeforeMS: nowMS + backoffMS,
 	})
 	if err != nil {
 		return false, err
 	}
 	if _, err := l.touchLane(ctx, lane.LaneID, func(x *Lane) error {
 		x.Evidence = mergeMap(x.Evidence, map[string]any{
-			"spawn_cancelled_requeue": dispatchID, "spawn_cancelled_requeue_ticket_id": ticket.TicketID,
-			"spawn_cancelled_requeue_at_ms": nowMS,
+			"spawn_cancelled_requeue":            dispatchID,
+			"spawn_cancelled_requeue_ticket_id":  ticket.TicketID,
+			"spawn_cancelled_requeue_at_ms":      nowMS,
+			"spawn_cancelled_requeue_generation": generation,
+			"spawn_cancelled_streak":             int64(streak),
 		})
 		return nil
 	}); err != nil {
@@ -1198,10 +1426,26 @@ func (l *Ledger) requeueSpawnCancelled(ctx context.Context, lane Lane, reason st
 		Payload: map[string]any{
 			"class": "spawn_no_ext", "dispatch_id": dispatchID, "ticket_id": ticket.TicketID,
 			"dedup": dedup, "requeued_at_ms": nowMS,
+			"generation": generation, "streak": streak, "backoff_ms": backoffMS,
 		},
 		CreatedAt: nowMS,
 	}); err != nil {
 		return false, err
+	}
+	if streak >= 3 && evidenceInt64(lane.Evidence, "spawn_cancelled_streak") < 3 {
+		if _, err := l.AppendLaneEvent(ctx, LaneEvent{
+			LaneID: lane.LaneID, Kind: "spawn_cancelled_streak",
+			FromState: lane.State, ToState: lane.State,
+			Source: "reconciler", ExternalID: lane.ExternalID,
+			Reason: fmt.Sprintf("consecutive spawn-cancelled streak %d; successor backoff raised", streak),
+			Payload: map[string]any{
+				"class": "spawn_no_ext", "streak": streak,
+				"generation": generation, "backoff_ms": backoffMS,
+			},
+			CreatedAt: nowMS,
+		}); err != nil {
+			return false, err
+		}
 	}
 	return !dedup, nil
 }

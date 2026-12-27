@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -270,6 +269,7 @@ type bundleE2E struct {
 	bare          string
 	relay         *httptest.Server
 	upstream      *httptest.Server
+	upGit         *upstreamGit
 	server        *Server
 	store         *Store
 	audit         *AuditLog
@@ -304,14 +304,8 @@ func newBundleE2E(t *testing.T, maxBytes int64, grants []Grant) *bundleE2E {
 	}
 	_ = os.MkdirAll(filepath.Join(tmp, "home"), 0o755)
 	f.mustRun("", "init", "--bare", "-q", f.bare)
-	for _, kv := range [][2]string{
-		{"http.receivepack", "true"},
-		{"uploadpack.allowFilter", "true"},
-		{"uploadpack.allowAnySHA1InWant", "true"},
-		{"gc.auto", "0"},
-	} {
-		f.mustRun(f.bare, "config", kv[0], kv[1])
-	}
+	// Server-side config via upstreamGit caller config (see gitrelay_test.go).
+	f.upGit = newUpstreamGit()
 	seed := filepath.Join(tmp, "seed")
 	f.mustRun("", "clone", "-q", f.bare, seed)
 	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("demo\n"), 0o644); err != nil {
@@ -322,17 +316,7 @@ func newBundleE2E(t *testing.T, maxBytes int64, grants []Grant) *bundleE2E {
 	f.mustRun(seed, "push", "-q", "origin", "HEAD:refs/heads/main")
 	f.mustRun(f.bare, "symbolic-ref", "HEAD", "refs/heads/main")
 
-	f.upstream = httptest.NewServer(&cgi.Handler{
-		Path: gitBin,
-		Args: []string{"http-backend"},
-		Root: f.root,
-		Env: []string{
-			"GIT_PROJECT_ROOT=" + f.root,
-			"GIT_HTTP_EXPORT_ALL=1",
-			"GIT_CONFIG_NOSYSTEM=1",
-			"HOME=" + filepath.Join(tmp, "home"),
-		},
-	})
+	f.upstream = httptest.NewServer(f.upGit.handler(gitBin, f.root, filepath.Join(tmp, "home")))
 	t.Cleanup(f.upstream.Close)
 
 	t.Setenv("CREDBROKER_TEST_UPSTREAM_TOKEN", bundleTestSecret)

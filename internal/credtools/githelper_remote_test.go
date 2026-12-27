@@ -176,7 +176,9 @@ func TestInstallBrokerRemoteRewrite(t *testing.T) {
 }
 
 // A fresh process in an initially missing HOME must see the persisted rules
-// without GIT_CONFIG_GLOBAL or per-command Git configuration.
+// from the persisted file. GIT_CONFIG_GLOBAL is pinned to that file only to
+// keep an ambient host global config (git wrapper/XDG injection) from
+// replacing HOME/.gitconfig; no per-command Git configuration is used.
 func TestInstallBrokerRemoteRewriteCleanHome(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("requires git")
@@ -200,7 +202,7 @@ func TestInstallBrokerRemoteRewriteCleanHome(t *testing.T) {
 			}
 		}
 	}
-	env := []string{"HOME=" + home, "USERPROFILE=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "GIT_CONFIG_NOSYSTEM=1"}
+	env := []string{"HOME=" + home, "USERPROFILE=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + path, "GIT_CONFIG_COUNT=0", "GIT_CONFIG_PARAMETERS="}
 	for _, v := range os.Environ() {
 		k, _, _ := strings.Cut(strings.ToUpper(v), "=")
 		if k == "PATH" || k == "SYSTEMROOT" {
@@ -333,7 +335,7 @@ func TestInstallBrokerRemoteRewriteRepairsAllConfigStates(t *testing.T) {
 				}
 			}
 			// A fresh Git process must expand both upstreams to the exact broker prefix.
-			env := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR=" + os.DevNull}
+			env := []string{"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"), "GIT_CONFIG_NOSYSTEM=1", "GIT_DIR=" + os.DevNull, "GIT_CONFIG_GLOBAL=" + path, "GIT_CONFIG_COUNT=0", "GIT_CONFIG_PARAMETERS="}
 			for _, v := range os.Environ() {
 				k, _, _ := strings.Cut(strings.ToUpper(v), "=")
 				if k == "PATH" || k == "SYSTEMROOT" {

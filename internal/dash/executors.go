@@ -1006,26 +1006,34 @@ func (c *Collector) serverSources(relay *RelayState, colabNames map[string]bool)
 	if c.rt != nil {
 		relayAddr := relayBackendStates(relay)
 		for _, b := range c.rt.Config().Backends {
-			s, ok := srcs[b.Name]
-			if !ok {
-				continue // 只有后端名的条目归传统卡片，不合成服务器卡
-			}
-			s.inBackends = true
-			if s.kind == "" {
-				s.kind = strings.ToLower(strings.TrimSpace(b.Kind))
-			}
-			if s.priority == 0 {
-				s.priority = b.Priority
-			}
-			// URL 优先级：relay 回报的监听地址（实际在听的）→ backends.json
-			// （派发事实）→ 策略推导（proxy/backend 端口）。
-			switch {
-			case strings.TrimSpace(relayAddr[b.Name].Addr) != "":
-				s.url = "http://" + strings.TrimSpace(relayAddr[b.Name].Addr)
-			case strings.TrimSpace(b.URL) != "":
-				s.url = strings.TrimSpace(b.URL)
-			default:
-				s.url = s.policy.policyURL()
+			// Router.Load 已按端点折叠同 URL 别名（foldAliases）：折叠后
+			// Config().Backends 只剩 canonical 名，别名在 b.Aliases 里。
+			// 策略/relay 侧仍按原名出现，必须把派发事实（URL/kind/
+			// priority）同样贴到别名 source 上，否则别名会回落到策略
+			// 推导的 127.0.0.1:<port> URL，与 canonical 分组不同，
+			// 同一台执行端出两张卡（TestServerCardsDedupeSameURL）。
+			for _, name := range append([]string{b.Name}, b.Aliases...) {
+				s, ok := srcs[name]
+				if !ok {
+					continue // 只有后端名的条目归传统卡片，不合成服务器卡
+				}
+				s.inBackends = true
+				if s.kind == "" {
+					s.kind = strings.ToLower(strings.TrimSpace(b.Kind))
+				}
+				if s.priority == 0 {
+					s.priority = b.Priority
+				}
+				// URL 优先级：relay 回报的监听地址（实际在听的）→ backends.json
+				// （派发事实）→ 策略推导（proxy/backend 端口）。
+				switch {
+				case strings.TrimSpace(relayAddr[name].Addr) != "":
+					s.url = "http://" + strings.TrimSpace(relayAddr[name].Addr)
+				case strings.TrimSpace(b.URL) != "":
+					s.url = strings.TrimSpace(b.URL)
+				default:
+					s.url = s.policy.policyURL()
+				}
 			}
 		}
 	}

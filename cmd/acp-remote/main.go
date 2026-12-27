@@ -809,6 +809,20 @@ func installVerifiedWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wra
 	if code != 0 {
 		return fmt.Errorf("验证 %s: exit=%d (wrapper missing after install)", wrapperPath, code)
 	}
+	// Existence is not enough on Windows: python may be absent from the
+	// SYSTEM PATH while Test-Path passes, and the .cmd then dies at MCP
+	// initialize. Execute --self-check and fail closed with the python hint.
+	code, err = exec(ctx, client.ExecReq{
+		Argv: []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+			"& $args[0] --self-check; exit $LASTEXITCODE", wrapperPath},
+		Cwd: windowsExistingRoot(wrapperPath), TimeoutS: 15,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("验证 %s --self-check: %w (python/py launcher may be missing from executor PATH)", wrapperPath, err)
+	}
+	if code != 0 {
+		return fmt.Errorf("验证 %s --self-check: exit=%d (python/py launcher not found or wrapper cannot start; install python or the py launcher on the executor PATH)", wrapperPath, code)
+	}
 	return nil
 }
 
@@ -816,7 +830,7 @@ func installVerifiedWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wra
 // launcher. Dynamic paths are positional arguments, never script text.
 func installWindowsMCPWrapper(ctx context.Context, exec mcpExecFunc, wrapperPath string) error {
 	b64 := base64.StdEncoding.EncodeToString([]byte(mcpbridge.ClientScript()))
-	const ps = `$ErrorActionPreference='Stop'; $cmd=$args[0]; $b64=$args[1]; $dir=Split-Path -Parent $cmd; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $py=Join-Path $dir ((Split-Path -Leaf $cmd) -replace '\.cmd$','.py'); [IO.File]::WriteAllBytes($py,[Convert]::FromBase64String($b64)); $line='@echo off' + [Environment]::NewLine + 'python "%~dp0' + (Split-Path -Leaf $py) + '" %*' + [Environment]::NewLine; [IO.File]::WriteAllText($cmd,$line,[Text.Encoding]::ASCII)`
+	const ps = `$ErrorActionPreference='Stop'; $cmd=$args[0]; $b64=$args[1]; $dir=Split-Path -Parent $cmd; New-Item -ItemType Directory -Force -Path $dir | Out-Null; $py=Join-Path $dir ((Split-Path -Leaf $cmd) -replace '\.cmd$','.py'); [IO.File]::WriteAllBytes($py,[Convert]::FromBase64String($b64)); $nl=[Environment]::NewLine; $line='@echo off' + $nl + 'python "%~dp0' + (Split-Path -Leaf $py) + '" %*' + $nl + 'if %ERRORLEVEL% NEQ 9009 exit /b %ERRORLEVEL%' + $nl + 'py -3 -u "%~dp0' + (Split-Path -Leaf $py) + '" %*' + $nl + 'exit /b %ERRORLEVEL%' + $nl; [IO.File]::WriteAllText($cmd,$line,[Text.Encoding]::ASCII)`
 	code, err := exec(ctx, client.ExecReq{
 		Argv: []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps, wrapperPath, b64},
 		Cwd:  windowsExistingRoot(wrapperPath), TimeoutS: 30,
@@ -1963,9 +1977,33 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 	if len(targets) > 0 || waitMax <= 0 {
 		return time.Time{}, targets, rejected
 	}
+	if f == nil {
+		f = &acpFlags{}
+	}
+	// Empty-backend plan (empty_backend.go): all candidates empty is a
+	// determined supply exhaustion, not a queue wait. Return immediately
+	// with machine rows instead of burning the queue budget (and never
+	// dereference a nil router re-checking candidates that cannot appear).
+	plan := planCandidateWait(rejected, false)
+	if plan.SupplyExhausted {
+		out := rejected
+		if len(plan.SkipRows) > 0 {
+			out += "; " + strings.Join(plan.SkipRows, "; ")
+		}
+		return time.Time{}, nil, supplyExhaustedRejected(out)
+	}
+	if rt == nil {
+		// No router to re-admit from: queueing cannot change the outcome.
+		return time.Time{}, targets, rejected
+	}
 	queueStarted := time.Now()
 	queue := taskqueue.Open("")
 	waitFor := effectiveWait(waitMax, f.queueDeadline)
+	if plan.WaitKnown && plan.Wait > 0 && plan.Wait < waitFor {
+		// True-failure cooldown / saturated: wait once, capped by the plan,
+		// never roll the full queue budget.
+		waitFor = plan.Wait
+	}
 	// 快速失败：候选全为 saturated/空载/cooldown 等确定不可用类时不占满
 	// 10m 排队预算（queue_exhausted 63 次真杀路）；60s 内无候选转 ready
 	// 即终局，successor 由上层带退避重派。env BRIDGE_DISPATCH_FASTFAIL 可调，0 关闭。
@@ -2029,6 +2067,11 @@ func waitForTargets(rt *router.Router, ctx context.Context, f *acpFlags, opts pr
 			rt.Invalidate(b.Name)
 		}
 		targets, rejected = remoteTargets(rt, ctx, f.backend, opts, f.fallback, trace)
+		if len(targets) > 0 {
+			// Half-open: a previously empty endpoint that re-registered
+			// gets exactly one canary slot this round.
+			targets, _ = filterHalfOpenCanary(plan.EmptyNames, targets)
+		}
 		if len(targets) > 0 && queued {
 			_ = queue.Leave(trace)
 		}
@@ -2194,6 +2237,9 @@ type acpRunner struct {
 	// transientDeadline 是瞬时后端失败（503 busy 等）退避重试的预算终点；
 	// 首次命中瞬时失败时按 waitBudget 初始化（0 预算表示不限）。
 	transientDeadline time.Time
+	// artifactBypassBackoff is set by the artifact backoff retry so the next
+	// ensure really re-probes the endpoint (see artifact.EnsureOptions).
+	artifactBypassBackoff bool
 	// writeMu 串行化我们自己写给 codeg 的应答（排队期本地握手），
 	// 避免与 pump 的输出交错成半行。
 	credDeployWindowExhausted bool
@@ -3528,9 +3574,11 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 
 		if f.ensure {
 			stepCtx, stepCancel := context.WithTimeout(ctx, spawnPrepStepTimeout)
+			bypass := r.artifactBypassBackoff
+			r.artifactBypassBackoff = false
 			err := ensureArtifacts(stepCtx, c, f.artifactsPath, f.adapter,
 				envValue(r.envPairs, "CLAUDE_CODE_EXECUTABLE"), f.verbose,
-				target.Health, r.pathRules(), r.cfg.trace)
+				target.Health, r.pathRules(), r.cfg.trace, bypass)
 			stepCancel()
 			if err != nil {
 				// Canceled/deadline budget exhaustion is not an artifact
@@ -3951,6 +3999,21 @@ func (r *acpRunner) runTargets(targets []preflight.Target, rejected string) (int
 	// 全部候选都在预检被永久拒绝：给出点名终局，绝不落回
 	// dispatch_queue_exhausted / 延迟绑定 requeue 的空转。
 	if !precheckPassed && len(precheckDefects) > 0 {
+		if r.deferHandshakeOn() {
+			// Deferred binding: no lease ever ran this session and the
+			// prompt is still replayable, so a precheck refusal (e.g. a
+			// credential config error) returns to the queue like every
+			// other pre-session refusal; the queue budget bounds the loop
+			// and queueExhausted is the named terminal. A bare terminal
+			// here would strand the already-answered handshake.
+			detail := summarizeSpawnCandidateDefects(precheckDefects)
+			msg := fmt.Sprintf("spawn_candidate_unavailable: no usable spawn candidate (trace=%s): %s", r.cfg.trace, detail)
+			r.requeueWanted = true
+			r.decisionf("spawn", "queue", "spawn_candidate_unavailable", "%s", detail)
+			r.logf("DISPATCH-DEFER-ALLFAILED trace=%s spawn_candidate_unavailable reason=%s", r.cfg.trace, detail)
+			r.endAttempt(1, msg, "spawn_candidate_unavailable")
+			return 1, msg
+		}
 		s := r.spawnCandidateUnavailable(precheckDefects)
 		return s.code, s.fatal
 	}
@@ -4303,9 +4366,11 @@ var errCheckoutQuarantined = errors.New("checkout 未就绪，租约已隔离")
 // checkoutProbeScript 只读探测目标目录，输出 key=value 行，永远 exit 0。
 // 不在此脚本里做网络操作：origin 可达性单独一次短超时 Exec，避免拖死基本探测。
 const checkoutProbeScript = `dir=$1
+if [ -L "$dir" ]; then echo exists=1; echo symlink=1; exit 0; fi
 if [ ! -d "$dir" ]; then echo exists=0; exit 0; fi
 echo exists=1
 if [ -e "$dir/.git" ]; then echo gitdir=1; fi
+if [ -n "$(ls -A "$dir" 2>/dev/null)" ]; then echo physical=1; fi
 # 忽略 bridge/agent 自己写入的元数据；只有项目内容才算非空，避免把
 # 空工作区上发布过 manifest 误判成“已证实损坏”。
 if ls -A "$dir" 2>/dev/null | grep -v -E '^(\.pi|\.bridge-workspace-manifest\.json)$' | grep -q .; then echo entries=1; fi
@@ -4342,6 +4407,19 @@ fi
 out=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-origin-out.XXXXXX") || { echo probe_rc=125; echo err=mktemp_failed; exit 0; }
 err=$(mktemp "${TMPDIR:-/tmp}/bridge-checkout-origin-err.XXXXXX") || { rm -f "$out"; echo probe_rc=125; echo err=mktemp_failed; exit 0; }
 trap 'rm -f "$out" "$err"' EXIT HUP INT TERM
+# Self-inject the capability helper when a token is present: an empty/stale
+# lease-global gitconfig must not make the probe go out unauthenticated
+# (clone repair self-injects for the same reason). Only when the helper
+# binary actually exists, so a public origin on a helper-less lease keeps
+# the plain unauthenticated probe.
+if [ -n "${BRIDGE_CRED_TOKEN:-}" ] && command -v cred-git-helper >/dev/null 2>&1; then
+  n=${GIT_CONFIG_COUNT:-0}
+  eval "GIT_CONFIG_KEY_$n=credential.helper GIT_CONFIG_VALUE_$n='' export GIT_CONFIG_KEY_$n GIT_CONFIG_VALUE_$n"
+  n=$((n+1))
+  eval "GIT_CONFIG_KEY_$n=credential.helper GIT_CONFIG_VALUE_$n='!cred-git-helper' export GIT_CONFIG_KEY_$n GIT_CONFIG_VALUE_$n"
+  GIT_CONFIG_COUNT=$((n+1))
+  export GIT_CONFIG_COUNT
+fi
 GIT_TERMINAL_PROMPT=0 git ls-remote --heads origin >"$out" 2>"$err"
 rc=$?
 refs=$(wc -l < "$out" 2>/dev/null | tr -d ' ')
@@ -4411,6 +4489,10 @@ func parseCheckoutProbe(out string) sched.CheckoutProbe {
 			p.GitDir = v == "1"
 		case "entries":
 			p.HasEntries = v == "1"
+		case "physical":
+			p.HasPhysicalEntries = v == "1"
+		case "symlink":
+			p.Symlink = v == "1"
 		case "head":
 			p.HeadOK = v == "1"
 		case "origin":
@@ -4718,27 +4800,18 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		}
 		return nil
 	}
-	// TTL 到期后的复探严格只读：不再重推修复；仍不可达就续期并继续隔离。
-	// 续期只滚动 TTL/复探时间，保留原 reason/since，且绝不触碰 cooldown。
-	if expiredReprobe {
-		reason := checkoutDamageReason(probe)
-		if reason == "" {
-			reason = probe.NotReadyReason()
+	// Empty-workspace split: a physically empty dir with a resolvable repo
+	// is a missing checkout and goes through clone repair below; a
+	// metadata-only dir (.pi/manifest, physically non-empty) and an empty
+	// dir with no repo binding keep the allow_empty status quo. A symlink
+	// is never empty: it is confirmed damage (repair refuses to follow it).
+	emptyRepairable := false
+	if probe.PhysicalEmptyWorkspace() {
+		if _, ok := r.checkoutRepoForPath(gateRemote); ok {
+			emptyRepairable = true
 		}
-		if reason == "" {
-			reason = "checkout still not ready"
-		}
-		if st := r.colabState(); st != nil {
-			if err := st.RenewCheckoutQuarantineFor(backend, instanceID, gateRemote, now); err != nil {
-				r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
-					r.cfg.trace, backend, err)
-			}
-		}
-		r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期只读复探仍不可达，续期隔离）",
-			r.cfg.trace, backend, gateRemote, reason)
-		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
 	}
-	if probe.EmptyWorkspace() {
+	if probe.EmptyWorkspace() && !emptyRepairable {
 		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
 		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（空工作区缺 .git，降级放行）",
@@ -4746,6 +4819,9 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 		return nil
 	}
 	reason := checkoutDamageReason(probe)
+	if reason == "" && emptyRepairable {
+		reason = probe.NotReadyReason()
+	}
 	if reason == "" {
 		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=not-confirmed-damage", backend, gateRemote)
 		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=not-confirmed-damage（不隔离）",
@@ -4756,71 +4832,102 @@ func (r *acpRunner) ensureCheckoutReadyFor(ctx context.Context, c workspaceSyncC
 	r.logf("DISPATCH-CHECKOUT-NOT-READY trace=%s backend=%s path=%s reason=%s",
 		r.cfg.trace, backend, gateRemote, reason)
 
-	// 一次修复：无条件重推（manifest 一致也可能缺 .git，不能只信清单）。
-	// 本地同步源缺失/非权威时明确跳过重推；远端探测已证实损坏则继续隔离，
-	// 交给调用方换端（UNKNOWN 才在前面的 allow_unknown 分支放行）。
+	// quarantineOrRenew is the single terminal for a confirmed-not-ready
+	// checkout: a fresh quarantine, or—after TTL expiry— a renew carrying
+	// the new evidence with attempts+1 and backed-off expiry (since and
+	// cooldown preserved by sched). Always wraps errCheckoutQuarantined so
+	// the caller switches candidate instead of terminally failing.
+	quarantineOrRenew := func(reason string) error {
+		if !sched.ValidCheckoutQuarantinePath(gateRemote) {
+			r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=unsafe-path", backend, gateRemote)
+			r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=unsafe-path（不隔离）",
+				r.cfg.trace, backend, gateRemote)
+			return nil
+		}
+		if expiredReprobe {
+			if st := r.colabState(); st != nil {
+				if err := st.RenewCheckoutQuarantineWithEvidenceFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
+					r.logf("DISPATCH-CHECKOUT-REPROBE-RENEW-ERR trace=%s backend=%s err=%v",
+						r.cfg.trace, backend, err)
+				}
+			}
+			r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
+			r.logf("DISPATCH-CHECKOUT-REPROBE-RENEWED trace=%s backend=%s path=%s reason=%s（TTL 到期先 repair 再复探仍未就绪，带新证据续期隔离）",
+				r.cfg.trace, backend, gateRemote, reason)
+			return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+		}
+		if st := r.colabState(); st != nil {
+			if err := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
+				r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
+					"backend=%s path=%s err=%v", backend, gateRemote, err)
+				r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v",
+					r.cfg.trace, backend, err)
+			}
+		}
+		r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s reason=%s",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+	}
+
+	// One repair attempt, including after quarantine TTL expiry: an expired
+	// quarantine must self-heal (clone repair / re-push) before it may renew,
+	// otherwise a repairable checkout stays quarantined forever.
 	skipped, err := r.repairCheckout(ctx, c, src)
 	if err != nil {
+		// Repair itself failed on a confirmed-damaged checkout: quarantine
+		// and switch candidate. A bare error here terminally fails the
+		// dispatch because the caller only switches on errCheckoutQuarantined.
 		r.decisionf("checkout", "fail", "sync_failed", "backend=%s path=%s stage=repair err=%v", backend, gateRemote, err)
-		return err
+		return quarantineOrRenew(fmt.Sprintf("%s; checkout repair failed: %v", reason, err))
 	}
 	if skipped {
-		// 本地同步源不可用作权威修复源，但远端探测已确定性证实 checkout
-		// 未就绪（例如目录不存在）。不得静默放行落到坏 checkout：继续走隔离
-		// 并换其它健康后端；只有 origin UNKNOWN 才按上面的 allow_unknown 放行。
 		r.logf("DISPATCH-CHECKOUT-REPAIR-SKIP trace=%s backend=%s path=%s reason=sync-source-skipped（跳过重推，按确定性失败隔离换端）",
 			r.cfg.trace, backend, gateRemote)
-	} else {
-		probe = r.probeCheckout(ctx, c, gateRemote)
-		if probe.OriginIndeterminate() {
-			reason := probe.NotReadyReason()
-			if reason == "" {
-				reason = "origin probe UNKNOWN"
-			}
-			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-			r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s stage=after_repair reason=%s", backend, gateRemote, reason)
-			r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s stage=after_repair reason=%s",
-				r.cfg.trace, backend, instanceID, gateRemote, reason)
-			return nil
-		}
-		if probe.Ready() {
-			r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
-			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-			return nil
-		}
-		if probe.EmptyWorkspace() {
-			r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
-			r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
-			r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为空工作区，降级放行）",
-				r.cfg.trace, backend, gateRemote)
-			return nil
-		}
-		reason = checkoutDamageReason(probe)
-		if reason == "" {
-			r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
-			r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s stage=after_repair reason=not-confirmed-damage（不隔离）",
-				r.cfg.trace, backend, gateRemote)
-			return nil
-		}
+		return quarantineOrRenew(reason)
 	}
-	if !sched.ValidCheckoutQuarantinePath(gateRemote) {
-		r.decisionf("checkout", "skip", "-", "backend=%s path=%s reason=unsafe-path", backend, gateRemote)
-		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s reason=unsafe-path（不隔离）",
+	probe = r.probeCheckout(ctx, c, gateRemote)
+	if probe.OriginIndeterminate() {
+		reason := probe.NotReadyReason()
+		if reason == "" {
+			reason = "origin probe UNKNOWN"
+		}
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_unknown", "-", "backend=%s path=%s stage=after_repair reason=%s", backend, gateRemote, reason)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-UNKNOWN trace=%s backend=%s instance=%s path=%s stage=after_repair reason=%s",
+			r.cfg.trace, backend, instanceID, gateRemote, reason)
+		return nil
+	}
+	if probe.Ready() {
+		r.decisionf("checkout", "ok", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		if expiredReprobe {
+			r.logf("DISPATCH-CHECKOUT-REPROBE-CLEARED trace=%s backend=%s path=%s（TTL 到期 repair 后复探就绪，解除隔离）",
+				r.cfg.trace, backend, gateRemote)
+		}
+		return nil
+	}
+	if probe.EmptyWorkspace() && !probe.PhysicalEmptyWorkspace() {
+		r.clearCheckoutQuarantineFor(backend, instanceID, gateRemote)
+		r.decisionf("checkout", "allow_empty", "-", "backend=%s path=%s stage=after_repair", backend, gateRemote)
+		r.logf("DISPATCH-CHECKOUT-ALLOW-EMPTY trace=%s backend=%s path=%s（修复后为仅元数据空工作区，降级放行）",
 			r.cfg.trace, backend, gateRemote)
 		return nil
 	}
-	if st := r.colabState(); st != nil {
-		if err := st.QuarantineCheckoutFor(backend, instanceID, gateRemote, reason, time.Now()); err != nil {
-			r.decisionf("checkout", "quarantine_write_err", "checkout_quarantine_write_failed",
-				"backend=%s path=%s err=%v", backend, gateRemote, err)
-			r.logf("DISPATCH-CHECKOUT-QUARANTINE-WRITE-ERR trace=%s backend=%s err=%v",
-				r.cfg.trace, backend, err)
-		}
+	reason = checkoutDamageReason(probe)
+	if reason == "" {
+		// Still physically empty / not-ready after repair with no confirmed
+		// damage classification: the repair did not land a checkout, so
+		// quarantine with the not-ready evidence instead of allowing empty.
+		reason = probe.NotReadyReason()
 	}
-	r.decisionf("checkout", "quarantine", "checkout_not_ready", "backend=%s path=%s reason=%s", backend, gateRemote, reason)
-	r.logf("DISPATCH-CHECKOUT-QUARANTINE trace=%s backend=%s instance=%s path=%s reason=%s",
-		r.cfg.trace, backend, instanceID, gateRemote, reason)
-	return fmt.Errorf("%w: %s", errCheckoutQuarantined, reason)
+	if reason == "" {
+		r.decisionf("checkout", "skip", "-", "backend=%s path=%s stage=after_repair reason=not-confirmed-damage", backend, gateRemote)
+		r.logf("DISPATCH-CHECKOUT-SKIP trace=%s backend=%s path=%s stage=after_repair reason=not-confirmed-damage（不隔离）",
+			r.cfg.trace, backend, gateRemote)
+		return nil
+	}
+	return quarantineOrRenew(reason)
 }
 
 // colabState 返回当前调度器的 Colab 状态面（可能为 nil）。
@@ -5554,7 +5661,7 @@ func runAgentProbe(ctx context.Context, c *client.Client, adapter string, p agen
 // ensureArtifacts 在会话启动前确保 adapter/CLI 存在。清单没声明的 adapter
 // 不擅自下载，只做存在性检查，避免把用户自建路径覆盖掉。
 func ensureArtifacts(ctx context.Context, c *client.Client, manifestPath, adapter, claudeExe string, verbose bool,
-	h client.Health, rules map[string]string, trace string) error {
+	h client.Health, rules map[string]string, trace string, bypassFetchBackoff bool) error {
 	m, src, err := artifact.LoadOrDefault(manifestPath)
 	if err != nil {
 		return fmt.Errorf("artifact config invalid: %w", err)
@@ -5599,7 +5706,7 @@ func ensureArtifacts(ctx context.Context, c *client.Client, manifestPath, adapte
 	if present {
 		return nil
 	}
-	opts := artifact.EnsureOptions{Cwd: "/tmp", Timeout: 20 * time.Minute}
+	opts := artifact.EnsureOptions{Cwd: "/tmp", Timeout: 20 * time.Minute, BypassFetchBackoff: bypassFetchBackoff}
 	if verbose {
 		opts.Logf = func(format string, a ...any) {
 			fmt.Fprintf(os.Stderr, "[acp-remote] artifacts: "+format+"\n", a...)
@@ -5945,4 +6052,3 @@ func envValue(pairs []string, key string) string {
 	}
 	return val
 }
-

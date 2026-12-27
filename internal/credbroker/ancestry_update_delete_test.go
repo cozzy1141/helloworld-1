@@ -69,7 +69,7 @@ func TestParsePushCommandsPushOptions(t *testing.T) {
 // skipped for parsing only, never forwarded as pack or commands).
 func TestE2EPushOptionsFFUpdateAndNonFFDenied(t *testing.T) {
 	e := newE2E(t, defaultE2EGrants())
-	e.mustRun(e.bare, "config", "receive.advertisePushOptions", "true")
+	e.setUpstreamConfig("receive.advertisePushOptions", "true")
 	work := e.clone("work")
 	e.mustRun(work, "checkout", "-q", "-b", "fix/po")
 	e.commit(work, "T.md", "a\n", "A")
@@ -109,10 +109,10 @@ func TestE2EPushOptionsFFUpdateAndNonFFDenied(t *testing.T) {
 // all keep working through the expansion fallbacks.
 func TestE2EStrictUpstreamCreateFFDelete(t *testing.T) {
 	e := newE2E(t, defaultE2EGrants())
-	e.mustRun(e.bare, "config", "uploadpack.allowAnySHA1InWant", "false")
-	e.mustRun(e.bare, "config", "uploadpack.allowTipSHA1InWant", "false")
-	e.mustRun(e.bare, "config", "uploadpack.allowReachableSHA1InWant", "false")
-	e.mustRun(e.bare, "config", "uploadpack.allowFilter", "false")
+	e.setUpstreamConfig("uploadpack.allowAnySHA1InWant", "false")
+	e.setUpstreamConfig("uploadpack.allowTipSHA1InWant", "false")
+	e.setUpstreamConfig("uploadpack.allowReachableSHA1InWant", "false")
+	e.setUpstreamConfig("uploadpack.allowFilter", "false")
 
 	work := e.clone("work")
 	e.mustRun(work, "checkout", "-q", "-b", "fix/topic")

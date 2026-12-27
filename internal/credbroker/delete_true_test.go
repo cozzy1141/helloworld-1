@@ -1,10 +1,7 @@
 package credbroker
 
 import (
-	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -193,7 +190,7 @@ func TestBranchDeleteTrueSwitchOffStillProposes(t *testing.T) {
 }
 
 // TestBranchDeleteTrueSwitchPostVerifyStillPresentFailsClosed races a
-// post-receive hook that recreates the ref after a successful push. The fresh
+// post-receive race that recreates the ref after a successful push. The fresh
 // ls-remote read must see it, return upstream-error, and record the
 // post=still-present observation instead of claiming a verified delete.
 func TestBranchDeleteTrueSwitchPostVerifyStillPresentFailsClosed(t *testing.T) {
@@ -201,11 +198,13 @@ func TestBranchDeleteTrueSwitchPostVerifyStillPresentFailsClosed(t *testing.T) {
 	head := x.createMergedBranch("fix/true-race", "main")
 	t.Setenv("BRIDGE_DB", newGateDB(t, nil, nil))
 	t.Setenv(trueEnv, "on")
-	hook := filepath.Join(x.bare, "hooks", "post-receive")
-	script := fmt.Sprintf("#!/bin/sh\ngit update-ref refs/heads/fix/true-race %s\n", head)
-	if err := os.WriteFile(hook, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// Simulate the post-receive hook at the HTTP layer: a real repo hook
+	// is quarantined by hardened git wrappers and would never run there.
+	x.onAfterReceivePack(func() {
+		if out, err := x.run(x.bare, "update-ref", "refs/heads/fix/true-race", head); err != nil {
+			t.Errorf("recreate racing ref: %v\n%s", err, out)
+		}
+	})
 
 	status, body := x.post(deleteMergedRequest{
 		Mode: "manual", Repo: "owner/demo", Branch: "fix/true-race", ExpectedHead: head,
