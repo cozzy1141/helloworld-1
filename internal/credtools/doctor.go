@@ -156,8 +156,11 @@ type DoctorOptions struct {
 	LookPath func(string) (string, error)
 	ReadFile func(string) ([]byte, error)
 	Stat     func(string) (os.FileInfo, error)
-	// GitConfig reads git's effective global config for a key. nil uses
-	// `git config --global --get-all <key>`.
+	// GitConfig reads git's effective global config for a key. nil reads
+	// the effective gitconfig file (GIT_CONFIG_GLOBAL, else
+	// $HOME/.gitconfig — the file `cred install` writes) via
+	// `git config --file <path> --get-all <key>`, so an ambient host
+	// global config cannot mask or fake the lane's own contract.
 	GitConfig func(key string) ([]string, error)
 	// HTTPGet does the broker probe. nil uses a short-timeout client.
 	HTTPGet func(string) (*http.Response, error)
@@ -741,7 +744,22 @@ func gitConfigValue(opts DoctorOptions, key string) ([]string, error) {
 	if opts.GitConfig != nil {
 		return opts.GitConfig(key)
 	}
-	cmd := exec.Command("git", "config", "--global", "--get-all", key)
+	// Pin to the effective file install writes. `git config --global`
+	// follows whatever global config the host injects (wrapper/XDG),
+	// which on such hosts reads a different file than HOME/.gitconfig:
+	// helper looked unset and broker-remote looked installed regardless
+	// of the lane file. An empty GIT_CONFIG_GLOBAL is indistinguishable
+	// from unset through Getenv, so it falls back to HOME (install's
+	// lookup-based path still refuses empty/relative selectors).
+	path := installGitConfigPath(func(k string) (string, bool) {
+		v := opts.getenv(k)
+		return v, v != ""
+	})
+	if path == "" {
+		return nil, nil
+	}
+	cmd := exec.Command("git", "config", "--file", path, "--get-all", key)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_COUNT=0", "GIT_CONFIG_PARAMETERS=")
 	out, err := cmd.Output()
 	if err != nil {
 		// Exit code 1 from `git config --get-all` means "not set", not an error.

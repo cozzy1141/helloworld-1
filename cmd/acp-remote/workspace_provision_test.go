@@ -23,11 +23,11 @@ func TestProvisionWorkspacesFourRepoMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gitConfig := filepath.Join(root, "gitconfig")
-	cfg := "[url \"file://" + upstream + "/\"]\n\tinsteadOf = https://github.com/\n"
-	if err := os.WriteFile(gitConfig, []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// Clone repair self-injects a repo-exact insteadOf (C9) that deliberately
+	// overrides any lease-global rewrite, so a GIT_CONFIG_GLOBAL file://
+	// upstream cannot route these clones. Translate the broker prefix to the
+	// local file:// upstream through the established test hook instead.
+	useCheckoutCloneFilePrefix(t, upstream)
 	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
 
 	names := []string{"bridge", "colab-lab", "newapi", "one-agent"}
@@ -54,7 +54,7 @@ func TestProvisionWorkspacesFourRepoMatrix(t *testing.T) {
 		}
 	}
 
-	fc := &localExecWorkspaceClient{t: t, env: []string{"GIT_CONFIG_GLOBAL=" + gitConfig}}
+	fc := &localExecWorkspaceClient{t: t, env: []string{"HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"}}
 	r := &acpRunner{
 		f:    &acpFlags{},
 		cfg:  &acpConfig{trace: "t-provision"},

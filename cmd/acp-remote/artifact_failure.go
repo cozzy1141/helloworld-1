@@ -171,6 +171,10 @@ func (r *acpRunner) handleArtifactSpawnFailure(target preflight.Target, err erro
 		}
 		return kept, r.transientRetryExhausted("spawn", "artifact_failed", backend, err)
 	}
+	// The measured spawn backoff has elapsed; the retry ensure must really
+	// re-probe the endpoint, not be refused by the artifact shared-cache
+	// backoff (which would count a cache refusal as another failure).
+	r.artifactBypassBackoff = true
 	return kept, stepResult{action: stepRetry}
 }
 

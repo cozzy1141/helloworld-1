@@ -989,6 +989,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	noAltWait := 0
 	probeSuspendWait := 0
 	suspendActive := false
+	everSuspended := false
+	var suspendEnteredAt time.Time
 	suspendRegistered := false
 	sameCauseRecorded := false
 	releaseSuspend := func() {}
@@ -1035,6 +1037,10 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		}
 		if !suspendActive {
 			suspendActive = true
+			if !everSuspended {
+				everSuspended = true
+				suspendEnteredAt = now
+			}
 			remaining := suspendDeadline.Sub(now)
 			r.logf("MIGRATE-EXHAUSTED-SUSPEND trace=%s from=%s elapsed=%s remaining=%s reason=%s ledger=%s",
 				r.cfg.trace, srcName, now.Sub(start).Round(time.Millisecond),
@@ -1573,8 +1579,15 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 	r.decisionf("spawn", "fail", finalCode, "backend=%s recoverable=%v reason=%s", exhaustedTo, recoverable, reason)
 	r.surfaceFatalExhausted(code, curName, msg, recoverable)
 	if !recoverable {
-		rq, class := migrationExhaustedRequeue(code, transient)
-		r.noteMigrationBlockedClassified(code, reason, msg, rq, class)
+		if everSuspended && transient && (r.ctx == nil || r.ctx.Err() == nil) && !nowDone.Before(suspendDeadline) {
+			// Pool-collapse PARKED: the suspend window expired with no
+			// healthy lease. Write the extended blocked record requesting
+			// a successor instead of a plain terminal blocked row.
+			r.noteMigrationParked(code, reason, msg, suspendEnteredAt, suspendDeadline, nowDone, start)
+		} else {
+			rq, class := migrationExhaustedRequeue(code, transient)
+			r.noteMigrationBlockedClassified(code, reason, msg, rq, class)
+		}
 	}
 	r.endTaskWithCode(1, msg, finalCode)
 	return last, cur, preflight.Target{}, &stepResult{action: stepFatal, code: 1, fatal: msg}

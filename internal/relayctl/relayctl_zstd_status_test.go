@@ -11,11 +11,12 @@ import (
 )
 
 func TestGroupStatusZstdFieldsRoundTrip(t *testing.T) {
+	one, tru, fls := 1, true, false
 	st := StatusFile{Version: Version, Groups: []GroupStatus{{
-		ID: "18881", Enabled: true, Agents: 2, AgentsZstd: 1,
+		ID: "18881", Enabled: true, Agents: 2, AgentsZstd: &one,
 		BackendStates: []BackendStatus{
-			{Name: "agent", Listen: true, AgentRegistered: true, ZstdNegotiated: true},
-			{Name: "legacy", Listen: true, AgentRegistered: true, ZstdNegotiated: false},
+			{Name: "agent", Listen: true, AgentRegistered: &tru, ZstdNegotiated: &tru},
+			{Name: "legacy", Listen: true, AgentRegistered: &tru, ZstdNegotiated: &fls},
 		},
 	}}}
 	raw, err := json.Marshal(st)
@@ -35,8 +36,10 @@ func TestGroupStatusZstdFieldsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	g := back.Groups[0]
-	if g.AgentsZstd != 1 || !g.BackendStates[0].ZstdNegotiated ||
-		g.BackendStates[1].ZstdNegotiated || !g.BackendStates[1].AgentRegistered {
+	if g.AgentsZstd == nil || *g.AgentsZstd != 1 ||
+		g.BackendStates[0].ZstdNegotiated == nil || !*g.BackendStates[0].ZstdNegotiated ||
+		g.BackendStates[1].ZstdNegotiated == nil || *g.BackendStates[1].ZstdNegotiated ||
+		g.BackendStates[1].AgentRegistered == nil || !*g.BackendStates[1].AgentRegistered {
 		t.Fatalf("round-trip mismatch: %+v", g)
 	}
 }

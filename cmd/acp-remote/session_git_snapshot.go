@@ -113,9 +113,10 @@ type snapshotRepo struct {
 	CheckpointCommit      string `json:"checkpoint_commit,omitempty"`
 	CheckpointAt          int64  `json:"checkpoint_at,omitempty"`
 	CheckpointFingerprint string `json:"checkpoint_fingerprint,omitempty"`
-	// HashOnly 表示本轮全量抓取与 prev 内容哈希一致、仅以哈希确认未变
+	// HashOnly 表示本轮 meta+fingerprint 探针与 prev 一致、未重传内容
 	// （captureRemoteGitSnapshotPrev 写入）；内容字段仍保留供迁移恢复。
-	HashOnly bool `json:"hash_only,omitempty"`
+	HashOnly    bool   `json:"hash_only,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
 	// checkpointPaths 是本次快照中通过凭据/大文件/二进制过滤的安全改动
 	// 路径（不落盘，仅供同轮 checkpoint push 使用）。
 	checkpointPaths []string
@@ -249,11 +250,14 @@ func classifySnapshotPath(rel string, size int64) string {
 	rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "./")
 	low := strings.ToLower(rel)
 	base := path.Base(low)
-	if isSelfPreserveSnapshotPath(rel) {
-		return "self_preserve"
-	}
+	// Credential classification wins over self-preserve: .git/config is a
+	// credential surface, not merely bridge self-reference. Both reasons
+	// skip capture; the reason label must name the stronger hazard.
 	if isCredentialSnapshotPath(low, base) {
 		return "credential"
+	}
+	if isSelfPreserveSnapshotPath(rel) {
+		return "self_preserve"
 	}
 	if isGeneratedSnapshotPath(low, base) {
 		return "generated"
@@ -416,7 +420,78 @@ done`, "sh", dir}, "/tmp", 15)
 	return repos, nil
 }
 
+// snapshotRepoFingerprintScript 是 meta-only 内容探针：只回 diff 与未跟踪
+// 文件的 sha256+mode（百字节级），不回内容本身。argv: repo ndiff diffPaths... fetchPaths...
+const snapshotRepoFingerprintScript = `
+repo=$1; nd=$2; shift 2
+cd "$repo" 2>/dev/null || exit 3
+h() { sha256sum "$@" 2>/dev/null || shasum -a 256 "$@"; }
+total=$#
+i=0
+for f in "$@"; do
+  i=$((i+1))
+  [ $i -gt $nd ] || continue
+  m=$(stat -c %a -- "$f" 2>/dev/null || echo '?')
+  fh=$(h -- "$f" 2>/dev/null | cut -d' ' -f1)
+  [ -n "$fh" ] || fh=MISSING
+  printf 'F %s %s %s\n' "$m" "$fh" "$f"
+done
+printf '@DIFF\n'
+if [ $nd -gt 0 ]; then
+  i=0
+  for f in "$@"; do
+    i=$((i+1))
+    [ $i -gt $nd ] && break
+    set -- "$@" "$f"
+  done
+  shift $total
+  git diff HEAD -- "$@" 2>/dev/null | h | cut -d' ' -f1
+else
+  echo nodiff
+fi`
+
+// probeSnapshotRepoFingerprint 把 meta 计划（head/status/清单/跳过/路径集）
+// 与远端内容哈希合成 repo fingerprint。探针失败返回空串：调用方全量抓取、
+// 永不凭失败探针判 hash-only。凭据/跳过路径不进内容哈希（只记 path/reason/size）。
+func probeSnapshotRepoFingerprint(ctx context.Context, ex snapshotExecer, repoPath string, meta *snapshotRepoMeta, diffPaths, fetchPaths []string, planSkipped []snapshotSkipped) string {
+	argv := []string{"/bin/sh", "-c", snapshotRepoFingerprintScript, "sh", repoPath, strconv.Itoa(len(diffPaths))}
+	argv = append(argv, diffPaths...)
+	argv = append(argv, fetchPaths...)
+	out, code, err := snapshotExec(ctx, ex, argv, "/tmp", 25)
+	if err != nil || code != 0 {
+		return ""
+	}
+	plan := struct {
+		Path        string
+		Head        string
+		Branch      string
+		GitDir      string
+		Status      []string
+		Untracked   []string
+		UntrackedSz map[string]int64
+		Tracked     []string
+		TrackedSz   map[string]int64
+		Numstat     map[string]bool
+		DiffPaths   []string
+		FetchPaths  []string
+		Skipped     []snapshotSkipped
+		Probe       string
+	}{repoPath, meta.Head, meta.Branch, meta.GitDir, meta.Status, meta.Untracked,
+		meta.UntrackedSz, meta.Tracked, meta.TrackedSz, meta.Numstat,
+		diffPaths, fetchPaths, planSkipped, out}
+	data, merr := json.Marshal(plan)
+	if merr != nil {
+		return ""
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
 func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath string) (*snapshotRepo, error) {
+	return captureRemoteRepoSnapshotPrev(ctx, ex, repoPath, nil)
+}
+
+func captureRemoteRepoSnapshotPrev(ctx context.Context, ex snapshotExecer, repoPath string, prev *snapshotRepo) (*snapshotRepo, error) {
 	out, code, err := snapshotExec(ctx, ex,
 		[]string{"/bin/sh", "-c", snapshotRepoMetaScript, "sh", repoPath}, "/tmp", 20)
 	if err != nil {
@@ -440,18 +515,64 @@ func captureRemoteRepoSnapshot(ctx context.Context, ex snapshotExecer, repoPath 
 	}
 	// 已跟踪改动：先按排除清单/二进制/大文件筛选，再只对允许路径拿 diff。
 	var diffPaths []string
+	var skippedTracked []snapshotSkipped
 	for _, p := range meta.Tracked {
 		sz := meta.TrackedSz[p]
 		if reason := classifySnapshotPath(p, sz); reason != "" {
-			repo.Skipped = append(repo.Skipped, snapshotSkipped{Path: p, Reason: reason, Size: sz})
+			skippedTracked = append(skippedTracked, snapshotSkipped{Path: p, Reason: reason, Size: sz})
 			continue
 		}
 		if meta.Numstat[p] {
-			repo.Skipped = append(repo.Skipped, snapshotSkipped{Path: p, Reason: "binary", Size: sz})
+			skippedTracked = append(skippedTracked, snapshotSkipped{Path: p, Reason: "binary", Size: sz})
 			continue
 		}
 		diffPaths = append(diffPaths, p)
 	}
+	// 未跟踪计划（清单+可抓路径+跳过）先于内容抓取算清，供 fingerprint 探针。
+	var fetchPaths []string
+	var skippedUntracked []snapshotSkipped
+	{
+		var total int64
+		preserveSkipped := 0
+		for i, p := range meta.Untracked {
+			if isSelfPreserveSnapshotPath(p) {
+				preserveSkipped++
+				continue
+			}
+			if i >= maxPreservedUntracked {
+				repo.UntrackedTruncated = true
+				skippedUntracked = append(skippedUntracked, snapshotSkipped{Path: "*", Reason: "untracked_list_truncated_at_512"})
+				break
+			}
+			repo.Untracked = append(repo.Untracked, p)
+			sz := meta.UntrackedSz[p]
+			if reason := classifySnapshotPath(p, sz); reason != "" {
+				skippedUntracked = append(skippedUntracked, snapshotSkipped{Path: p, Reason: reason, Size: sz})
+				continue
+			}
+			if total+sz > gitSnapshotMaxUntrackedContent {
+				skippedUntracked = append(skippedUntracked, snapshotSkipped{Path: p, Reason: "untracked_total_cap_32MiB", Size: sz})
+				continue
+			}
+			total += sz
+			fetchPaths = append(fetchPaths, p)
+		}
+		if preserveSkipped > 0 {
+			skippedUntracked = append(skippedUntracked, snapshotSkipped{
+				Path: ".bridge-preserve", Reason: "self_preserve", Size: int64(preserveSkipped)})
+		}
+	}
+	planSkipped := append(append([]snapshotSkipped(nil), skippedTracked...), skippedUntracked...)
+	repo.Fingerprint = probeSnapshotRepoFingerprint(ctx, ex, repoPath, meta, diffPaths, fetchPaths, planSkipped)
+	if prev != nil && repo.Fingerprint != "" && prev.Fingerprint == repo.Fingerprint && prev.Path == repoPath {
+		// hash-only：meta+内容哈希与 prev 一致，不重传 diff/untracked 内容，
+		// 复用 prev 内容与 checkpoint 状态，仅标记 HashOnly。
+		out := *prev
+		out.HashOnly = true
+		out.Fingerprint = repo.Fingerprint
+		return &out, nil
+	}
+	repo.Skipped = append(repo.Skipped, skippedTracked...)
 	if len(diffPaths) > 0 {
 		script := `repo="$1"; shift
 printf '@STAT\n'
@@ -478,39 +599,7 @@ printf '\n@ENDDIFF\n'`
 		repo.Dirty = true
 	}
 
-	// 未跟踪清单 + 内容。
-	var fetchPaths []string
-	var total int64
-	preserveSkipped := 0
-	for i, p := range meta.Untracked {
-		if isSelfPreserveSnapshotPath(p) {
-			// 自引用导出目录：不进清单/内容，只聚合记一条 skipped，
-			// 避免递归项本身占满 512 清单上限。
-			preserveSkipped++
-			continue
-		}
-		if i >= maxPreservedUntracked {
-			repo.UntrackedTruncated = true
-			repo.Skipped = append(repo.Skipped, snapshotSkipped{Path: "*", Reason: "untracked_list_truncated_at_512"})
-			break
-		}
-		repo.Untracked = append(repo.Untracked, p)
-		sz := meta.UntrackedSz[p]
-		if reason := classifySnapshotPath(p, sz); reason != "" {
-			repo.Skipped = append(repo.Skipped, snapshotSkipped{Path: p, Reason: reason, Size: sz})
-			continue
-		}
-		if total+sz > gitSnapshotMaxUntrackedContent {
-			repo.Skipped = append(repo.Skipped, snapshotSkipped{Path: p, Reason: "untracked_total_cap_32MiB", Size: sz})
-			continue
-		}
-		total += sz
-		fetchPaths = append(fetchPaths, p)
-	}
-	if preserveSkipped > 0 {
-		repo.Skipped = append(repo.Skipped, snapshotSkipped{
-			Path: ".bridge-preserve", Reason: "self_preserve", Size: int64(preserveSkipped)})
-	}
+	repo.Skipped = append(repo.Skipped, skippedUntracked...)
 	if len(fetchPaths) > 0 {
 		contents, skipped := fetchUntrackedContents(ctx, ex, repoPath, fetchPaths, meta.UntrackedSz)
 		repo.UntrackedContents = contents
@@ -633,6 +722,10 @@ func fetchUntrackedContents(ctx context.Context, ex snapshotExecer, repoPath str
 
 // captureRemoteGitSnapshot 是本会话隔离目录的远端快照入口。
 func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time) (*gitSnapshot, error) {
+	return captureRemoteGitSnapshotWithPrev(ctx, ex, trace, sid, explicit, sessionStart, nil)
+}
+
+func captureRemoteGitSnapshotWithPrev(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time, prev *gitSnapshot) (*gitSnapshot, error) {
 	if ex == nil {
 		return nil, fmt.Errorf("nil executor")
 	}
@@ -664,7 +757,16 @@ func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid
 			repos = repos[:maxIsolationReposPerDir]
 		}
 		for _, rp := range repos {
-			repo, cerr := captureRemoteRepoSnapshot(ctx, ex, rp)
+			var prevRepo *snapshotRepo
+			if prev != nil {
+				for i := range prev.Repos {
+					if prev.Repos[i].Path == rp {
+						prevRepo = &prev.Repos[i]
+						break
+					}
+				}
+			}
+			repo, cerr := captureRemoteRepoSnapshotPrev(ctx, ex, rp, prevRepo)
 			if cerr != nil {
 				snap.Warnings = append(snap.Warnings, fmt.Sprintf("repo %s: %v", rp, cerr))
 				continue
@@ -682,6 +784,19 @@ func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid
 	}
 	if len(snap.Repos) == 0 {
 		return nil, fmt.Errorf("no git repos captured in isolation dirs %v (warnings=%s)", snap.Dirs, strings.Join(snap.Warnings, "; "))
+	}
+	if prev != nil && len(snap.Repos) > 0 {
+		allHashOnly := true
+		for _, r := range snap.Repos {
+			if !r.HashOnly {
+				allHashOnly = false
+				break
+			}
+		}
+		if allHashOnly {
+			// 全 hash-only 不刷新 At：maxAge 到期后调用方强制全量核对。
+			snap.At = prev.At
+		}
 	}
 	// 顶层兼容字段取第一个仓库（单仓场景与旧 gitSnapshot 完全同形）。
 	primary := snap.Repos[0]
@@ -702,26 +817,11 @@ func captureRemoteGitSnapshot(ctx context.Context, ex snapshotExecer, trace, sid
 // 强制全量，兜未跟踪文件同 size+mtime 内容变更的盲区。
 const sessionGitHashOnlyMaxAge = 24 * time.Hour
 
-// captureRemoteGitSnapshotPrev 全量抓取后与 prev 做内容哈希比对：
-// 一致时返回 prev 的克隆并标记各 repo HashOnly（内容保留、At 不刷新，
-// 使 maxAge 到期后调用方强制全量；recordGitSnapshot 等值去重不重写）；
-// 不一致或 prev 为 nil 时返回本轮全量快照。
+// captureRemoteGitSnapshotPrev 以 prev 为基线抓取：每 repo 先 meta+fingerprint
+// 探针（只传哈希），与 prev fingerprint 一致则 hash-only 复用 prev 内容、
+// 不重传 diff/untracked；不一致/无 prev/探针失败才全量抓内容。
 func captureRemoteGitSnapshotPrev(ctx context.Context, ex snapshotExecer, trace, sid string, explicit []string, sessionStart time.Time, prev *gitSnapshot) (*gitSnapshot, error) {
-	snap, err := captureRemoteGitSnapshot(ctx, ex, trace, sid, explicit, sessionStart)
-	if err != nil || snap == nil || prev == nil {
-		return snap, err
-	}
-	_, prevHash, perr := canonicalSnapshotPayload(clearHashOnly(prev))
-	_, snapHash, serr := canonicalSnapshotPayload(clearHashOnly(snap))
-	if perr != nil || serr != nil || prevHash != snapHash {
-		return snap, nil
-	}
-	out := *prev
-	out.Repos = append([]snapshotRepo(nil), prev.Repos...)
-	for i := range out.Repos {
-		out.Repos[i].HashOnly = true
-	}
-	return &out, nil
+	return captureRemoteGitSnapshotWithPrev(ctx, ex, trace, sid, explicit, sessionStart, prev)
 }
 
 // clearHashOnly 返回清掉 HashOnly 标记的浅克隆，供内容哈希比对。
@@ -964,7 +1064,8 @@ type snapshotWriteStats struct {
 	LegacyWriteBytes    int64
 	ProjectedWriteBytes int64
 	DedupHit            bool
-	BlobRefs int
+	BlobMode            snapshotBlobMode
+	BlobRefs            int
 	BlobBytes           int64
 	ShadowLine          string
 	Fallback            string
@@ -1077,12 +1178,25 @@ func writeLegacyGitSnapshot(dir, trace, sid string, data []byte) (string, int64,
 }
 
 func writeDedupZstdGitSnapshot(dir, trace, sid string, snap *gitSnapshot) (snapshotWriteStats, error) {
-	stats := snapshotWriteStats{Mode: snapshotStoreOn}
+	stats := snapshotWriteStats{Mode: snapshotStoreOn, BlobMode: snapshotBlobModeEffective()}
 	payload, ref, err := canonicalSnapshotPayload(snap)
 	if err != nil {
 		return stats, err
 	}
 	stats.RawBytes = int64(len(payload))
+	if snapshotBlobModeEffective() == snapshotBlobOn {
+		extracted, refs, blobBytes, xerr := extractSnapshotPayloadBlobs(dir, payload)
+		if xerr != nil {
+			return stats, xerr
+		}
+		if refs > 0 {
+			payload = extracted
+			sum := sha256.Sum256(payload)
+			ref = hex.EncodeToString(sum[:])
+			stats.BlobRefs = refs
+			stats.BlobBytes = blobBytes
+		}
+	}
 	histDir := filepath.Join(dir, sessionSnapshotHistoryKey(trace, sid))
 	objPath := snapshotGlobalObjectPath(dir, ref)
 	latest := filepath.Join(dir, snapshotFileKey(trace, sid)+".json")
@@ -1138,7 +1252,7 @@ func writeDedupZstdGitSnapshot(dir, trace, sid string, snap *gitSnapshot) (snaps
 }
 
 func shadowSnapshotStats(dir, trace, sid string, snap *gitSnapshot, legacyBytes int64) snapshotWriteStats {
-	stats := snapshotWriteStats{Mode: snapshotStoreShadow, LegacyWriteBytes: legacyBytes}
+	stats := snapshotWriteStats{Mode: snapshotStoreShadow, BlobMode: snapshotBlobModeEffective(), LegacyWriteBytes: legacyBytes}
 	payload, ref, err := canonicalSnapshotPayload(snap)
 	if err != nil {
 		return stats
@@ -1299,7 +1413,7 @@ func snapshotDedupZstdCanaryCheck() snapshotCanaryReport {
 // 最新文件兼容路径；同时按会话 sid 保留最近 N 份带时间戳历史。
 // 默认（off）行为与旧实现一致；v3 去重/zstd 仅在显式开启时生效。
 func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
-	stats := snapshotWriteStats{Mode: snapshotStoreModeFromEnv(os.Getenv)}
+	stats := snapshotWriteStats{Mode: snapshotStoreModeFromEnv(os.Getenv), BlobMode: snapshotBlobModeEffective()}
 	if snap == nil {
 		return stats
 	}
@@ -1321,12 +1435,40 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		return stats
 	}
 	stats.RawBytes = int64(len(data))
+	blobMode := snapshotBlobModeEffective()
+	// blob=on 且非 dedup-on 路径：legacy 落盘数据先抽大字段为 $blob 引用
+	// （dedup-on 在 writeDedupZstdGitSnapshot 内抽 canonical payload）。
+	// 抽取失败回退内联并记 Fallback，绝不丢快照。
+	var blobRefs int
+	var blobBytes int64
+	var blobErr error
+	if blobMode == snapshotBlobOn && stats.Mode != snapshotStoreOn {
+		var extracted []byte
+		extracted, blobRefs, blobBytes, blobErr = extractSnapshotPayloadBlobs(dir, data)
+		if blobErr == nil && blobRefs > 0 {
+			data = extracted
+		}
+	}
+	finish := func(res snapshotWriteStats) snapshotWriteStats {
+		if blobMode == snapshotBlobOn && res.BlobRefs == 0 && blobRefs > 0 {
+			res.BlobRefs = blobRefs
+			res.BlobBytes = blobBytes
+		}
+		if blobErr != nil && res.Fallback == "" {
+			res.Fallback = "blob extract: " + blobErr.Error()
+		}
+		if blobMode == snapshotBlobShadow {
+			applyBlobShadowObservation(snap, &res)
+		}
+		return res
+	}
 	switch stats.Mode {
 	case snapshotStoreOn:
 		res, werr := writeDedupZstdGitSnapshot(dir, trace, sid, snap)
 		if werr == nil {
-			return res
+			return finish(res)
 		}
+		// dedup/blob 失败回退 legacy 内联（data 未抽取，读端双兼容）。
 		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, data)
 		res.Mode = snapshotStoreOn
 		res.Fallback = werr.Error()
@@ -1334,17 +1476,17 @@ func writeGitSnapshot(trace, sid string, snap *gitSnapshot) snapshotWriteStats {
 		if lerr != nil {
 			res.Fallback += "; legacy:" + lerr.Error()
 		}
-		return res
+		return finish(res)
 	case snapshotStoreShadow:
 		_, written, lerr := writeLegacyGitSnapshot(dir, trace, sid, data)
 		if lerr != nil {
 			stats.Fallback = lerr.Error()
-			return stats
+			return finish(stats)
 		}
-		return shadowSnapshotStats(dir, trace, sid, snap, written)
+		return finish(shadowSnapshotStats(dir, trace, sid, snap, written))
 	default:
 		_, _, _ = writeLegacyGitSnapshot(dir, trace, sid, data)
-		return stats
+		return finish(stats)
 	}
 }
 
@@ -1416,6 +1558,13 @@ func latestControlPlaneSnapshot(trace, sid string) (*gitSnapshot, string) {
 			}
 			plain = decoded
 		}
+		if expanded, xerr := expandSnapshotPayloadBlobs(dir, plain); xerr == nil {
+			plain = expanded
+		} else {
+			// $blob 引用无法展开（CAS 缺失）：跳过该候选，绝不把 marker
+			// 当内容返回；旧内联无 marker 时 expand 原样通过。
+			continue
+		}
 		var snap gitSnapshot
 		if json.Unmarshal(plain, &snap) != nil {
 			continue
@@ -1453,7 +1602,7 @@ func snapshotsEqual(a, b *gitSnapshot) bool {
 		a.UntrackedTruncated == b.UntrackedTruncated &&
 		reflect.DeepEqual(a.Untracked, b.Untracked) &&
 		reflect.DeepEqual(a.UntrackedContents, b.UntrackedContents) &&
-		reflect.DeepEqual(a.Repos, b.Repos) &&
+		reflect.DeepEqual(clearHashOnly(a).Repos, clearHashOnly(b).Repos) &&
 		reflect.DeepEqual(a.Skipped, b.Skipped) &&
 		reflect.DeepEqual(a.Dirs, b.Dirs)
 }

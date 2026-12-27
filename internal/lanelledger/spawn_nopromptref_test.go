@@ -132,7 +132,7 @@ func TestSpawnRequeueNoPromptRefBlockedVisible(t *testing.T) {
 	var promptRef, state string
 	if err := l.store.SQL().QueryRowContext(ctx,
 		`SELECT COALESCE(prompt_ref,''), state FROM lane_queue WHERE dispatch_id=?`,
-		"spawn-cancelled-requeue:lane-noref-terminal").Scan(&promptRef, &state); err != nil {
+		"spawn-cancelled-requeue:lane-noref-terminal:g1").Scan(&promptRef, &state); err != nil {
 		t.Fatalf("recovery successor ticket: %v", err)
 	}
 	if promptRef != "tasks/recovered.md" || state != "queued" {

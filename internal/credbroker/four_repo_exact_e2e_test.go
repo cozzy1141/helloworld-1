@@ -3,7 +3,6 @@ package credbroker
 import (
 	"bytes"
 	"context"
-	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -70,14 +69,7 @@ func TestExactRepoFourRepoLeaseReadWriteE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustGit(tmp, "init", "--bare", "-q", barePath)
-		for _, kv := range [][2]string{
-			{"http.receivepack", "true"},
-			{"uploadpack.allowFilter", "true"},
-			{"uploadpack.allowAnySHA1InWant", "true"},
-			{"gc.auto", "0"},
-		} {
-			mustGit(barePath, "config", kv[0], kv[1])
-		}
+		// Server-side config via upstreamGit caller config (see gitrelay_test.go).
 		seed := filepath.Join(tmp, "seed-"+name)
 		mustGit(tmp, "clone", "-q", barePath, seed)
 		if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte(name+"\n"), 0o644); err != nil {
@@ -90,17 +82,7 @@ func TestExactRepoFourRepoLeaseReadWriteE2E(t *testing.T) {
 		bare[repo] = barePath
 	}
 
-	upstream := httptest.NewServer(&cgi.Handler{
-		Path: gitBin,
-		Args: []string{"http-backend"},
-		Root: root,
-		Env: []string{
-			"GIT_PROJECT_ROOT=" + root,
-			"GIT_HTTP_EXPORT_ALL=1",
-			"GIT_CONFIG_NOSYSTEM=1",
-			"HOME=" + home,
-		},
-	})
+	upstream := httptest.NewServer(newUpstreamGit().handler(gitBin, root, home))
 	t.Cleanup(upstream.Close)
 
 	const upstreamSecret = "four-repo-upstream-secret-0123456789"

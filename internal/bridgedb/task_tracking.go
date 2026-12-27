@@ -403,10 +403,14 @@ func escapeTaskLike(s string) string {
 }
 
 func (s *Store) ListTaskEvents(ctx context.Context, taskID string, limit int) ([]TaskEvent, error) {
-	q := `SELECT event_id, task_id, kind, from_state, to_state, source, reason, payload_json, created_at FROM task_events`
+	// transition_rejected_sample rows are shadow diagnostics capped in
+	// task_events for attribution (see recordRejectionSample); they are not
+	// task state history and must not pollute the event list. Direct SQL
+	// consumers (sample collector) still see them.
+	q := `SELECT event_id, task_id, kind, from_state, to_state, source, reason, payload_json, created_at FROM task_events WHERE kind != 'transition_rejected_sample'`
 	var args []any
 	if strings.TrimSpace(taskID) != "" {
-		q += ` WHERE task_id = ?`
+		q += ` AND task_id = ?`
 		args = append(args, strings.TrimSpace(taskID))
 	}
 	q += ` ORDER BY event_id ASC`

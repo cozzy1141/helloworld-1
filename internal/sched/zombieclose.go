@@ -11,9 +11,11 @@ package sched
 // （status="cancelled"），不直接改 SQLite。为避免误杀活会话，必须同时满足：
 //   1. conversation.status == "in_progress"；
 //   2. updated_at 已停长 >= StalledMinAge；
-//   3. 转录文件存在且 mtime 也已停长 >= StalledMinAge；
+//   3. 转录文件存在（明文 .jsonl 优先，缺失时回退已结算归档 .jsonl.gz）
+//      且 mtime 也已停长 >= StalledMinAge；
 //   4. 间隔 SampleWindow 的两次 stat 中，文件大小与 mtime 完全不变
-//      （"双快照未增长"；增长即跳过）；
+//      （"双快照未增长"；增长即跳过），且复核期间 updated_at 不推进、
+//      转录不再增长（收口前终 stat）；
 //   5. acp_list_connections 中没有任何连接绑定到该 conversation（无活连接）。
 //
 // 任一信息读不到（API 错误、转录缺失/不可读、时间缺失）一律 fail-closed 跳过，
@@ -78,6 +80,7 @@ type ZombieCloseAction struct {
 	TranscriptBytes int64  `json:"transcript_bytes,omitempty"`
 	Reason          string `json:"reason,omitempty"`
 	Result          string `json:"result"`
+	NextStep        string `json:"next_step,omitempty"`
 }
 
 // ZombieCloseReport 是一次收口的完整报告；CLI 直接把它序列化为审计行。
@@ -250,6 +253,7 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 			rep.SkippedGrowing++
 			act.Result = "skipped_growing"
 			act.Reason = "transcript grew between two snapshots"
+			act.NextStep = "keep: transcript growing, keep session"
 			rep.Actions = append(rep.Actions, act)
 			continue
 		}
@@ -264,9 +268,13 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 			continue
 		}
 		stillInProgress := false
+		updatedAtChanged := false
 		for _, nc := range nowConvs {
 			if nc.ID == c.ID && strings.TrimSpace(nc.Status) == "in_progress" {
 				stillInProgress = true
+				// 采样窗内 updated_at 推进 = DB 侧仍有活动，即使转录未增长
+				// 也禁止收口（活 session 保护）。
+				updatedAtChanged = !nc.UpdatedAt.Equal(c.UpdatedAt)
 				break
 			}
 		}
@@ -274,6 +282,12 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 			rep.SkippedNotInProgress++
 			act.Result = "skipped_not_in_progress"
 			act.Reason = "status changed during sample window"
+			rep.Actions = append(rep.Actions, act)
+			continue
+		}
+		if updatedAtChanged {
+			act.Result = "skipped_changed"
+			act.Reason = "conversation updated_at advanced during sample window"
 			rep.Actions = append(rep.Actions, act)
 			continue
 		}
@@ -293,11 +307,33 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 			continue
 		}
 
+		// 复核 API 调用本身耗时，期间转录可能增长（TOCTOU）：收口前
+		// 再 stat 一次并与首快照比对，增长/消失一律 fail-closed 跳过。
+		st3, err := os.Stat(tpath)
+		if err != nil || !st3.Mode().IsRegular() {
+			rep.Warnings = append(rep.Warnings, fmt.Sprintf("conversation %d: transcript disappeared during recheck: %v", c.ID, err))
+			rep.SkippedMissingFile++
+			act.Result = "skipped_missing_transcript"
+			act.Reason = "transcript disappeared during recheck"
+			rep.Actions = append(rep.Actions, act)
+			continue
+		}
+		act.TranscriptBytes = st3.Size()
+		if st3.Size() != st1.Size() || !st3.ModTime().Equal(st1.ModTime()) {
+			rep.SkippedGrowing++
+			act.Result = "skipped_growing"
+			act.Reason = "transcript grew during recheck"
+			act.NextStep = "keep: transcript growing, keep session"
+			rep.Actions = append(rep.Actions, act)
+			continue
+		}
+
 		if cfg.DryRun {
 			planned++
 			rep.WouldClose++
 			act.StatusAfter = "cancelled"
 			act.Result = "dry-run"
+			act.NextStep = "successor: dispatch successor session"
 			act.Reason = "all zombie criteria met; would cancel via /api/update_conversation_status"
 			rep.Actions = append(rep.Actions, act)
 			continue
@@ -313,6 +349,7 @@ func CloseZombieSessions(ctx context.Context, cfg ZombieCloseConfig) (ZombieClos
 		planned++
 		act.StatusAfter = "cancelled"
 		act.Result = "cancelled"
+		act.NextStep = "successor: dispatch successor session"
 		act.Reason = "zombie: stalled + transcript non-growing + no live connection"
 		rep.Closed++
 
@@ -364,6 +401,9 @@ func zombieLiveConversations(ctx context.Context, api ZombieConversationAPI) (ma
 // 查找转录。custom agent 的 registry id 就是 wire 去掉 custom: 前缀；内置 agent
 // 用 codeg-history 的 registry 映射。首选路径不存在时，再在 root 下扫一层目录
 // 找同名文件（覆盖历史/版本差异），不做递归全盘扫描。
+// 明文 .jsonl 全部目录优先于归档 .jsonl.gz：保留治理压缩后的 gz 是已结算
+// 转录，明文缺失时回退 gz 仍可收口；但任一目录有明文（可能仍在写）时
+// 不得用旧归档遮蔽它。
 func zombieTranscriptPath(root, agentType, externalID string) string {
 	root = strings.TrimSpace(root)
 	externalID = strings.TrimSpace(externalID)
@@ -373,26 +413,27 @@ func zombieTranscriptPath(root, agentType, externalID string) string {
 	if externalID != filepath.Base(externalID) || strings.ContainsAny(externalID, `/\`) || externalID == "." || externalID == ".." {
 		return ""
 	}
-	filename := externalID + ".jsonl"
-	if dir := zombieAgentRegistryID(agentType); dir != "" {
-		if dir == filepath.Base(dir) && dir != "." && dir != ".." {
-			p := filepath.Join(root, dir, filename)
+	for _, filename := range []string{externalID + ".jsonl", externalID + ".jsonl.gz"} {
+		if dir := zombieAgentRegistryID(agentType); dir != "" {
+			if dir == filepath.Base(dir) && dir != "." && dir != ".." {
+				p := filepath.Join(root, dir, filename)
+				if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+					return p
+				}
+			}
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return ""
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			p := filepath.Join(root, e.Name(), filename)
 			if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
 				return p
 			}
-		}
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return ""
-	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		p := filepath.Join(root, e.Name(), filename)
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
-			return p
 		}
 	}
 	return ""

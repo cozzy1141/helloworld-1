@@ -518,7 +518,17 @@ func TestSmokeSessionGitSnapshotAndRestore(t *testing.T) {
 	defer os.RemoveAll(src)
 	initSnapshotRepo(t, src)
 	head := runGitT(t, src, "rev-parse", "HEAD")
-	cleanClone := filepath.Join(root, "clean-clone")
+	// cleanClone must live on the same filesystem as src (/tmp): the fixture
+	// later os.Rename's it into src's place, and t.TempDir may be another
+	// device (GOTMPDIR in workspace) -> invalid cross-device link. The
+	// rename is test-fixture setup, not production restore (which writes
+	// via PutFile/preserveGitWork and never renames directories).
+	cleanParent, err := os.MkdirTemp("/tmp", "lane-clean-clone-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(cleanParent)
+	cleanClone := filepath.Join(cleanParent, "clean-clone")
 	runGitT(t, root, "clone", "-q", src, cleanClone)
 
 	writeTestFile(t, filepath.Join(src, "a.txt"), "base\nsmoke-wip\n")

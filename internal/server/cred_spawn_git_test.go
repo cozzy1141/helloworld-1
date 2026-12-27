@@ -22,8 +22,14 @@ import (
 )
 
 // --get-url exercises Git's ordinary config lookup without a network request.
+// When no selector is set, pin GIT_CONFIG_GLOBAL to $HOME/.gitconfig (the
+// file the gate repaired) so an ambient host global config injected by a
+// git wrapper/XDG cannot replace the child HOME config; explicit and
+// passthrough selectors are left untouched.
 const gitExpansionScript = `set -e
 export GIT_CONFIG_NOSYSTEM=1
+export GIT_CONFIG_COUNT=0 GIT_CONFIG_PARAMETERS=
+if [ -z "${GIT_CONFIG_GLOBAL:-}" ]; then export GIT_CONFIG_GLOBAL="$HOME/.gitconfig"; fi
 git ls-remote --get-url https://github.com/org/repo.git
 git ls-remote --get-url git@cnb.cool:org/repo.git`
 
