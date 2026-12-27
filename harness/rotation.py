@@ -269,6 +269,12 @@ _BOOTSTRAP_NO_KERNEL_MARKERS = (
     "git_staging_unavailable",
 )
 _BOOTSTRAP_STAGING_MARKERS = (
+    # 2026-12-27: scope degrade 新镜像后 staging 段错误文本变为
+    # "[colab-exec] Requesting runtime..." 后无后续，旧标记全不命中落 other；
+    # 运行时分配/暂存未完成同属 staging 段，映射回 staging_failed。
+    "requesting runtime",
+    "runtime allocation",
+    "runtime request",
     "git staging",
     "git_staging",
     "gitcred",
@@ -406,6 +412,13 @@ class Usage:
     hours_24h: float = 0.0
     hours_7d: float = 0.0
     starts_24h: int = 0
+    #: 24h 滑动窗内每次 start 的时间戳（epoch 秒，升序；len == starts_24h）。
+    #: 只暴露计数时 starts 打顶后何时回落只能判 UNKNOWN，故与计数同源暴露；
+    #: 打顶回落到 cap 以下的时刻 = starts_timestamps_24h[len-cap] + 86400。
+    starts_timestamps_24h: tuple[float, ...] = ()
+    #: starts_24h 下一次回落时刻 = 最老时间戳 + 86400；无 start 时 None
+    #: （缺失不填 0，0 会被误读成已重置）。
+    starts_next_reset_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1622,6 +1635,10 @@ def pick_account(
                 "hours_24h": acc.usage.hours_24h,
                 "hours_7d": acc.usage.hours_7d,
                 "starts_24h": acc.usage.starts_24h,
+                # starts 时间戳 + 下一次回落时刻：打顶账号何时恢复可判，
+                # 不再只剩计数判 UNKNOWN（与 usage 快照同源）。
+                "starts_timestamps_24h": list(acc.usage.starts_timestamps_24h),
+                "starts_next_reset_at": acc.usage.starts_next_reset_at,
                 "tier": acc.tier,
                 # 小样本观测：样本数 + 探针级标记，供档位门控排障
                 # （线上要能一眼看出“这个 T4 是不是没样本被钉死的”）。
@@ -2900,7 +2917,14 @@ class UsageLedger:
         # 边界小时按重叠比例分摊；只取整桶会让 24h/7d 预算最多多算一小时。
         h24 = self._window_seconds(cutoff24, now) / 3600.0
         h7 = self._window_seconds(cutoff7, now) / 3600.0
-        return Usage(hours_24h=h24, hours_7d=h7, starts_24h=len(self.starts))
+        starts = tuple(sorted(self.starts))
+        return Usage(
+            hours_24h=h24,
+            hours_7d=h7,
+            starts_24h=len(starts),
+            starts_timestamps_24h=starts,
+            starts_next_reset_at=starts[0] + 86400.0 if starts else None,
+        )
 
     def _window_seconds(self, start: float, end: float) -> float:
         total = 0.0
