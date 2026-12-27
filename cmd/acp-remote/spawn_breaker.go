@@ -14,6 +14,7 @@ import (
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/fslock"
 	"github.com/stickland1101/bridge/internal/preflight"
+	"github.com/stickland1101/bridge/internal/sessionclient"
 )
 
 // spawnBreakerTTL is the short breaker for backend-local transient spawn
@@ -197,7 +198,10 @@ func deterministicSpawnBreakerCode(code string) bool {
 	case "checkout_not_ready", "agent_probe_failed", "mcp_tunnel_failed":
 		return true
 	}
-	return false
+	// Generic pre-session steps (config/cred/capability/env) opened by
+	// handleGenericStepFailure are deterministic candidate defects too:
+	// re-selection must filter them, not re-probe the poison candidate.
+	return genericStepCode(code)
 }
 
 // handleMCPTunnelFailure is the single failure path for MCP tunnel prepare
@@ -636,4 +640,39 @@ func poisonCandidateSkip(targets []preflight.Target, i int, now time.Time) (bool
 			name, time.Unix(e.UntilUnix, 0).UTC().Format(time.RFC3339), e.Failures, e.Reason)
 	}
 	return false, ""
+}
+
+// sessionTerminalBreakerCode classifies a session that ended with no
+// progress and no output as backend poison. Migratable sessions, clean
+// exits, and sessions that produced output (init seen) are never poison:
+// a with-output nonzero exit is a task failure, not backend toxicity.
+func sessionTerminalBreakerCode(res sessionclient.Result, coldStart, initSeen bool) string {
+	if res.Migratable || initSeen || res.Code == 0 {
+		return ""
+	}
+	if coldStart {
+		return "coldstart_no_progress"
+	}
+	if res.NeverConnected {
+		return "session_no_progress"
+	}
+	if res.Exited && res.Fallback {
+		return "session_exit_no_progress"
+	}
+	return ""
+}
+
+// markSessionTerminalBreaker opens the spawn breaker for a no-progress
+// terminal session so poisonCandidateSkip skips the backend next round.
+func markSessionTerminalBreaker(target preflight.Target, res sessionclient.Result, coldStart, initSeen bool) bool {
+	code := sessionTerminalBreakerCode(res, coldStart, initSeen)
+	if code == "" {
+		return false
+	}
+	reason := strings.TrimSpace(res.Reason)
+	if reason == "" {
+		reason = code
+	}
+	_, err := markSpawnBreaker(target, code, errors.New(reason))
+	return err == nil
 }

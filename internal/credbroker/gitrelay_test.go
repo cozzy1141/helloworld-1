@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -148,6 +150,101 @@ func TestTokenFromRequest(t *testing.T) {
 // end-to-end: real git client, real git http-backend upstream, relay in between
 // ---------------------------------------------------------------------------
 
+// upstreamGit is the fixture's git http-backend upstream. Its server-side
+// config (http.receivepack, uploadpack.*) is passed to http-backend through
+// GIT_CONFIG_* environment entries -- caller-supplied config -- instead of
+// the bare repo's own config file. Repo-local config is not a reliable
+// channel for it: hardened git wrappers strip non-allowlisted repo-local
+// keys (http.receivepack and uploadpack.* among them) before git runs, which
+// silently disables receive-pack and partial-clone filters and turns every
+// push/partial-clone E2E red with "Service not enabled: 'receive-pack'".
+// Caller config is the channel such wrappers explicitly leave to the caller,
+// and plain git honours it identically, so the fixture behaves the same in
+// both worlds. Tests that need a different upstream posture (strict
+// upload-pack, advertised push options) mutate it via set, never via
+// `git config` on the bare repo.
+type upstreamGit struct {
+	mu               sync.Mutex
+	cfg              [][2]string
+	afterReceivePack func()
+}
+
+func newUpstreamGit() *upstreamGit {
+	return &upstreamGit{cfg: [][2]string{
+		{"http.receivepack", "true"},
+		{"uploadpack.allowFilter", "true"},
+		{"uploadpack.allowAnySHA1InWant", "true"},
+		{"gc.auto", "0"},
+	}}
+}
+
+// set replaces (or adds) one server-side config key for subsequent requests.
+func (u *upstreamGit) set(key, value string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for i, kv := range u.cfg {
+		if kv[0] == key {
+			u.cfg[i][1] = value
+			return
+		}
+	}
+	u.cfg = append(u.cfg, [2]string{key, value})
+}
+
+// onAfterReceivePack registers fn to run after a receive-pack POST has been
+// applied upstream but before its response reaches the client. It simulates
+// a post-receive hook racing the broker's post-push verification without
+// installing a real hook in the bare repo (hardened git wrappers quarantine
+// repo hooks and force core.hooksPath=/dev/null, so a fixture hook would
+// silently never run there).
+func (u *upstreamGit) onAfterReceivePack(fn func()) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.afterReceivePack = fn
+}
+
+func (u *upstreamGit) handler(gitBin, root, home string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u.mu.Lock()
+		cfg := append([][2]string{}, u.cfg...)
+		after := u.afterReceivePack
+		u.mu.Unlock()
+		env := []string{
+			"GIT_PROJECT_ROOT=" + root,
+			"GIT_HTTP_EXPORT_ALL=1",
+			"GIT_CONFIG_NOSYSTEM=1",
+			"HOME=" + home,
+			fmt.Sprintf("GIT_CONFIG_COUNT=%d", len(cfg)),
+		}
+		for i, kv := range cfg {
+			env = append(env,
+				fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", i, kv[0]),
+				fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", i, kv[1]))
+		}
+		h := &cgi.Handler{Path: gitBin, Args: []string{"http-backend"}, Root: root, Env: env}
+		if after == nil || r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/git-receive-pack") {
+			h.ServeHTTP(w, r)
+			return
+		}
+		// Buffer the response so the race lands before the client (and the
+		// broker's post-push read) can observe the push result.
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		after()
+		for k, vs := range rec.Header() {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		code := rec.Code
+		if code == 0 {
+			code = http.StatusOK
+		}
+		w.WriteHeader(code)
+		_, _ = w.Write(rec.Body.Bytes())
+	})
+}
+
 type e2e struct {
 	t       *testing.T
 	gitBin  string
@@ -155,6 +252,7 @@ type e2e struct {
 	bare    string
 	relay   *httptest.Server
 	upstrm  *httptest.Server
+	upGit   *upstreamGit
 	store   *Store
 	server  *Server
 	audit   *AuditLog
@@ -239,14 +337,9 @@ func newE2E(t *testing.T, grants []Grant) *e2e {
 	_ = os.MkdirAll(filepath.Join(tmp, "home"), 0o755)
 
 	e.mustRun("", "init", "--bare", "-q", e.bare)
-	for _, kv := range [][2]string{
-		{"http.receivepack", "true"},
-		{"uploadpack.allowFilter", "true"},
-		{"uploadpack.allowAnySHA1InWant", "true"},
-		{"gc.auto", "0"},
-	} {
-		e.mustRun(e.bare, "config", kv[0], kv[1])
-	}
+	// Server-side config goes through upstreamGit's caller config, not the
+	// bare repo's config file (see upstreamGit).
+	e.upGit = newUpstreamGit()
 	// Seed the repository through the filesystem, never through the relay:
 	// the relay is not supposed to be able to create integration branches.
 	seed := filepath.Join(tmp, "seed")
@@ -261,18 +354,7 @@ func newE2E(t *testing.T, grants []Grant) *e2e {
 	// branch the fixture actually seeds so clones check out.
 	e.mustRun(e.bare, "symbolic-ref", "HEAD", "refs/heads/main")
 
-	h := &cgi.Handler{
-		Path: gitBin,
-		Args: []string{"http-backend"},
-		Root: e.root,
-		Env: []string{
-			"GIT_PROJECT_ROOT=" + e.root,
-			"GIT_HTTP_EXPORT_ALL=1",
-			"GIT_CONFIG_NOSYSTEM=1",
-			"HOME=" + filepath.Join(tmp, "home"),
-		},
-	}
-	e.upstrm = httptest.NewServer(h)
+	e.upstrm = httptest.NewServer(e.upGit.handler(gitBin, e.root, filepath.Join(tmp, "home")))
 	t.Cleanup(e.upstrm.Close)
 
 	const upstreamSecret = "upstream-secret-value-1234567890"
@@ -313,6 +395,14 @@ func newE2E(t *testing.T, grants []Grant) *e2e {
 	e.url = e.relay.URL + "/v1/git/git%2Ftest/owner/demo.git"
 	return e
 }
+
+// setUpstreamConfig changes one server-side upstream config key for
+// subsequent requests (see upstreamGit).
+func (e *e2e) setUpstreamConfig(key, value string) { e.upGit.set(key, value) }
+
+// onAfterReceivePack registers a post-receive race simulation (see
+// upstreamGit.onAfterReceivePack).
+func (e *e2e) onAfterReceivePack(fn func()) { e.upGit.onAfterReceivePack(fn) }
 
 func defaultE2EGrants() []Grant {
 	return []Grant{{

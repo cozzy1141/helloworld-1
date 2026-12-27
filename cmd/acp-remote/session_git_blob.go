@@ -21,9 +21,61 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/stickland1101/bridge/internal/blobcas"
 )
+
+// blobCASOnce/blobCASInst: BRIDGE_BLOB_CAS 接线单例占位（test 重置用）。
+// 写/读路径按次解析 env+root（不缓存 store），env 翻转/回滚即时生效、
+// 跨 test 不串 root；单例变量保留兼容既有重置点。
+var (
+	blobCASOnce sync.Once
+	blobCASInst any
+)
+
+// snapshotBlobModeEffective 合并两道既有门：session-git 专属
+// BRIDGE_SESSION_GIT_BLOB_CAS 与全局 BRIDGE_BLOB_CAS（blobcaswire 四
+// 消费者之一即 session-git）。任一 on => on，否则任一 shadow => shadow，
+// 默认/未知值 off。shadow 永不改字节、不写 CAS。
+func snapshotBlobModeEffective() snapshotBlobMode {
+	a := snapshotBlobModeFromEnv(os.Getenv)
+	b := snapshotBlobOff
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BRIDGE_BLOB_CAS"))) {
+	case "shadow", "compare", "measure", "count":
+		b = snapshotBlobShadow
+	case "on", "1", "true", "yes", "enable", "enabled":
+		b = snapshotBlobOn
+	}
+	if a == snapshotBlobOn || b == snapshotBlobOn {
+		return snapshotBlobOn
+	}
+	if a == snapshotBlobShadow || b == snapshotBlobShadow {
+		return snapshotBlobShadow
+	}
+	return snapshotBlobOff
+}
+
+// snapshotBlobRoots 候选 CAS 根（去重、保序）：显式 BRIDGE_BLOB_CAS_ROOT
+// 优先，其次 session-git 根下 blob-cas。写用首选根；读逐根试 Expand，
+// flag/root 回滚后已抽快照仍可读。
+func snapshotBlobRoots(dir string) []string {
+	var roots []string
+	if r := strings.TrimSpace(os.Getenv("BRIDGE_BLOB_CAS_ROOT")); r != "" {
+		roots = append(roots, r)
+	}
+	def := snapshotBlobStoreRoot(dir)
+	found := false
+	for _, r := range roots {
+		if r == def {
+			found = true
+		}
+	}
+	if !found {
+		roots = append(roots, def)
+	}
+	return roots
+}
 
 type snapshotBlobMode int
 
@@ -96,11 +148,15 @@ func countExtractableBlobs(payload []byte) (refs int, total int64) {
 // extractSnapshotPayloadBlobs 把 payload 大字段抽进全局 CAS，返回
 // 只含 $blob 引用的 payload 与抽取账。无大字段时原样返回。
 func extractSnapshotPayloadBlobs(dir string, payload []byte) ([]byte, int, int64, error) {
+	return extractSnapshotPayloadBlobsRoot(snapshotBlobRoots(dir)[0], payload)
+}
+
+func extractSnapshotPayloadBlobsRoot(root string, payload []byte) ([]byte, int, int64, error) {
 	refs, total := countExtractableBlobs(payload)
 	if refs == 0 {
 		return payload, 0, 0, nil
 	}
-	store, err := blobcas.Open(snapshotBlobStoreRoot(dir))
+	store, err := blobcas.Open(root)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -117,11 +173,20 @@ func expandSnapshotPayloadBlobs(dir string, plain []byte) ([]byte, error) {
 	if !bytes.Contains(plain, []byte(`"$blob"`)) {
 		return plain, nil
 	}
-	store, err := blobcas.Open(snapshotBlobStoreRoot(dir))
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for _, root := range snapshotBlobRoots(dir) {
+		store, err := blobcas.Open(root)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		out, err := blobcas.ExpandLine(plain, store)
+		if err == nil {
+			return out, nil
+		}
+		lastErr = err
 	}
-	return blobcas.ExpandLine(plain, store)
+	return nil, lastErr
 }
 
 // applyBlobShadowObservation 给 shadow 模式补账行：只数可抽字段，
@@ -170,7 +235,7 @@ func snapshotBlobCanaryCheck() snapshotBlobCanaryReport {
 		add("extract_expand_roundtrip", false, err.Error())
 		return rep
 	}
-	extracted, refs, _, xerr := extractSnapshotPayloadBlobs(dir, payload)
+	extracted, refs, _, xerr := extractSnapshotPayloadBlobsRoot(snapshotBlobStoreRoot(dir), payload)
 	roundtrip := false
 	if xerr == nil && refs == 1 && bytes.Contains(extracted, []byte(`"$blob":"sha256:`)) &&
 		!bytes.Contains(extracted, []byte("canary-blob-payload")) {
@@ -181,7 +246,7 @@ func snapshotBlobCanaryCheck() snapshotBlobCanaryReport {
 	}
 	add("extract_expand_roundtrip", roundtrip, fmt.Sprintf("refs=%d err=%v", refs, xerr))
 	// one_physical_copy：同内容再抽一次，manifest 仍一份。
-	_, _, _, _ = extractSnapshotPayloadBlobs(dir, payload)
+	_, _, _, _ = extractSnapshotPayloadBlobsRoot(snapshotBlobStoreRoot(dir), payload)
 	manifests := 0
 	_ = filepath.Walk(snapshotBlobStoreRoot(dir), func(p string, info os.FileInfo, err error) error {
 		if err == nil && !info.IsDir() && strings.HasSuffix(p, ".json") {

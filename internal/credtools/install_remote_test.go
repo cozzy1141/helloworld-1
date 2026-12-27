@@ -204,6 +204,11 @@ func TestRunInstallWithBrokerURLDoctorAllGitConfigStates(t *testing.T) {
 				"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
 				"GIT_CONFIG_NOSYSTEM=1",
 				"GIT_DIR=" + os.DevNull,
+				// Pin the selector to the persisted file so an ambient
+				// host global config cannot replace HOME/.gitconfig.
+				"GIT_CONFIG_GLOBAL=" + path,
+				"GIT_CONFIG_COUNT=0",
+				"GIT_CONFIG_PARAMETERS=",
 			}
 			for _, v := range os.Environ() {
 				k, _, _ := strings.Cut(strings.ToUpper(v), "=")
@@ -305,6 +310,11 @@ func TestRunInstallWithoutBrokerURLInstallsDefaultRewrite(t *testing.T) {
 				"XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
 				"GIT_CONFIG_NOSYSTEM=1",
 				"GIT_DIR=" + os.DevNull,
+				// Pin the selector to the persisted file so an ambient
+				// host global config cannot replace HOME/.gitconfig.
+				"GIT_CONFIG_GLOBAL=" + path,
+				"GIT_CONFIG_COUNT=0",
+				"GIT_CONFIG_PARAMETERS=",
 			}
 			for _, v := range os.Environ() {
 				k, _, _ := strings.Cut(strings.ToUpper(v), "=")

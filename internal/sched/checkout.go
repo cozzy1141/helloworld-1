@@ -37,6 +37,9 @@ type CheckoutProbe struct {
 	// 目录”（可 repair clone）与“仅元数据目录”（物理非空，clone
 	// 脚本会拒绝，本轮保留 allow_empty 现状、不进 repair）。
 	HasPhysicalEntries bool
+	// Symlink 表示目标本身是符号链接：拒绝跟随（clone repair 同样拒绝），
+	// 不能把链接指向的空目录当空工作区放行。
+	Symlink bool
 	// Detail 是探测过程中的诊断信息（脚本错误、git 输出等），只用于日志。
 	Detail string
 	// ProbeIndeterminate 表示探测本身未能完成（Exec 失败/脚本异常退出）。
@@ -60,6 +63,8 @@ func (p CheckoutProbe) NotReadyReason() string {
 		return "探测未能完成"
 	}
 	switch {
+	case p.Symlink:
+		return "工作区是符号链接（拒绝跟随，缺 .git checkout）"
 	case !p.Exists:
 		return "工作区目录不存在"
 	case !p.GitDir:
@@ -90,8 +95,16 @@ func (p CheckoutProbe) OriginIndeterminate() bool {
 }
 
 func (p CheckoutProbe) EmptyWorkspace() bool {
-	return p.Exists && !p.GitDir && !p.HasEntries &&
+	return p.Exists && !p.Symlink && !p.GitDir && !p.HasEntries &&
 		!p.HeadOK && strings.TrimSpace(p.Origin) == ""
+}
+
+// PhysicalEmptyWorkspace is an existing, physically empty non-git directory
+// (no entries at all, metadata included): a missing checkout that clone
+// repair can land into. Metadata-only dirs (HasPhysicalEntries) are not
+// physical-empty and keep the allow_empty status quo.
+func (p CheckoutProbe) PhysicalEmptyWorkspace() bool {
+	return p.EmptyWorkspace() && !p.HasPhysicalEntries
 }
 
 // ConfirmedDamageReason 只返回“已证实损坏”的原因；空工作区或缺 .git 但
@@ -99,6 +112,9 @@ func (p CheckoutProbe) EmptyWorkspace() bool {
 func (p CheckoutProbe) ConfirmedDamageReason() string {
 	if p.Ready() || p.EmptyWorkspace() {
 		return ""
+	}
+	if p.Symlink {
+		return p.NotReadyReason()
 	}
 	if p.Exists && !p.GitDir && !p.HasEntries {
 		// 没有条目证据时无法证实损坏：按空工作区处理，宁可放行不隔离。

@@ -100,10 +100,11 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		`DROP TABLE attempts`,
 		`DROP TABLE model_registry`,
 		`DELETE FROM schema_migrations WHERE name='20261224105702_b1_unified_fields'`,
-		`DROP TABLE traffic_slo_decisions`,
-		`DROP TABLE traffic_slo_state`,
-		`DROP TABLE traffic_samples`,
-		`DELETE FROM schema_migrations WHERE name='20261224111405_traffic_slo'`,
+		// NOTE (s10-stockfix 20261227): no 20261224111405_traffic_slo
+		// migration ever landed in this tree (no migration file, no
+		// reader/writer, no schema_verify requirement; the only
+		// traffic_slo references were these rollback lines), so there
+		// are no traffic_slo_* tables to drop. Removed as falsified.
 		`DROP TABLE ibx_shadow_usage`,
 		`DROP TABLE ibx_shadow_candidates`,
 		`DELETE FROM schema_migrations WHERE name='20261223170324_ibx_sched_shadow'`,
@@ -134,6 +135,7 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		`DROP TABLE changes`,
 		`DELETE FROM schema_migrations WHERE name='20261221214736_pipeline_tables'`,
 		`DROP TABLE lane_events`,
+		`DELETE FROM schema_migrations WHERE name='20261224110400_lane_events_aggregate'`,
 		`DELETE FROM schema_migrations WHERE version=13`,
 		`DROP TABLE dynconc_metrics`,
 		`DROP TABLE dynconc_ticks`,
