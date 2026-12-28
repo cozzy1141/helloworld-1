@@ -363,7 +363,7 @@
       ]
     },
     "dash-tasks": {
-      "container_hash": "21669df197a6053aa79549f89daf77b639ce204f4cbdd2494d77436e5dc67af2",
+      "container_hash": "7d9e9e24240c295ba84a2c1582142e8e6dfa62f8ab3771406117978b315c2ea6",
       "container_name": "bridge-dash-tasks",
       "default_enabled": true,
       "definition": {
@@ -375,6 +375,9 @@
         ],
         "environment": {
           "BRIDGE_CONFIG": "/home/bridge/.config/bridge/backends.json",
+          "BRIDGE_DASH_DB_READ_ENABLE": "0",
+          "BRIDGE_DASH_DB_READ_MARKER": "/tmp/dash-db-read-applied.json",
+          "BRIDGE_DASH_DB_READ_SHADOW_LEDGER": "/tmp/dash-db-read-shadow.jsonl",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
           "HOME": "/home/bridge"
         },
@@ -419,6 +422,9 @@
       "env_files": [],
       "environment_keys": [
         "BRIDGE_CONFIG",
+        "BRIDGE_DASH_DB_READ_ENABLE",
+        "BRIDGE_DASH_DB_READ_MARKER",
+        "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
         "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],

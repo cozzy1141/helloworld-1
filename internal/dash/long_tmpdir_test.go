@@ -11,13 +11,7 @@ import (
 	"testing"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
-	"github.com/stickland1101/bridge/internal/testsock"
 )
-
-func testSocketDir(t *testing.T, pattern string) string {
-	t.Helper()
-	return testsock.Dir(t, pattern)
-}
 
 // TestObserverLongTMPDIR pins the sun_path limit for the passive observer's
 // state owner socket: the socket root must stay short even when $TMPDIR is
