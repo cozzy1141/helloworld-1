@@ -16,6 +16,25 @@ var pushKinds = map[string]bool{
 	KindDecision: true, KindAuthorization: true, KindStuck: true,
 }
 
+// externalBlocked is the closed set of actions trust=external may never
+// perform (R12 injection line).
+var externalBlocked = map[string]bool{
+	"create_task": true, "dispatch": true, "credential": true,
+}
+
+func stringSet(items []string) map[string]bool {
+	set := make(map[string]bool, len(items))
+	for _, it := range items {
+		set[it] = true
+	}
+	return set
+}
+
+// stuckEvent builds a p0 stuck event (the only priority this machine emits).
+func stuckEvent(sessionID, detail string) Event {
+	return Event{Kind: KindStuck, Priority: "p0", SessionID: sessionID, Detail: detail}
+}
+
 const (
 	KindDecision      = "decision"
 	KindAuthorization = "authorization"
@@ -132,10 +151,7 @@ func (m *Machine) AckSteer(id, turnID, stoppedStep string, discarded []string) (
 	if !ok {
 		return Receipt{}, ErrUnknownSession
 	}
-	declared := map[string]bool{}
-	for _, d := range discarded {
-		declared[d] = true
-	}
+	declared := stringSet(discarded)
 	for _, inv := range s.invalidates {
 		if !declared[inv] {
 			return Receipt{}, ErrDiscardUndeclared
@@ -153,19 +169,23 @@ func (m *Machine) AckSteer(id, turnID, stoppedStep string, discarded []string) (
 
 // CheckTimeouts marks ack-overdue sessions suspect-frozen and emits p0
 // stuck events; it never assumes the session turned (R6).
-func (m *Machine) CheckTimeouts() []Event {
-	var evs []Event
+// sortedSessionIDs gives deterministic iteration over sessions.
+func (m *Machine) sortedSessionIDs() []string {
 	ids := make([]string, 0, len(m.sessions))
 	for id := range m.sessions {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids) // deterministic event order
-	for _, id := range ids {
+	sort.Strings(ids)
+	return ids
+}
+
+func (m *Machine) CheckTimeouts() []Event {
+	var evs []Event
+	for _, id := range m.sortedSessionIDs() {
 		s := m.sessions[id]
 		if s.PendingSteer && !s.SuspectFrozen && m.now().Sub(s.steerAt) > m.ackTimeout {
 			s.SuspectFrozen = true
-			ev := Event{Kind: KindStuck, Priority: "p0", SessionID: s.ID,
-				Detail: "steer ack timeout: suspect frozen"}
+			ev := stuckEvent(s.ID, "steer ack timeout: suspect frozen")
 			evs = append(evs, ev)
 			m.Emit(ev)
 		}
@@ -229,7 +249,7 @@ func (m *Machine) CheckProjection(logHash, projHash string) *Event {
 	if logHash == projHash {
 		return nil
 	}
-	ev := Event{Kind: KindStuck, Priority: "p0", Detail: "projection diff"}
+	ev := stuckEvent("", "projection diff")
 	m.Emit(ev)
 	return &ev
 }
@@ -263,11 +283,8 @@ func (m *Machine) Tasks() []string { return append([]string(nil), m.tasks...) }
 
 // AttemptAction enforces the external-trust injection line (R12).
 func (m *Machine) AttemptAction(trust, action string) error {
-	if trust == "external" {
-		switch action {
-		case "create_task", "dispatch", "credential":
-			return ErrExternalTrust
-		}
+	if trust == "external" && externalBlocked[action] {
+		return ErrExternalTrust
 	}
 	return nil
 }
