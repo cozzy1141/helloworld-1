@@ -18,5 +18,20 @@ class RunTimeout(unittest.TestCase):
             r = gg.run("echo hi", timeout=10, stage="build")
         self.assertEqual(r["rc"], 0); self.assertIn("hi", r["out"])
         self.assertIn("build", buf.getvalue())
+class MutationCmd(unittest.TestCase):
+    def test_diff_mode_default(self):
+        cmd = gg.mutation_cmd("abc123", 90.0, [])
+        self.assertIn("gremlins unleash --diff abc123", cmd)
+        self.assertIn("--timeout-coefficient 2", cmd)
+        self.assertIn("--threshold-efficacy 90.0", cmd)
+    def test_explicit_pkgs_no_diff(self):
+        cmd = gg.mutation_cmd("abc123", 85.0, ["./internal/verdict"])
+        self.assertNotIn("--diff", cmd)
+        self.assertTrue(cmd.endswith("./internal/verdict"))
+    def test_exit20_skipped_not_fail(self):
+        self.assertEqual(gg.mutation_status(20), "skipped")
+        self.assertEqual(gg.mutation_status(0), "pass")
+        self.assertEqual(gg.mutation_status(124), "timeout")
+        self.assertEqual(gg.mutation_status(1), "fail")
 if __name__ == "__main__":
     unittest.main()
