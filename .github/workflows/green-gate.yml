@@ -28,7 +28,8 @@ jobs:
         with: {go-version-file: go.mod, cache: true}
       - name: green gate (diff+property+mutation)
         env:
-          BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha || 'origin/main' }}
+          # PR base 优先 (inputs 默认值 origin/main 曾抢先, PR 差分基线错位); inputs 仅手动 dispatch 且非默认时用; push 用 event.before
+          BASE_SHA: ${{ github.event.pull_request.base.sha || (github.event_name == 'workflow_dispatch' && inputs.base_sha != 'origin/main' && inputs.base_sha) || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'origin/main' }}
           ROW_ID: ${{ inputs.row_id || 'ci' }}
           MUTATION_PKGS: ${{ inputs.mutation_pkgs || '' }}
           MUTATION_THRESHOLD: ${{ inputs.mutation_threshold || '90' }}
