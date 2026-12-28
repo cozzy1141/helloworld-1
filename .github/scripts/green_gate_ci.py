@@ -43,12 +43,16 @@ def changed_pkgs(base):
     pkgs = sorted({"./" + str(Path(f).parent) for f in r["out"].splitlines() if f.endswith(".go")})
     return [p for p in pkgs if p != "./."]
 
-def mutation_cmd(base, threshold, explicit_pkgs):
+def mutation_cmd(base, threshold, explicit_pkgs, changed_pkgs_list=None):
     # 默认 --diff 只变异 diff 触及行 (整包 gremlins PR#148 timeout900); 显式 MUTATION_PKGS 按包整包跑
+    # diff 模式带改动包 positional 限 walk: 整仓 coverage 基线被存量红包(cmd/acp-remote)拖死 rc1 (run52401594402)
     head = "~/go/bin/gremlins unleash"
     if explicit_pkgs:
         return f"{head} --timeout-coefficient 2 --threshold-efficacy {threshold} " + " ".join(explicit_pkgs)
-    return f"{head} --diff {base} --timeout-coefficient 2 --threshold-efficacy {threshold}"
+    cmd = f"{head} --diff {base} --timeout-coefficient 2 --threshold-efficacy {threshold}"
+    if changed_pkgs_list:
+        cmd += " " + " ".join(changed_pkgs_list)
+    return cmd
 
 def mutation_status(rc):
     # gremlins exit20 = 无可变异目标 (diff 无 Go 变更行), 记 skipped 不 fail
@@ -105,11 +109,13 @@ def main():
            "mode": "pkgs" if explicit else "diff"}
     if pkgs and build["rc"] == 0:
         run("go install github.com/go-gremlins/gremlins/cmd/gremlins@latest", timeout=300, stage="mutation-install")
-        m = run(mutation_cmd(base, threshold, explicit), timeout=900, stage="mutation")
+        m = run(mutation_cmd(base, threshold, explicit, pkgs), timeout=900, stage="mutation")
         cmds.append(m)
         hit = re.search(r"[Ee]fficacy[^0-9]*([\d.]+)\s*%", m["out"])
         mut["score"] = float(hit.group(1)) if hit else None
         mut["status"] = mutation_status(m["rc"])
+        mut["rc"] = m["rc"]; mut["out"] = m["out"][-2000:]
+        print(f"[green-gate] mutation rc={m['rc']} status={mut['status']} score={mut['score']}\n{m['out'][-2000:]}", flush=True)
     env = {"schema_version": 2, "row_id": os.environ.get("ROW_ID", "ci"),
            "base_sha": base, "candidate_tree": head, "head_sha": head,
            "build_rc": build["rc"],

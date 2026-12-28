@@ -20,10 +20,12 @@ class RunTimeout(unittest.TestCase):
         self.assertIn("build", buf.getvalue())
 class MutationCmd(unittest.TestCase):
     def test_diff_mode_default(self):
-        cmd = gg.mutation_cmd("abc123", 90.0, [])
+        cmd = gg.mutation_cmd("abc123", 90.0, [], ["./internal/dash"])
         self.assertIn("gremlins unleash --diff abc123", cmd)
         self.assertIn("--timeout-coefficient 2", cmd)
         self.assertIn("--threshold-efficacy 90.0", cmd)
+        # diff 模式带改动包 positional 限 walk, 防整仓 coverage 基线被存量红包拖死 rc1
+        self.assertTrue(cmd.endswith("./internal/dash"))
     def test_explicit_pkgs_no_diff(self):
         cmd = gg.mutation_cmd("abc123", 85.0, ["./internal/verdict"])
         self.assertNotIn("--diff", cmd)
