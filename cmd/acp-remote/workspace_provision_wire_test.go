@@ -21,17 +21,16 @@ func TestMaybeProvisionWorkspacesWiring(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	gitConfig := filepath.Join(root, "gitconfig")
-	cfg := "[url \"file://" + upstream + "/\"]\n\tinsteadOf = https://github.com/\n"
-	if err := os.WriteFile(gitConfig, []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// See TestProvisionWorkspacesFourRepoMatrix: self-injected repo-exact
+	// insteadOf overrides lease-global rewrites by design; route the local
+	// upstream through the broker-prefix test hook.
+	useCheckoutCloneFilePrefix(t, upstream)
 	t.Setenv("BRIDGE_CRED_URL", "https://broker.smoke.test/v1/cred")
 	seedBareRepo(t, upstream, "bridge")
 	folders := map[string]string{
 		filepath.Join(workRoot, "bridge"): "stickland1101/bridge.git",
 	}
-	fc := &localExecWorkspaceClient{t: t, env: []string{"GIT_CONFIG_GLOBAL=" + gitConfig}}
+	fc := &localExecWorkspaceClient{t: t, env: []string{"HOME=" + root, "GIT_CONFIG_NOSYSTEM=1"}}
 	r := &acpRunner{
 		f:    &acpFlags{},
 		cfg:  &acpConfig{trace: "t-provision-wire"},

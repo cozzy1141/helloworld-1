@@ -265,7 +265,7 @@ func compositionOf(tickets []Ticket) map[AdmissionCategory]int {
 func (s *Store) ReadyTickets(ctx context.Context, excludedTiers map[string]bool) ([]Ticket, error) {
 	now := s.nowMS()
 	q := `SELECT ` + ticketCols + ` FROM tickets t
-		WHERE t.state=? AND t.deadline_ms > ? AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
+		WHERE t.state=? AND (t.deadline_ms = 0 OR t.deadline_ms > ?) AND (t.next_attempt_at_ms = 0 OR t.next_attempt_at_ms <= ?)
 		AND ` + readyDependencyClause("t")
 	args := []any{StateQueued, now, now, StateCompleted}
 	if len(excludedTiers) > 0 {

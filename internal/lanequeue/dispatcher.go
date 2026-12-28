@@ -963,7 +963,7 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 		claimRes, claimErr := dispatch.Claim(ledger, dispatch.ClaimRequest{
 			DispatchID: t.DispatchID, ClaimToken: token, Agent: t.AgentType,
 			WorkingDir: t.WorkingDir, Backend: slot.Backend, LaneID: t.LaneID,
-			PromptSHA256: promptHash(t.Prompt), Trace: "laneq:" + t.TicketID,
+			PromptSHA256: promptHash(DispatchPrompt(*t, e.maxAttempts())), Trace: "laneq:" + t.TicketID,
 			PID: os.Getpid(),
 		})
 		if claimErr != nil {
@@ -1013,7 +1013,7 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 			WorkingDir: t.WorkingDir, SessionTmp: t.SessionTmp,
 			MaxMemMB: t.MaxMemMB, MaxCPUPct: t.MaxCPUPct,
 			MaxDiskMB: t.MaxDiskMB, MaxRuntimeS: t.MaxRuntimeS,
-			PromptRef: t.PromptRef, Prompt: t.Prompt, Model: t.Model, Backend: slot.Backend,
+			PromptRef: t.PromptRef, Prompt: DispatchPrompt(*t, e.maxAttempts()), Model: t.Model, Backend: slot.Backend,
 			Priority: t.Priority, EstMB: t.EstMB,
 			TaskClass: t.TaskClass, DependsOn: append([]string(nil), t.DependsOn...),
 		})
@@ -1080,7 +1080,7 @@ func (e *Engine) tick(ctx context.Context, requireTrigger bool) (TickResult, err
 			DispatchID: t.DispatchID, Kind: dispatch.KindAccepted,
 			Trace: "laneq:" + t.TicketID, Agent: t.AgentType, WorkingDir: t.WorkingDir,
 			Backend: slot.Backend, ExternalID: result.ExternalID,
-			PromptSHA256: promptHash(t.Prompt), Attempt: t.Attempts,
+			PromptSHA256: promptHash(DispatchPrompt(*t, e.maxAttempts())), Attempt: t.Attempts,
 			Detail: "lanequeue dispatch: " + clip(result.Detail, 300),
 		}); lerr != nil {
 			res.Errors = append(res.Errors, "ledger accepted warning: "+lerr.Error())

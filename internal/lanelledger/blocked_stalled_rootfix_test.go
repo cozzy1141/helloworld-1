@@ -253,14 +253,22 @@ func TestBlockedFixPassToPass(t *testing.T) {
 			t.Fatalf("settled->running %d: want error", i)
 		}
 	}
+	// Counter-only is the landed design (TestIllegalTransitionCounterOnly):
+	// rejected transitions bump evidence counters, never audit rows, so
+	// the aggregated 1-row/7-repeats shape must NOT appear here; the
+	// repeat_count aggregation only collapses stock rows.
 	rows, repeats := illegalRows(t, l, "lane-settled")
-	if laneEventsAggregated(t, l) {
-		if rows != 1 || repeats != 7 {
-			t.Fatalf("settled illegal rows=%d repeats=%d, want 1/7 (same session+transition aggregates)", rows, repeats)
-		}
-	} else if rows != 7 || repeats != 7 {
-		// Pre-aggregation schema (beta 10f37c3b): every rejected attempt
-		// is its own row; rejection itself is the storage23 invariant.
-		t.Fatalf("settled illegal rows=%d repeats=%d, want 7/7 (pre-aggregation, one row per rejected attempt)", rows, repeats)
+	if rows != 0 || repeats != 0 {
+		t.Fatalf("settled illegal rows=%d repeats=%d, want 0/0 (counter only, no audit row)", rows, repeats)
+	}
+	settled, err := l.Get(ctx, "lane-settled")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := evidenceInt64(settled.Evidence, "illegal_transition_count"); n != 7 {
+		t.Fatalf("illegal_transition_count=%d, want 7", n)
+	}
+	if last := evidenceString(settled.Evidence, "illegal_transition_last"); last != "settled->running" {
+		t.Fatalf("illegal_transition_last=%q, want settled->running", last)
 	}
 }

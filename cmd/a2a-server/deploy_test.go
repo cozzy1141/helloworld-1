@@ -9,9 +9,9 @@ package main
 // three pieces together:
 //   - deploy/docker/compose.control.yml still passes the token file, the ACP
 //     adapter and its env file;
-//   - deploy/docker/Dockerfile control stage still ships the adapter (copied
-//     from the executor stage, same pinned release) plus the glibc mounts the
-//     bun/glibc binary needs at runtime;
+//   - deploy/docker/Dockerfile control stage still ships the adapter (via the
+//     digest-pinned acp-base layer, same pinned release) plus the glibc mounts
+//     the bun/glibc binary needs at runtime;
 //   - deploy/docker/entrypoint-a2a-server.sh gives an actionable error when the
 //     token file is missing instead of exiting silently, and appends the
 //     defaults when docker run is used without a command.
@@ -93,15 +93,34 @@ func TestControlComposePassesA2ARequiredFlags(t *testing.T) {
 
 func TestControlImageShipsACPServerAdapter(t *testing.T) {
 	src := mustRead(t, dockerfile)
+	// The adapter ships in the digest-pinned acp-base layer (2026-12-24):
+	// control inherits it via BRIDGE_BASE_IMAGE instead of COPYing acp-bun
+	// per release (which made every control layer unique). Pin all three
+	// links so a base/stage change cannot silently drop the adapter.
+	if !strings.Contains(src, "ARG BRIDGE_BASE_IMAGE=acp-base") {
+		t.Error("Dockerfile: BRIDGE_BASE_IMAGE must default to the in-file acp-base stage")
+	}
+	baseIdx := strings.Index(src, "AS acp-base")
+	if baseIdx < 0 {
+		t.Fatal("Dockerfile: acp-base stage not found")
+	}
+	base := src[baseIdx:]
+	if end := strings.Index(base, "\nFROM "); end >= 0 {
+		base = base[:end]
+	}
+	for _, want := range []string{
+		"tar -xzf claude-agent-acp.tar.gz -C /opt/bridge/acp-bun",
+		"test -x /opt/bridge/acp-bun/claude-agent-acp",
+	} {
+		if !strings.Contains(base, want) {
+			t.Errorf("acp-base stage must install the ACP adapter: missing %q", want)
+		}
+	}
+	if !strings.Contains(src, "FROM ${BRIDGE_BASE_IMAGE} AS control") {
+		t.Error("control stage must inherit the acp-base layer via BRIDGE_BASE_IMAGE")
+	}
 	idx := strings.Index(src, "AS control")
-	if idx < 0 {
-		t.Fatal("Dockerfile: control stage not found")
-	}
 	control := src[idx:]
-	copyLine := "COPY --from=executor /opt/bridge/acp-bun /opt/bridge/acp-bun"
-	if !strings.Contains(control, copyLine) {
-		t.Errorf("control stage must ship the ACP adapter: missing %q", copyLine)
-	}
 	if !strings.Contains(control, "test -x /opt/bridge/acp-bun/claude-agent-acp") {
 		t.Error("control stage should fail the build if the adapter is not executable")
 	}

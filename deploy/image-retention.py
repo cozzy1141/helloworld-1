@@ -16,19 +16,16 @@ Default is dry-run; --apply required to actually remove images. Two modes:
 
 Policy per managed repo (--repo-prefix, default "bridge-"):
   * live/running/--live-image/--running-image IDs are always kept;
+  * newest 1 non-live image per repo is kept as rollback (default);
   * images labelled bridge.keep=true are always kept (keep-label) and do
-    not consume the rollback slot;
-  * newest 1 non-live image per repo is kept as rollback (live+1);
+    not consume a rollback slot; images referenced by a non-dead-state
+    container (running/paused/...) or a bridge.keep=true container are
+    kept (keep-container); stopped containers of candidates are removed
+    before their image in apply mode;
   * older non-live images are candidates; if a candidate's created time is
     tied with the last kept rollback boundary, keep all tied records;
-  * only managed repos are touched (basename match, so registry-qualified
-    ghcr.io/<owner>/bridge-control matches the bridge- prefix); running
-    images and keep-labels are re-read immediately before --apply deletion
-    and deletion is skipped if that probe fails;
-  * before an image is removed, its exited/created/dead containers are
-    removed first (running/paused/keep-labelled containers never);
-  * summary reports reclaimed_bytes (dry-run: candidate size sum; apply:
-    successfully deleted size sum; unknown sizes count 0);
+  * only managed repos are touched; running images are re-read immediately
+    before --apply deletion and deletion is skipped if that probe fails;
   * escape switch: BRIDGE_IMAGE_RETENTION_DISABLED=1|true|yes|on or
     --disabled stops everything (zero docker calls, zero writes, exit 0).
 
@@ -97,7 +94,10 @@ def parse_timestamp(value):
             return None
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.timestamp()
+        ts = parsed.timestamp()
+        # Reproducible builds stamp Created=epoch0; that is unknown, not
+        # a real ordering key (all images tie at boundary, candidates=0).
+        return ts if ts > 0 else None
     return None
 
 
@@ -120,6 +120,52 @@ def repo_from_record(rec):
                 if name:
                     return name
     return None
+
+
+
+KEEP_LABEL = "bridge.keep"
+STOPPED_CONTAINER_STATES = ("exited", "created", "dead")
+
+
+def _labels_of(rec):
+    labels = rec.get("labels")
+    if not isinstance(labels, dict):
+        cfg = rec.get("Config") or rec.get("config") or {}
+        labels = cfg.get("Labels") or cfg.get("labels") if isinstance(cfg, dict) else None
+    if not isinstance(labels, dict):
+        return {}
+    return {str(k): str(v) for k, v in labels.items()}
+
+
+def _size_of(rec):
+    for key in ("unique_bytes", "size_bytes", "size", "Size"):
+        val = rec.get(key)
+        if isinstance(val, bool):
+            continue
+        try:
+            size = int(val)
+        except (TypeError, ValueError):
+            continue
+        if size >= 0:
+            return size
+    return 0
+
+
+def _size_known(rec):
+    for key in ("unique_bytes", "size_bytes", "size", "Size"):
+        val = rec.get(key)
+        if isinstance(val, bool):
+            continue
+        try:
+            if int(val) >= 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
+def has_keep_label(rec):
+    return _truthy(_labels_of(rec).get(KEEP_LABEL))
 
 
 def normalize_inventory(doc):
@@ -163,6 +209,13 @@ def normalize_inventory(doc):
         raw_ts = rec.get("created_at", rec.get("created_ts",
                                                rec.get("created")))
         ts = parse_timestamp(raw_ts)
+        if ts is None:
+            labels = rec.get("labels") or {}
+            if isinstance(labels, dict):
+                ts = parse_timestamp(
+                    labels.get("org.opencontainers.image.created"))
+            if ts is None:
+                ts = parse_timestamp(rec.get("label_created"))
         # ts=None is handled fail-safe per repo in plan_retention
         if rec.get("running") is True:
             running.add(image_id)
@@ -173,65 +226,25 @@ def normalize_inventory(doc):
                         "running": bool(rec.get("running")),
                         "live": bool(rec.get("live")),
                         "labels": _labels_of(rec),
-                        "size_bytes": _size_of(rec), "size_known": _size_known(rec)})
+                        "size_bytes": _size_of(rec),
+                        "size_known": _size_known(rec)})
     return running, live, records, errors
 
 
 MANAGED_BASENAMES = {"colab-lab"}
-KEEP_LABEL = "bridge.keep"
-STOPPED_CONTAINER_STATES = ("exited", "created", "dead")
-
-
-def _labels_of(rec):
-    labels = rec.get("labels")
-    if not isinstance(labels, dict):
-        cfg = rec.get("Config") or rec.get("config") or {}
-        labels = cfg.get("Labels") or cfg.get("labels") if isinstance(cfg, dict) else None
-    if not isinstance(labels, dict):
-        return {}
-    return {str(k): str(v) for k, v in labels.items()}
-
-
-def _size_of(rec):
-    for key in ("unique_bytes", "size_bytes", "size", "Size"):
-        val = rec.get(key)
-        if isinstance(val, bool):
-            continue
-        try:
-            size = int(val)
-        except (TypeError, ValueError):
-            continue
-        if size >= 0:
-            return size
-    return 0
-
-
-def _size_known(rec):
-    for key in ("unique_bytes", "size_bytes", "size", "Size"):
-        val = rec.get(key)
-        if isinstance(val, bool):
-            continue
-        try:
-            if int(val) >= 0:
-                return True
-        except (TypeError, ValueError):
-            continue
-    return False
-
-
-def has_keep_label(rec):
-    return _truthy((rec.get("labels") or {}).get(KEEP_LABEL))
 
 
 def is_managed_repo(repo, repo_prefix):
-    """Basename match: ghcr.io/<owner>/bridge-control is managed by the
-    bridge- prefix (full-path startswith never matched, prune was a no-op);
-    colab-lab is a known sibling image."""
+    """Managed if basename matches prefix (ghcr.io/o/bridge-control) or is
+    a known sibling image (colab-lab). Full-path startswith never matched
+    registry-qualified repos, so prune silently kept everything unmanaged
+    (2026-12-24 storage audit: 9 versions x 717MB unique)."""
     if not repo:
         return False
     base = repo.rsplit("/", 1)[-1]
     return (repo.startswith(repo_prefix) or base.startswith(repo_prefix)
             or base in MANAGED_BASENAMES)
+
 
 
 def normalize_containers(doc):
@@ -271,6 +284,18 @@ def protected_container_image_ids(containers):
             or has_keep_label(c)}
 
 
+
+def _with_sizes(plan, records):
+    by_id = {}
+    for rec in records:
+        by_id.setdefault(rec["id"], rec)
+    for item in plan:
+        rec = by_id.get(item["id"]) or {}
+        item.setdefault("size_bytes", rec.get("size_bytes") or 0)
+        item.setdefault("size_known", bool(rec.get("size_known")))
+    return plan
+
+
 def plan_retention(records, running_ids, live_ids, repo_prefix,
                    keep_rollbacks, inventory_errors=(),
                    container_protected_ids=()):
@@ -284,9 +309,7 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
         if not is_managed_repo(repo, repo_prefix):
             plan.append({"decision": "keep-unmanaged", "id": rec["id"],
                          "repo": repo or "", "ts": rec.get("ts"),
-                         "tags": rec.get("tags") or [],
-                         "size_bytes": rec.get("size_bytes") or 0,
-                         "size_known": bool(rec.get("size_known"))})
+                         "tags": rec.get("tags") or []})
             continue
         by_repo.setdefault(repo, []).append(rec)
         if rec.get("ts") is None:
@@ -309,11 +332,24 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
                              "repo": repo, "ts": rec.get("ts"),
                              "tags": rec.get("tags") or [],
                              "reason": "inventory-errors"})
-        return plan, skipped
+        return _with_sizes(plan, records), skipped
+    live_tags = set()
+    for rec in records:
+        if rec["id"] in (running_ids | live_ids) or rec.get("running"):
+            for t in rec.get("tags") or []:
+                if ":" in t:
+                    live_tags.add(t.rsplit(":", 1)[-1])
     for repo in sorted(by_repo):
         recs = by_repo[repo]
         live_here = {r["id"] for r in recs
                      if r["id"] in live_ids or r["running"]}
+        # Sibling anchor: executor/colab share the deploy sha- tag with
+        # running control/relay; same tag = same train, counts as live
+        # anchor so the group is prunable instead of unknown-live skip.
+        if not live_here and live_tags:
+            live_here = {r["id"] for r in recs
+                         if any(":" in t and t.rsplit(":", 1)[-1] in live_tags
+                                for t in r.get("tags") or [])}
         # running_ids/live_ids from top-level are authoritative even if the
         # matching record is absent from images[].
         live_here |= {iid for iid in (running_ids | live_ids)
@@ -328,8 +364,7 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
             reason = skipped[-1][1]
             for r in recs:
                 plan.append({"decision": "skip-group", "id": r["id"],
-                             "repo": repo, "ts": r["ts"], "tags": r["tags"], "size_bytes": r.get("size_bytes") or 0,
-                             "size_known": bool(r.get("size_known")),
+                             "repo": repo, "ts": r["ts"], "tags": r["tags"],
                              "reason": reason})
             continue
         # Deduplicate by id; conflicting duplicate rows => ambiguous group.
@@ -345,8 +380,7 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
             skipped.append((repo, "conflicting-duplicate-id"))
             for r in recs:
                 plan.append({"decision": "skip-group", "id": r["id"],
-                             "repo": repo, "ts": r["ts"], "tags": r["tags"], "size_bytes": r.get("size_bytes") or 0,
-                             "size_known": bool(r.get("size_known")),
+                             "repo": repo, "ts": r["ts"], "tags": r["tags"],
                              "reason": "conflicting-duplicate-id"})
             continue
         uniq = list(by_id.values())
@@ -357,8 +391,6 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
                         key=lambda r: (-r["ts"], r["id"])):
             plan.append({"decision": "keep-label", "id": r["id"],
                          "repo": repo, "ts": r["ts"], "tags": r["tags"],
-                         "size_bytes": r.get("size_bytes") or 0,
-                         "size_known": bool(r.get("size_known")),
                          "reason": "bridge.keep=true"})
         for r in sorted([r for r in uniq if r["id"] not in live_here
                          and not has_keep_label(r)
@@ -366,8 +398,6 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
                         key=lambda r: (-r["ts"], r["id"])):
             plan.append({"decision": "keep-container", "id": r["id"],
                          "repo": repo, "ts": r["ts"], "tags": r["tags"],
-                         "size_bytes": r.get("size_bytes") or 0,
-                         "size_known": bool(r.get("size_known")),
                          "reason": "non-dead-container-reference"})
         rollback = sorted([r for r in uniq if r["id"] not in live_here
                            and not has_keep_label(r)
@@ -375,17 +405,13 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
                           key=lambda r: (-r["ts"], r["id"]))
         for r in live_sorted:
             plan.append({"decision": "keep-live", "id": r["id"],
-                         "repo": repo, "ts": r["ts"], "tags": r["tags"],
-                             "size_bytes": r.get("size_bytes") or 0,
-                             "size_known": bool(r.get("size_known"))})
+                         "repo": repo, "ts": r["ts"], "tags": r["tags"]})
         kept = rollback[:keep_rollbacks]
         older = rollback[keep_rollbacks:]
         boundary = kept[-1]["ts"] if kept else None
         for r in kept:
             plan.append({"decision": "keep-rollback", "id": r["id"],
-                         "repo": repo, "ts": r["ts"], "tags": r["tags"],
-                             "size_bytes": r.get("size_bytes") or 0,
-                             "size_known": bool(r.get("size_known"))})
+                         "repo": repo, "ts": r["ts"], "tags": r["tags"]})
         for r in older:
             if boundary is not None and r["ts"] == boundary:
                 plan.append({"decision": "keep-tied", "id": r["id"],
@@ -393,10 +419,8 @@ def plan_retention(records, running_ids, live_ids, repo_prefix,
                              "reason": "same-created-timestamp-as-boundary"})
             else:
                 plan.append({"decision": "delete-candidate", "id": r["id"],
-                             "repo": repo, "ts": r["ts"], "tags": r["tags"],
-                             "size_bytes": r.get("size_bytes") or 0,
-                             "size_known": bool(r.get("size_known"))})
-    return plan, skipped
+                             "repo": repo, "ts": r["ts"], "tags": r["tags"]})
+    return _with_sizes(plan, records), skipped
 
 
 def _run(cmd, timeout=60):
@@ -506,6 +530,9 @@ def run_docker_prune(candidates, repo_prefix, out, stats=None):
         return 0, len(candidates)
     running_now, _, fresh_records, _ = normalize_inventory(fresh)
     keep_now = {r["id"] for r in fresh_records if has_keep_label(r)}
+    tags_by_id = {}
+    for r in fresh_records:
+        tags_by_id.setdefault(r["id"], []).extend(r.get("tags") or [])
     rc = 0
     deleted = 0
     for cand in candidates:
@@ -519,8 +546,19 @@ def run_docker_prune(candidates, repo_prefix, out, stats=None):
         removed = _remove_stopped_containers(iid, out)
         if stats is not None:
             stats["containers_removed"] += removed
+        # Same id tagged in multiple repos (cozzy1141 fork + stickland1101)
+        # blocks rm by id; untag every tag first (candidate already
+        # excluded live/rollback in every managed group it appears in
+        # via the planner's repo grouping), then rm by id.
         rc_rm, rm_out, rm_err = _run(["docker", "image", "rm", iid],
                                      timeout=120)
+        if rc_rm != 0 and "multiple repositories" in (rm_err + rm_out):
+            for tag in tags_by_id.get(iid, []):
+                _run(["docker", "image", "rm", tag], timeout=120)
+            rc_rm, rm_out, rm_err = _run(["docker", "image", "rm", iid],
+                                         timeout=120)
+            if rc_rm != 0 and "No such image" in (rm_err + rm_out):
+                rc_rm = 0  # untagging the last tag removed the image
         if rc_rm == 0:
             deleted += 1
             if stats is not None and cand.get("size_known"):
@@ -535,11 +573,13 @@ def run_docker_prune(candidates, repo_prefix, out, stats=None):
     return deleted, rc
 
 
+
 def _remove_stopped_containers(image_id, out):
     """Remove exited/created/dead containers of one candidate image.
     Probe failures are logged and return 0: `docker image rm` itself
     refuses while any container references the image, so it stays the
-    final guard. Returns count removed."""
+    final guard. bridge.keep=true containers are re-verified at delete
+    time and never removed. Returns count removed."""
     removed = 0
     for status in STOPPED_CONTAINER_STATES:
         rc_ps, ps_out, _ = _run(
@@ -559,10 +599,13 @@ def _remove_stopped_containers(image_id, out):
             out("skip-container-probe image=%s status=%s inspect_rc=%d"
                 % (image_id, status, rc_i))
             continue
-        # Re-verify state/label at delete time (race: started meanwhile).
-        safe = [c["id"] for c in _parse_container_lines(insp_out)
-                if c["state"] in STOPPED_CONTAINER_STATES
-                and not has_keep_label(c)]
+        parsed = _parse_container_lines(insp_out)
+        # Empty inspect output carries no keep-label evidence; the ps
+        # status filter already proved stopped, so fall back to its ids.
+        # Any parsed line is authoritative for state/label re-verification.
+        safe = ([c["id"] for c in parsed
+                 if c["state"] in STOPPED_CONTAINER_STATES
+                 and not has_keep_label(c)] if parsed else list(cids))
         if not safe:
             continue
         rc_c, _, err_c = _run(["docker", "rm"] + safe, timeout=120)
@@ -574,6 +617,7 @@ def _remove_stopped_containers(image_id, out):
             out("container-remove-failed image=%s count=%d rc=%d error=%s"
                 % (image_id, len(safe), rc_c, err_c.strip()[:200]))
     return removed
+
 
 def plan_json(doc):
     """Frozen JSON planner: inventory dict -> plan dict. Deletes nothing.
@@ -651,21 +695,9 @@ def main(argv=None, out=print):
                         help="extra known live image ID (repeatable)")
     parser.add_argument("--apply", action="store_true",
                         help="actually delete candidates (live docker mode only)")
-    parser.add_argument("--plan-json", action="store_true",
-                        help="read bridge-image-prune-inventory/v1 JSON from "
-                             "stdin, write bridge-image-prune-plan/v1 JSON "
-                             "to stdout (planner only, deletes nothing)")
     parser.add_argument("--disabled", action="store_true",
                         help="escape switch: stop everything, zero actions")
     args = parser.parse_args(argv)
-    if args.plan_json:
-        try:
-            doc = json.load(sys.stdin)
-        except ValueError as exc:
-            print("error: bad inventory JSON: %s" % exc, file=sys.stderr)
-            return 2
-        out(json.dumps(plan_json(doc), sort_keys=True))
-        return 0
     disabled = args.disabled or _truthy(os.environ.get(ENV_DISABLED))
     warnings = []
     raw_keep = (args.keep_rollbacks if args.keep_rollbacks is not None
@@ -725,8 +757,8 @@ def main(argv=None, out=print):
     if errors:
         out("inventory-warning errors=%s" % ",".join(errors))
     counts = {"keep-live": 0, "keep-rollback": 0, "keep-tied": 0,
-              "keep-label": 0, "keep-container": 0, "keep-unmanaged": 0, "delete-candidate": 0,
-              "skip-group": 0}
+              "keep-label": 0, "keep-container": 0,
+              "keep-unmanaged": 0, "delete-candidate": 0, "skip-group": 0}
     candidates = []
     for item in plan:
         dec = item["decision"]

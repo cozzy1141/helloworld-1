@@ -28,7 +28,7 @@ func promptRefEmptyOpts(now time.Time, root, dir string) ReconcileOptions {
 	}
 }
 
-func countRows(t *testing.T, l *Ledger, ctx context.Context, query string, args ...any) int {
+func countRowsCtx(t *testing.T, l *Ledger, ctx context.Context, query string, args ...any) int {
 	t.Helper()
 	var n int
 	if err := l.store.SQL().QueryRowContext(ctx, query, args...).Scan(&n); err != nil {
@@ -129,7 +129,7 @@ func TestSpawnPromptOnlyCancelledEmptyPromptRefNotEnqueued(t *testing.T) {
 		t.Fatalf("lane-noref class=%q requeued=%v reason=%q want spawn_no_ext/false",
 			row.Class, row.Requeued, row.Reason)
 	}
-	if n := countRows(t, l, ctx,
+	if n := countRowsCtx(t, l, ctx,
 		`SELECT count(*) FROM lane_queue WHERE lane_id='lane-noref'`); n != 0 {
 		t.Fatalf("lane-noref lane_queue tickets=%d want 0 (empty prompt_ref must not enqueue)", n)
 	}
@@ -142,7 +142,7 @@ func TestSpawnPromptOnlyCancelledEmptyPromptRefNotEnqueued(t *testing.T) {
 	}
 	var promptRef, state string
 	if err := l.store.SQL().QueryRowContext(ctx,
-		`SELECT COALESCE(prompt_ref,''), state FROM lane_queue WHERE dispatch_id='spawn-cancelled-requeue:lane-withref'`,
+		`SELECT COALESCE(prompt_ref,''), state FROM lane_queue WHERE dispatch_id='spawn-cancelled-requeue:lane-withref:g1'`,
 	).Scan(&promptRef, &state); err != nil {
 		t.Fatalf("lane-withref successor ticket: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestSpawnPromptOnlyCancelledEmptyPromptRefNotEnqueued(t *testing.T) {
 	if row := reconcileRowByLane(res.Rows, "lane-noref"); row.Requeued {
 		t.Fatalf("lane-noref second pass requeued: %+v", row)
 	}
-	if n := countRows(t, l, ctx,
+	if n := countRowsCtx(t, l, ctx,
 		`SELECT count(*) FROM lane_queue WHERE lane_id='lane-noref'`); n != 0 {
 		t.Fatalf("lane-noref lane_queue tickets after pass2=%d want 0", n)
 	}
@@ -187,7 +187,7 @@ func TestSpawnPromptOnlyCancelledEmptyPromptRefNotEnqueued(t *testing.T) {
 		t.Fatalf("lane-noref after prompt_ref supplied requeued=false row=%+v", row)
 	}
 	if err := l.store.SQL().QueryRowContext(ctx,
-		`SELECT COALESCE(prompt_ref,''), state FROM lane_queue WHERE dispatch_id='spawn-cancelled-requeue:lane-noref'`,
+		`SELECT COALESCE(prompt_ref,''), state FROM lane_queue WHERE dispatch_id='spawn-cancelled-requeue:lane-noref:g1'`,
 	).Scan(&promptRef, &state); err != nil {
 		t.Fatalf("lane-noref recovered successor ticket: %v", err)
 	}
@@ -239,7 +239,7 @@ func TestSpawnNoExtEmptyPromptRefNotEnqueued(t *testing.T) {
 		t.Fatalf("lane-spawn-noref class=%q requeued=%v reason=%q want spawn_no_ext/false",
 			row.Class, row.Requeued, row.Reason)
 	}
-	if n := countRows(t, l, ctx,
+	if n := countRowsCtx(t, l, ctx,
 		`SELECT count(*) FROM lane_queue WHERE lane_id='lane-spawn-noref'`); n != 0 {
 		t.Fatalf("lane-spawn-noref lane_queue tickets=%d want 0", n)
 	}
@@ -268,7 +268,7 @@ func TestSpawnNoExtEmptyPromptRefNotEnqueued(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertPromptRefMissingVisible(t, l, ctx, "lane-spawn-noref")
-	if n := countRows(t, l, ctx,
+	if n := countRowsCtx(t, l, ctx,
 		`SELECT count(*) FROM lane_queue WHERE lane_id='lane-spawn-noref'`); n != 0 {
 		t.Fatalf("lane-spawn-noref lane_queue tickets after pass2=%d want 0", n)
 	}

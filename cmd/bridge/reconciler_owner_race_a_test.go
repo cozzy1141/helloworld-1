@@ -136,24 +136,37 @@ func TestReconcilerOwnerSingleWriterAndRestartIdempotent(t *testing.T) {
 	if counts["lanes"] != 1 {
 		t.Fatalf("restart duplicated lanes: counts=%v", counts)
 	}
-	var reconcileEvents, dispositionEvents int
-	if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM lane_events WHERE kind='reconcile'").Scan(&reconcileEvents); err != nil {
+	// Exactly-once kinds: first reconcile observation, disposition decision,
+	// and disposition_skipped (kill switch off records the skip once per
+	// action+reason). Restart must not duplicate any of them, and no other
+	// kind may appear.
+	kindCounts := map[string]int{}
+	rows, err := db.SQL().QueryContext(ctx, "SELECT kind, COUNT(*) FROM lane_events GROUP BY kind")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(*) FROM lane_events WHERE kind='disposition'").Scan(&dispositionEvents); err != nil {
+	for rows.Next() {
+		var kind string
+		var n int
+		if err := rows.Scan(&kind, &n); err != nil {
+			t.Fatal(err)
+		}
+		kindCounts[kind] = n
+	}
+	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if reconcileEvents != 1 {
-		t.Fatalf("restart duplicated first reconcile lane_events: reconcile=%d disposition=%d counts=%v",
-			reconcileEvents, dispositionEvents, counts)
+	_ = rows.Close()
+	if kindCounts["reconcile"] != 1 {
+		t.Fatalf("restart duplicated first reconcile lane_events: kinds=%v counts=%v", kindCounts, counts)
 	}
-	if dispositionEvents > 1 {
-		t.Fatalf("restart duplicated disposition lane_events: reconcile=%d disposition=%d counts=%v",
-			reconcileEvents, dispositionEvents, counts)
+	for _, kind := range []string{"disposition", "disposition_skipped"} {
+		if kindCounts[kind] > 1 {
+			t.Fatalf("restart duplicated %s lane_events: kinds=%v counts=%v", kind, kindCounts, counts)
+		}
 	}
-	if counts["lane_events"] != reconcileEvents+dispositionEvents {
-		t.Fatalf("unexpected lane_events kinds: reconcile=%d disposition=%d counts=%v",
-			reconcileEvents, dispositionEvents, counts)
+	if counts["lane_events"] != kindCounts["reconcile"]+kindCounts["disposition"]+kindCounts["disposition_skipped"] {
+		t.Fatalf("unexpected lane_events kinds: kinds=%v counts=%v", kindCounts, counts)
 	}
 	var distinctTicks int
 	if err := db.SQL().QueryRowContext(ctx, "SELECT COUNT(DISTINCT tick_id) FROM dynconc_ticks").Scan(&distinctTicks); err != nil {

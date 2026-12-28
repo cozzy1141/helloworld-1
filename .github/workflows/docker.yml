@@ -8,9 +8,14 @@
 # deploy-gated: publishing bridge-lane is a deployment step, not a build step.
 #
 # Triggers:
-#   - push to main: build + push, tags `latest` and `sha-<short sha>`
+#   - push to main: build + push, tags `latest` and bare 7-char
+#     `<short sha>` (metadata type=sha,prefix=,format=short below: the
+#     GHCR tag has NO `sha-` prefix, so `:sha-XXXXXXX` is manifest
+#     unknown; normalize any sha-/sha-sha- spelling read from local
+#     listings to bare 7-char before judging or pulling -- machine
+#     check: deploy/image_tag_caliber.py)
 #   - push of a v* tag: build + push, tags `<version>` (without the v),
-#     `latest`, and `sha-<short sha>`
+#     `latest`, and bare 7-char `<short sha>`
 #   - pull_request to main: build only (no push), to catch Dockerfile
 #     breakage before merge
 #
@@ -18,10 +23,34 @@
 # no PAT or repository secret is needed. The build only pulls public
 # resources (golang image, claude-agent-acp GitHub release, pi-acp from npm),
 # and .dockerignore keeps secrets and env files out of the image.
+#
+# Artifact reuse (2026-12-27): compile single job builds 7 binaries once
+# (bin-export type=local -> upload-artifact, sha256 manifest); image matrix
+# downloads and injects named context build=./bin-artifact shadowing the
+# build stage, so COPY --from=build is unchanged and Go compile runs once
+# instead of 4x. Dockerfile must contain compile-src/bin-export/build alias
+# (same package). Verify: image job log has no golang pull / go build and
+# binary sha256 matches artifact SHA256SUMS; else shadowing failed.
+#
+# Cache (2026-12-27): per-target GHA cache scope (bridge-<target>, so the
+# four matrix jobs stop evicting each other from the shared 10GB repo cache)
+# plus a GHCR registry cache (bridge-<target>:buildcache, mode=max) that
+# survives GHA cache eviction and is shared across branches/runners.
+# Registry cache is written only on non-PR builds of pushed targets:
+# PR builds (possibly from forks, no packages:write) and the unpushed
+# `lane` target use GHA cache only, so lane layers are never published
+# indirectly through a buildcache tag.
+# Cache export is best-effort (ignore-error=true on every cache-to):
+# a PR run whose token has no cache-write scope (fork PR, or a run
+# created after the PR already merged, cache mode=read) must not fail
+# an otherwise green build at the cache-export step (run 52249636427:
+# binaries exported, then "cache write denied: token has no writable
+# scopes"). Cache is an optimisation, never a gate.
 
 name: Docker images
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ["v*"]
@@ -41,19 +70,91 @@ permissions:
 
 concurrency:
   group: docker-${{ github.ref }}
-  cancel-in-progress: true
+  # Only PR builds cancel each other; cancelling a main build mid-push
+  # leaves the registry cache half-written for the next train.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  compile:
+    name: compile (single)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set image version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # Compile once; bin-export is scratch with only /out binaries.
+      # GHA cache only (no registry cache: compile layers contain source
+      # tree, do not publish via buildcache tag). VERSION not passed:
+      # build stage has no VERSION arg/ldflags (label only in image job).
+      - name: Compile binaries once
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: bin-export
+          outputs: type=local,dest=./bin-artifact
+          cache-from: type=gha,scope=bridge-compile
+          cache-to: type=gha,mode=max,scope=bridge-compile,ignore-error=true
+          provenance: false
+          sbom: false
+
+      - name: Checksum binaries
+        run: |
+          cd bin-artifact
+          ls -la out/
+          for b in bridge a2a-server cred-lease cred-git-helper cred-key cred-broker acp-remote; do
+            test -x "out/$b" || { echo "missing out/$b"; exit 1; }
+          done
+          sha256sum out/* | tee SHA256SUMS
+
+      - name: Upload binaries artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bridge-bin-${{ github.sha }}-${{ github.run_attempt }}
+          path: bin-artifact/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   build:
     name: ${{ matrix.target }}
+    needs: compile
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         target: [relay, executor, lane, control]
     steps:
       - name: Check out
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download binaries artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: bridge-bin-${{ github.sha }}-${{ github.run_attempt }}
+          path: bin-artifact
+
+      - name: Verify binaries checksum
+        run: |
+          cd bin-artifact
+          sha256sum -c SHA256SUMS
+          chmod 0755 out/*
 
       - name: Set image version
         id: version
@@ -66,7 +167,7 @@ jobs:
 
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}
           tags: |
@@ -75,27 +176,62 @@ jobs:
             type=semver,pattern={{version}}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GHCR
         if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push
-        uses: docker/build-push-action@v6
+      # Pushed targets on push/tag/dispatch: registry cache + scoped GHA
+      # cache, both mode=max so intermediate stages (Go build) are cached,
+      # not just the final image layers.
+      - name: Build and push (registry + GHA cache)
+        if: github.event_name != 'pull_request' && matrix.target != 'lane'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: deploy/docker/Dockerfile
           target: ${{ matrix.target }}
-          # lane 只构建校验，不推送（发布 bridge-lane 是部署动作，不属构建车道）。
-          push: ${{ github.event_name != 'pull_request' && matrix.target != 'lane' }}
+          build-contexts: |
+            build=./bin-artifact
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            BRIDGE_BASE_IMAGE=ghcr.io/stickland1101/bridge-acp-base@sha256:c167cd376bfed73a50afe75c8819675a0ef517e0e91905f126104dced45b0823
+          cache-from: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache
+            type=gha,scope=bridge-${{ matrix.target }}
+          cache-to: |
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache,mode=max,ignore-error=true
+            type=gha,mode=max,scope=bridge-${{ matrix.target }},ignore-error=true
+          provenance: false
+          sbom: false
+
+      # PR builds and the unpushed lane target: build-only, GHA cache only.
+      # lane 只构建校验，不推送（发布 bridge-lane 是部署动作，不属构建车道），
+      # 也不写 registry cache，避免 lane 层经 buildcache 标签被间接发布。
+      - name: Build only (GHA cache)
+        if: github.event_name == 'pull_request' || matrix.target == 'lane'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: ${{ matrix.target }}
+          build-contexts: |
+            build=./bin-artifact
+          push: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            BRIDGE_BASE_IMAGE=ghcr.io/stickland1101/bridge-acp-base@sha256:c167cd376bfed73a50afe75c8819675a0ef517e0e91905f126104dced45b0823
+          cache-from: type=gha,scope=bridge-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=bridge-${{ matrix.target }},ignore-error=true
+          provenance: false
+          sbom: false

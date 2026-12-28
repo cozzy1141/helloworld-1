@@ -243,6 +243,17 @@ services:
       BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
       # 与 dash 同一份快照采集（含转录会话计数），接线须与 dash 一致。
       CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
+      # Single-writer marker (RCA 2026-12-28): dash-tasks runs the same
+      # `bridge dash` binary on the shared state volume. Without these it
+      # resolved default_off + the shared marker path and overwrote the
+      # authoritative dash marker every refresh (and double-appended the
+      # evidence ledger). Hard-pinned, not operator-overridable: arming
+      # this service would recreate a second marker writer. The Go-side
+      # default_off no-clobber guard is defense in depth, not a licence
+      # to share the path.
+      BRIDGE_DASH_DB_READ_ENABLE: "0"
+      BRIDGE_DASH_DB_READ_MARKER: "/tmp/dash-db-read-applied.json"
+      BRIDGE_DASH_DB_READ_SHADOW_LEDGER: "/tmp/dash-db-read-shadow.jsonl"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:rw

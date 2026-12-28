@@ -411,7 +411,12 @@ func normalizeConfig(cfg *Config, path string) {
 }
 
 // Config 返回只读配置副本。
-func (r *Router) Config() Config { return r.cfg }
+func (r *Router) Config() Config {
+	if r == nil {
+		return Config{}
+	}
+	return r.cfg
+}
 
 // Reload 从文件重新加载配置并换掉当前 cfg，同时清空健康缓存、失败冷却
 // 计数与复用的 HTTP 客户端（token 改了也要生效）。调用方（dash Settings
@@ -1706,6 +1711,9 @@ func (r *Router) Cached(name string) (client.Health, bool) {
 
 // Invalidate 清掉某个后端的健康缓存，用于失败后立刻重探。
 func (r *Router) Invalidate(name string) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	for k := range r.cache {
 		if backendname.Equal(k, name) {

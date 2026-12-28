@@ -132,6 +132,13 @@ func readDBReadAppliedMarker(path string) (DBReadAppliedMarker, error) {
 // process state. Missing marker + applied=false is a no-op; a marker is only
 // created once the explicit cutover switch is enabled. Existing malformed or
 // over-permissive markers fail closed instead of being silently replaced.
+//
+// reason=default_off means this process was never armed (no explicit flag,
+// no BRIDGE_DASH_DB_READ_ENABLE): it has no authority over the marker and
+// must neither create nor overwrite it. Without this, an unarmed dash
+// process sharing the state volume (e.g. dash-tasks) clobbers the
+// authoritative writer's applied marker every Refresh round. Rollback
+// (rollback_disabled) stays authoritative and still clears applied.
 func syncDBReadAppliedMarker(path string, applied bool, reason string, now time.Time) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -140,6 +147,9 @@ func syncDBReadAppliedMarker(path string, applied bool, reason string, now time.
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "unknown"
+	}
+	if !applied && reason == "default_off" {
+		return nil
 	}
 	if !applied {
 		// default_off = this process was never authorised to speak

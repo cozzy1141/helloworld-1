@@ -407,6 +407,15 @@ func (l *Ledger) register(ctx context.Context, in RegisterInput) (Lane, bool, bo
 			if target == StateQueued {
 				target = ""
 			}
+			// blocked is an explicit stopped-with-reason state, stronger
+			// than stalled: a blocked->stalled hint (queue mirror
+			// "unknown", any caller) is ignored, never an error and
+			// never an illegal_transition row. The transition stays
+			// illegal in the table; reconcile abandons blocked lanes
+			// only past the zombie dwell.
+			if x.State == StateBlocked && target == StateStalled {
+				target = ""
+			}
 		}
 		if target != "" && target != x.State {
 			if !CanTransition(x.State, target) {

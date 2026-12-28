@@ -387,6 +387,12 @@ type EnsureOptions struct {
 	Timeout  time.Duration // 默认 15 分钟（215MB Bun 包在慢链路上可能较久）
 	Logf     func(string, ...any)
 	OnlyPath []string // 只安装提供这些路径的工件（空=全部）
+	// BypassFetchBackoff skips the shared-cache fetch backoff for this one
+	// ensure. The spawn layer sets it only on its measured backoff retry:
+	// it has already waited and owns the queue budget, so the retry must
+	// really re-probe the endpoint instead of counting a cache refusal as
+	// another failure. Uncoordinated ensures keep the shared backoff.
+	BypassFetchBackoff bool
 }
 
 // Ensure 在远端执行幂等安装，返回逐条结果。
@@ -408,10 +414,15 @@ func Ensure(ctx context.Context, c *client.Client, m *Manifest, opts EnsureOptio
 	if opts.Logf != nil {
 		opts.Logf("artifact ensure backend=%s artifacts=%d", c.B.Name, len(m.Artifacts))
 	}
+	var execEnv map[string]string
+	if opts.BypassFetchBackoff {
+		execEnv = map[string]string{"BRIDGE_ARTIFACT_BYPASS_BACKOFF": "1"}
+	}
 	code, err := c.Exec(ctx, client.ExecReq{
 		Argv:     []string{"/bin/sh", "-c", script},
 		Cwd:      opts.Cwd,
 		TimeoutS: int(opts.Timeout / time.Second),
+		Env:      execEnv,
 	}, func(ev client.Event) {
 		switch ev.T {
 		case "out", "err":
@@ -628,15 +639,17 @@ fetch() {
   next_ts=$(_num "$(meta_get "$sha" next)")
   fail_class=$(meta_get "$sha" class)
   [ -n "$fail_class" ] || fail_class=unknown
-  if [ "$until_ts" -gt "$now" ]; then
-    echo "artifact fetch backoff: $sha retry_after=$((until_ts - now))s (class=$fail_class)" >&2
-    release_lock
-    return 3
-  fi
-  if [ "$next_ts" -gt "$now" ]; then
-    echo "artifact fetch backoff: $sha retry_after=$((next_ts - now))s (class=$fail_class)" >&2
-    release_lock
-    return 3
+  if [ "${BRIDGE_ARTIFACT_BYPASS_BACKOFF:-}" != "1" ]; then
+    if [ "$until_ts" -gt "$now" ]; then
+      echo "artifact fetch backoff: $sha retry_after=$((until_ts - now))s (class=$fail_class)" >&2
+      release_lock
+      return 3
+    fi
+    if [ "$next_ts" -gt "$now" ]; then
+      echo "artifact fetch backoff: $sha retry_after=$((next_ts - now))s (class=$fail_class)" >&2
+      release_lock
+      return 3
+    fi
   fi
 
   prev_url=$(meta_get "$sha" url)

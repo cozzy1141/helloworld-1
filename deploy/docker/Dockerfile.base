@@ -1,0 +1,11 @@
+# Go toolchain + module deps 预热层（周更，见 .github/workflows/base-image.yml）。
+# 班次 Dockerfile 的 build stage 改 FROM 此镜像后只剩 COPY . . + go build，
+# go mod download 层跨班次复用。GO_VERSION 与主 Dockerfile 保持一致。
+ARG GO_VERSION=1.27
+FROM golang:${GO_VERSION}-alpine AS go-base
+WORKDIR /src
+RUN apk add --no-cache git ca-certificates
+COPY go.mod go.sum ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go mod download

@@ -37,3 +37,22 @@ __pycache__/
 
 # 本地产物：taste 学习目录由工具管理，不入库
 /.commandcode/
+
+# 高风险清除P2(2026-12-27): reports结算/证据出仓,禁再入库
+/reports/
+reports/**
+# 密钥通配: 任何层级
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*
+**/.env
+**/.env.*
+!**/.env.example
+!**/*.env.example
+**/*.token
+**/credentials*.json
+**/*secret*.json
+*.log

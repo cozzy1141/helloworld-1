@@ -105,7 +105,7 @@ func TestSpawnPromptOnlyNoNeedleRequeued(t *testing.T) {
 		var total int
 		if err := l.store.SQL().QueryRowContext(ctx,
 			`SELECT count(*) FROM lane_queue WHERE dispatch_id=?`,
-			"spawn-cancelled-requeue:"+c.laneID).Scan(&total); err != nil {
+			"spawn-cancelled-requeue:"+c.laneID+":g1").Scan(&total); err != nil {
 			t.Fatal(err)
 		}
 		if c.wantRequeue {
@@ -116,7 +116,7 @@ func TestSpawnPromptOnlyNoNeedleRequeued(t *testing.T) {
 			var promptRef string
 			if err := l.store.SQL().QueryRowContext(ctx,
 				`SELECT COALESCE(prompt_ref,'') FROM lane_queue WHERE dispatch_id=?`,
-				"spawn-cancelled-requeue:"+c.laneID).Scan(&promptRef); err != nil {
+				"spawn-cancelled-requeue:"+c.laneID+":g1").Scan(&promptRef); err != nil {
 				t.Fatal(err)
 			}
 			if promptRef != c.ref {

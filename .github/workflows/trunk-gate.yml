@@ -1,0 +1,661 @@
+# trunk-gate: 自研 speculative prefix batch 组合门 (trunk 替换 beta)
+#
+# 背景: GitHub 原生 merge queue 个人号不可用, 故自研:
+#   短分支 cand/* -> 本 workflow 组合门并行验 -> FF main -> dispatch docker.yml 构建
+#   -> 部署指针 -> canary (后两步不在本文件内).
+#
+# 用法 (workflow_dispatch):
+#   candidates_json: 有序候选数组, 例:
+#     [{"id":"cand-foo","sha":"<40位hex>","depends":[]},
+#      {"id":"cand-bar","sha":"<40位hex>","depends":["cand-foo"]}]
+#     - id: ^[A-Za-z0-9][A-Za-z0-9._-]*$, 全局唯一
+#     - sha: 已 push 到远端 (cand/* 分支) 的 commit, 必须 40 位全 hex (短 sha 拒)
+#     - depends: 只能依赖排在自己前面的候选 (前缀性质), 否则 plan 直接红
+#   dry_run: 默认 true, 只验不 FF、不 dispatch 构建. 确认无误后显式传 false.
+#
+# 语义:
+#   gate matrix 并行验每个前缀 Pk = main + c1..ck (max-parallel 12):
+#     逐个 merge 候选 -> go build ./... -> go vet ./... -> 定向 go test
+#     (改动 .go 文件所在包; go.mod/go.sum 变更则 ./...).
+#     冲突/红都写 verdict artifact (verdict-<k>-<id>/verdict.json + gate.log;
+#     文件写 $RUNNER_TEMP 不写仓根, 防与候选同名文件碰撞假红),
+#     gate job 本身以红退出, land 用 always() 照常收 verdict.
+#   land (concurrency=trunk-land 全局串行; 注意 GitHub 同 group 只保留一个 pending,
+#     第三个 land 到达会取消已排队者且该班无 verdict 静默消失 -> keeper 必须单飞
+#     dispatch: 上一班 run 结束才派下一班, 被取消的 pending 班须整班重派):
+#     取最大连续绿前缀 K (首个红/缺 verdict 处截断, 其后候选全部踢出待重排;
+#     中间红而更长前缀绿也不 land, 避免把红候选夹带进 main).
+#     在 land runner 上按同序重演 merge c1..cK, 校验所得 tree hash 与 gate
+#     verdict 的 tree_sha 一致 (保证 land 的树 == 被验过的树), 再 FF push main.
+#     main 若在 gate 期间被推进 (base_sha != 当前 main), 判 stale 中止, 需重派.
+#     land 成功后 gh workflow run docker.yml --ref main 触发构建
+#     (GITHUB_TOKEN 的 push 本身不触发其他 workflow, 故必须显式 dispatch;
+#      前提: docker.yml 有 workflow_dispatch 触发器).
+#     踢出/land 结果写 land-verdict artifact + step summary.
+#
+# 前提/注意:
+#   - main 若有 branch protection / ruleset 要求 PR, github-actions 的 FF push
+#     会被拒; 需给 GitHub Actions 留 bypass 或改 ruleset 只禁 force-push/删除.
+#   - 候选 sha 必须已在远端可达 (cand/* 分支已 push), 否则 gate fetch 不到判红.
+
+name: trunk-gate
+
+"on":
+  workflow_dispatch:
+    inputs:
+      candidates_json:
+        description: '有序候选 JSON: [{"id":"cand-x","sha":"<hex>","depends":[]}]'
+        required: true
+        type: string
+      dry_run:
+        description: "true=只验不 FF main / 不 dispatch 构建"
+        required: false
+        type: boolean
+        default: true
+      dispatch_docker:
+        description: "land 成功后是否 dispatch docker.yml 构建"
+        required: false
+        type: boolean
+        default: true
+
+# 默认只读; land job 单独放宽到 contents:write + actions:write.
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan (validate + matrix)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      count: ${{ steps.plan.outputs.count }}
+      candidates: ${{ steps.plan.outputs.candidates }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # plan 不 fetch/push, token 不落盘.
+          persist-credentials: false
+
+      - name: Validate candidates and build prefix matrix
+        id: plan
+        env:
+          CANDIDATES_JSON: ${{ inputs.candidates_json }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          def fail(msg):
+              print(f"::error::{msg}")
+              sys.exit(1)
+
+          raw = os.environ.get("CANDIDATES_JSON", "").strip()
+          try:
+              cands = json.loads(raw)
+          except Exception as e:
+              fail(f"candidates_json 不是合法 JSON: {e}")
+          if not isinstance(cands, list) or not cands:
+              fail("candidates_json 必须是非空数组")
+          if len(cands) > 200:
+              fail(f"候选数 {len(cands)} 超过 matrix 上限余量 200, 请分批")
+
+          id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+          sha_re = re.compile(r"^[0-9a-fA-F]{40}$")  # 短 sha fetch 不到且可能歧义, 强制全长
+          seen = {}
+          seen_sha = {}
+          norm = []
+          for i, c in enumerate(cands):
+              if not isinstance(c, dict):
+                  fail(f"candidates[{i}] 不是对象")
+              cid, sha = c.get("id"), c.get("sha")
+              deps = c.get("depends") or []
+              if not isinstance(cid, str) or not id_re.match(cid) or len(cid) > 64:
+                  fail(f"candidates[{i}].id 不合法: {cid!r}")
+              if cid in seen:
+                  fail(f"候选 id 重复: {cid}")
+              if not isinstance(sha, str) or not sha_re.match(sha):
+                  fail(f"候选 {cid} 的 sha 不合法 (须 40 位 hex): {sha!r}")
+              if sha.lower() in seen_sha:
+                  fail(f"候选 {cid} 与 {seen_sha[sha.lower()]} sha 重复 ({sha.lower()}), 重复候选 merge no-op 会假 land")
+              seen_sha[sha.lower()] = cid
+              if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+                  fail(f"候选 {cid} 的 depends 必须是 id 字符串数组")
+              for d in deps:
+                  if d not in seen:
+                      fail(f"候选 {cid} 依赖 {d}, 但它不在更前面 (前缀性质要求依赖先行)")
+              seen[cid] = i
+              norm.append({"id": cid, "sha": sha.lower(), "depends": deps})
+
+          base_sha = subprocess.check_output(
+              ["git", "rev-parse", "HEAD"], text=True).strip()
+
+          # 已合入 main 的候选 merge no-op 判 green 会假 land + 白构建, plan 直接拒.
+          # fetch-depth: 0 全历史在本地: 祖先对象必在本地, 对象缺失即非祖先.
+          for c in norm:
+              have = subprocess.run(["git", "cat-file", "-e", f"{c['sha']}^{{commit}}"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL).returncode == 0
+              if have and subprocess.run(
+                      ["git", "merge-base", "--is-ancestor", c["sha"], "HEAD"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL).returncode == 0:
+                  fail(f"候选 {c['id']} ({c['sha']}) 已是 main 祖先 (已合入), 拒绝假 land")
+
+          include = []
+          for k in range(1, len(norm) + 1):
+              include.append({
+                  "k": k,
+                  "id": norm[k - 1]["id"],
+                  "sha": norm[k - 1]["sha"],
+                  "prefix": [{"id": c["id"], "sha": c["sha"]} for c in norm[:k]],
+              })
+
+          out = os.environ["GITHUB_OUTPUT"]
+          with open(out, "a") as f:
+              f.write(f"count={len(norm)}\n")
+              f.write(f"base_sha={base_sha}\n")
+              f.write("matrix<<EOF_MATRIX\n")
+              f.write(json.dumps({"include": include}) + "\n")
+              f.write("EOF_MATRIX\n")
+              f.write("candidates<<EOF_CANDS\n")
+              f.write(json.dumps(norm) + "\n")
+              f.write("EOF_CANDS\n")
+
+          print(f"base main = {base_sha}")
+          for c in norm:
+              print(f"  candidate {c['id']} @ {c['sha']} depends={c['depends']}")
+          PY
+
+      - name: Schema guard (A门#8 migration collision / registry)
+        # main 已占用迁移 + 各候选相对 base 的迁移 diff 喂 schema_guard:
+        # 撞号/drift/同表双建/非法名 REJECT 整班拒, 输入缺失 UNKNOWN 同拒 (不填 0).
+        # registry 占用登记行落 artifact + summary, 为关闭 #8 的真行证据.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATES: ${{ steps.plan.outputs.candidates }}
+          BASE_SHA: ${{ steps.plan.outputs.base_sha }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, re, subprocess, sys
+          tmp = os.environ.get("RUNNER_TEMP", "/tmp")
+          cands = json.loads(os.environ["CANDIDATES"]); base = os.environ["BASE_SHA"]
+          tok = os.environ.get("GH_TOKEN", ""); hdr = []
+          if tok:
+              basic = base64.b64encode(f"x-access-token:{tok}".encode()).decode()
+              hdr = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
+          def git(*a, check=True):
+              p = subprocess.run(["git", *hdr, *a], capture_output=True)
+              if check and p.returncode != 0:
+                  print(f"::error::git {' '.join(a)} 失败: {p.stderr.decode('utf-8','ignore')[:500]}"); sys.exit(2)
+              return p
+          git("fetch", "--no-tags", "origin", "+refs/heads/cand/*:refs/remotes/origin/cand/*", check=False)
+          CREATE = re.compile(r'CREATE TABLE(?: IF NOT EXISTS)?\s+["`]?\w+', re.I)
+          def mig_files(ref, paths):
+              out = []
+              for path in paths:
+                  if "migration_" not in path: continue
+                  data = git("show", f"{ref}:{path}").stdout
+                  creates = [re.sub(r'.*\s', '', m.group(0)).strip('"`') for m in CREATE.finditer(data.decode('utf-8','ignore'))]
+                  out.append({"path": path, "sha256": hashlib.sha256(data).hexdigest(), "creates": creates})
+              return out
+          main_paths = git("ls-tree", "-r", "--name-only", base).stdout.decode().splitlines()
+          main_files = mig_files(base, [p for p in main_paths if re.search(r'migration_\d{14}_[a-z0-9_]+\.go$', p)])
+          for f in main_files:
+              f["id"] = re.search(r'migration_(\d{14})_', f["path"]).group(1)
+          cand_in = []
+          for c in cands:
+              have = git("cat-file", "-e", f"{c['sha']}^{{commit}}", check=False).returncode == 0
+              if not have:
+                  git("fetch", "--no-tags", "origin", c["sha"], check=False)
+                  have = git("cat-file", "-e", f"{c['sha']}^{{commit}}", check=False).returncode == 0
+              if not have:
+                  print(f"::error::候选 {c['id']} {c['sha']} 不可达, schema UNKNOWN 整班拒"); sys.exit(2)
+              changed = git("diff", "--name-only", f"{base}...{c['sha']}").stdout.decode().splitlines()
+              cand_in.append({"id": c["id"], "files": mig_files(c["sha"], changed)})
+          inp = os.path.join(tmp, "schema-input.json")
+          json.dump({"main": main_files, "candidates": cand_in}, open(inp, "w"))
+          p = subprocess.run(["python3", "scripts/trunk/schema_guard.py", "--judge-file", inp],
+                             capture_output=True, text=True)
+          print(p.stdout); print(p.stderr, file=sys.stderr)
+          verdict = json.loads(p.stdout) if p.stdout.strip() else {"verdict": "UNKNOWN", "reason": "guard_no_output"}
+          verdict.update({"base_sha": base, "candidates": [c["id"] for c in cands],
+                          "main_migrations": len(main_files)})
+          json.dump(verdict, open(os.path.join(tmp, "schema-verdict.json"), "w"), indent=2, ensure_ascii=False)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"## schema guard: {verdict['verdict']}\n")
+              for r in verdict.get("registry", []):
+                  f.write(f"- registry {r['id']}_{r['name']} owner={r['owner']} sha256={r['sha256'][:12]}\n")
+              for r in verdict.get("rejects", []):
+                  f.write(f"- REJECT {r}\n")
+          if p.returncode != 0:
+              print(f"::error::schema guard {verdict['verdict']} 整班拒 (rc={p.returncode})"); sys.exit(p.returncode)
+          PY
+
+      - name: Upload schema verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: schema-verdict
+          path: ${{ runner.temp }}/schema-verdict.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  gate:
+    name: "gate P${{ matrix.k }} (${{ matrix.id }})"
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Checkout base main (pinned sha)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.base_sha }}
+          fetch-depth: 0
+          # gate 要跑候选 go test 代码: token 绝不落 .git/config.
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          # 候选代码可写坏共享 Go cache 污染后续班次 (key 只绑 go.sum), 关 cache.
+          cache: false
+
+      - name: Fetch candidate refs (token only in this step)
+        # persist-credentials=false 后 verify 步无 token; fetch 在此步用
+        # extraheader 完成 (私有仓亦可), token 不进 .git/config、不进 verify env.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREFIX_JSON: ${{ toJSON(matrix.prefix) }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, subprocess
+          tok = os.environ.get("GH_TOKEN", "")
+          hdr = []
+          if tok:
+              basic = base64.b64encode(f"x-access-token:{tok}".encode()).decode()
+              hdr = ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
+          def fetch(*refs):
+              subprocess.run(["git", *hdr, "fetch", "--no-tags", "origin", *refs],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          fetch("+refs/heads/cand/*:refs/remotes/origin/cand/*")
+          for c in json.loads(os.environ["PREFIX_JSON"]):
+              have = subprocess.run(["git", "cat-file", "-e", f"{c['sha']}^{{commit}}"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL).returncode == 0
+              if not have:
+                  fetch(c["sha"])  # 失败不在此判红, verify 步 missing_commit 统一判定
+          PY
+
+      - name: Merge prefix and verify (build / vet / targeted test)
+        id: verify
+        env:
+          K: ${{ matrix.k }}
+          CAND_ID: ${{ matrix.id }}
+          CAND_SHA: ${{ matrix.sha }}
+          PREFIX_JSON: ${{ toJSON(matrix.prefix) }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys, time
+
+          k = int(os.environ["K"])
+          prefix = json.loads(os.environ["PREFIX_JSON"])
+          base_sha = os.environ["BASE_SHA"]
+          tmp = os.environ.get("RUNNER_TEMP", "/tmp")  # 写仓根会与候选同名文件碰撞假红
+          log = open(os.path.join(tmp, "gate.log"), "w")
+
+          def run(cmd, **kw):
+              log.write(f"\n$ {' '.join(cmd)}\n"); log.flush()
+              p = subprocess.run(cmd, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True, **kw)
+              log.write(p.stdout or ""); log.flush()
+              return p
+
+          def git_out(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          verdict = {
+              "k": k,
+              "id": os.environ["CAND_ID"],
+              "sha": os.environ["CAND_SHA"],
+              "prefix_ids": [c["id"] for c in prefix],
+              "base_sha": base_sha,
+              "head_sha": None,
+              "tree_sha": None,
+              "status": "error",
+              "failed_step": None,
+              "detail": "",
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "finished_at": None,
+          }
+
+          def finish(status, failed_step=None, detail=""):
+              verdict["status"] = status
+              verdict["failed_step"] = failed_step
+              verdict["detail"] = detail[:2000]
+              verdict["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+              try:
+                  verdict["head_sha"] = git_out("rev-parse", "HEAD")
+                  verdict["tree_sha"] = git_out("rev-parse", "HEAD^{tree}")
+              except Exception:
+                  pass
+              with open(os.path.join(tmp, "verdict.json"), "w") as f:
+                  json.dump(verdict, f, indent=2, ensure_ascii=False)
+              print(json.dumps(verdict, indent=2, ensure_ascii=False))
+              log.close()
+              sys.exit(0 if status == "green" else 1)
+
+          run(["git", "config", "user.name", "github-actions[bot]"])
+          run(["git", "config", "user.email",
+               "41898282+github-actions[bot]@users.noreply.github.com"])
+          # 候选 commit 在 cand/* 分支上; 全量 fetch 分支, 缺失再按 sha 抓.
+          run(["git", "fetch", "--no-tags", "origin",
+               "+refs/heads/cand/*:refs/remotes/origin/cand/*"])
+
+          for c in prefix:
+              sha = c["sha"]
+              have = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL).returncode == 0
+              if not have:
+                  run(["git", "fetch", "--no-tags", "origin", sha])
+                  have = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL).returncode == 0
+              if not have:
+                  finish("missing_commit", "fetch",
+                         f"候选 {c['id']} 的 {sha} 在远端不可达 (cand/* 分支未 push?)")
+              full = git_out("rev-parse", f"{sha}^{{commit}}")
+              # 已在当前前缀 HEAD 祖先链 (已合入 main 或被前一候选包含):
+              # merge no-op 判 green 是假 land, 判红踢出.
+              if subprocess.run(["git", "merge-base", "--is-ancestor", full, "HEAD"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode == 0:
+                  finish("already_merged", "merge",
+                         f"候选 {c['id']} ({full}) 已是当前前缀祖先 (已合入/被前候选包含), 拒绝假 land")
+              p = run(["git", "merge", "--no-ff", "--no-edit",
+                       "-m", f"trunk-gate: merge {c['id']} ({full})", full])
+              if p.returncode != 0:
+                  conflicted = git_out("diff", "--name-only", "--diff-filter=U")
+                  run(["git", "merge", "--abort"])
+                  finish("conflict", "merge",
+                         f"merge {c['id']} ({full}) 冲突文件: {conflicted or '(见 gate.log)'}")
+
+          p = run(["go", "build", "./..."])
+          if p.returncode != 0:
+              finish("build_fail", "go build ./...", (p.stdout or "")[-1500:])
+
+          p = run(["go", "vet", "./..."])
+          if p.returncode != 0:
+              finish("vet_fail", "go vet ./...", (p.stdout or "")[-1500:])
+
+          changed = git_out("diff", "--name-only", f"{base_sha}...HEAD").splitlines()
+          if any(f in ("go.mod", "go.sum") for f in changed):
+              test_pkgs = ["./..."]
+          else:
+              dirs = sorted({os.path.dirname(f) or "." for f in changed
+                             if f.endswith(".go") and not f.startswith("vendor/")})
+              test_pkgs = ["." if d == "." else f"./{d}/..." for d in dirs]
+          if test_pkgs:
+              p = run(["go", "test", "-count=1", *test_pkgs])
+              if p.returncode != 0:
+                  finish("test_fail", f"go test {' '.join(test_pkgs)}",
+                         (p.stdout or "")[-1500:])
+          else:
+              log.write("\n(no changed .go packages; targeted test skipped)\n")
+
+          finish("green")
+          PY
+
+      - name: Upload verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verdict-${{ matrix.k }}-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/verdict.json
+            ${{ runner.temp }}/gate.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  land:
+    name: land (FF main + dispatch docker)
+    needs: [plan, gate]
+    # gate 红也要收 verdict 做踢出判定; plan 红则无从 land.
+    # !cancelled(): always() 在 run 被取消时仍执行, 取消本意停班绝不能 land.
+    if: ${{ !cancelled() && always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # 全局串行 land. 注意: GitHub 同 group 只保留一个 pending, 第三个 land
+    # 到达会取消已排队者 (该班无 verdict 静默消失). keeper 必须单飞 dispatch:
+    # 上一班 run 结束才派下一班; 被取消的 pending 班须整班重派, 不得假设排队不丢.
+    concurrency:
+      group: trunk-land
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: write
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      landed_ids: ${{ steps.decide.outputs.landed_ids }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # land 需 FF push 故保留 credentials; land 只 merge 不跑候选代码.
+
+      - name: Download gate verdicts
+        # 缺 verdict 按红处理 (截断前缀), 下载不全只会缩小 land 范围, 不会误 land.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: verdict-*
+          path: ${{ runner.temp }}/artifacts
+
+      - name: Decide largest contiguous green prefix
+        id: decide
+        env:
+          CANDIDATES: ${{ needs.plan.outputs.candidates }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          python3 - <<'PY'
+          import glob, json, os, subprocess, sys
+
+          cands = json.loads(os.environ["CANDIDATES"])
+          base_sha = os.environ["BASE_SHA"]
+          dry_run = os.environ["DRY_RUN"] == "true"
+
+          verdicts = {}
+          for path in glob.glob(os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "artifacts/*/verdict.json")):
+              try:
+                  with open(path) as f:
+                      v = json.load(f)
+                  verdicts[int(v["k"])] = v
+              except Exception as e:
+                  print(f"::warning::verdict 解析失败 {path}: {e}")
+
+          # 最大连续绿前缀: 首个非绿/缺失处截断.
+          green_k = 0
+          for k in range(1, len(cands) + 1):
+              v = verdicts.get(k)
+              if v and v.get("status") == "green" and v.get("base_sha") == base_sha:
+                  green_k = k
+              else:
+                  break
+
+          subprocess.run(["git", "fetch", "--no-tags", "origin", "main"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          current_main = subprocess.check_output(
+              ["git", "rev-parse", "FETCH_HEAD"], text=True).strip()
+          stale = current_main != base_sha
+
+          landed = cands[:green_k]
+          kicked = []
+          for i, c in enumerate(cands[green_k:], start=green_k + 1):
+              v = verdicts.get(i)
+              if i == green_k + 1:
+                  reason = (f"前缀 P{i} {v['status']}" if v else f"前缀 P{i} 无 verdict")
+                  if v and v.get("failed_step"):
+                      reason += f" @ {v['failed_step']}"
+              else:
+                  reason = f"排在首个红前缀之后, 本轮踢出待重排 (P{i}=" + \
+                           (v["status"] if v else "no-verdict") + ")"
+              kicked.append({**c, "reason": reason})
+
+          if green_k == 0:
+              action = "none"
+          elif stale:
+              action = "stale"
+          elif dry_run:
+              action = "dry-run"
+          else:
+              action = "land"
+
+          land_verdict = {
+              "action": action,
+              "dry_run": dry_run,
+              "base_sha": base_sha,
+              "current_main": current_main,
+              "green_prefix_k": green_k,
+              "expected_tree_sha": (verdicts[green_k].get("tree_sha")
+                                    if green_k else None),
+              "landed": landed,
+              "kicked": kicked,
+              "verdicts": [verdicts.get(k) for k in range(1, len(cands) + 1)],
+          }
+          with open(os.path.join(os.environ.get("RUNNER_TEMP", "/tmp"), "land-verdict.json"), "w") as f:
+              json.dump(land_verdict, f, indent=2, ensure_ascii=False)
+
+          lines = ["## trunk-gate land verdict", "",
+                   f"- action: **{action}** (dry_run={dry_run})",
+                   f"- base main: `{base_sha}`",
+                   f"- current main: `{current_main}`" + ("  **STALE**" if stale else ""),
+                   f"- green prefix: P{green_k} / {len(cands)}", "",
+                   "| k | candidate | prefix verdict | outcome |",
+                   "|---|---|---|---|"]
+          for i, c in enumerate(cands, start=1):
+              v = verdicts.get(i)
+              st = v["status"] if v else "no-verdict"
+              outcome = "land" if i <= green_k else "kicked"
+              lines.append(f"| {i} | {c['id']} | {st} | {outcome} |")
+          if kicked:
+              lines += ["", "### kicked (待重排/修复后重新 dispatch)"]
+              lines += [f"- {c['id']}: {c['reason']}" for c in kicked]
+          summary = "\n".join(lines) + "\n"
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(summary)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"action={action}\n")
+              f.write(f"green_k={green_k}\n")
+              f.write("landed_ids=" + ",".join(c["id"] for c in landed) + "\n")
+              f.write("landed_json<<EOF_LANDED\n")
+              f.write(json.dumps(landed) + "\nEOF_LANDED\n")
+              f.write(f"expected_tree_sha={land_verdict['expected_tree_sha'] or ''}\n")
+          PY
+
+      - name: Upload land verdict
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: land-verdict
+          path: ${{ runner.temp }}/land-verdict.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Replay merges, verify tree, FF push main
+        if: steps.decide.outputs.action == 'land'
+        env:
+          LANDED_JSON: ${{ steps.decide.outputs.landed_json }}
+          BASE_SHA: ${{ needs.plan.outputs.base_sha }}
+          EXPECTED_TREE_SHA: ${{ steps.decide.outputs.expected_tree_sha }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --no-tags origin main \
+            '+refs/heads/cand/*:refs/remotes/origin/cand/*'
+          # 二次确认 main 未被推进 (decide 与 push 之间仍有窗口, 靠 FF 本身兜底).
+          if [ "$(git rev-parse FETCH_HEAD)" != "$BASE_SHA" ]; then
+            echo "::error::main 已推进 (stale), 中止 land, 请重新 dispatch trunk-gate"
+            exit 1
+          fi
+          git checkout --detach "$BASE_SHA"
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          for c in json.loads(os.environ["LANDED_JSON"]):
+              sha = c["sha"]
+              have = subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL).returncode == 0
+              if not have:
+                  subprocess.run(["git", "fetch", "--no-tags", "origin", sha])
+              full = subprocess.check_output(
+                  ["git", "rev-parse", f"{sha}^{{commit}}"], text=True).strip()
+              if subprocess.run(["git", "merge-base", "--is-ancestor", full, "HEAD"],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode == 0:
+                  print(f"::error::候选 {c['id']} ({full}) 已是祖先 (已合入), 拒绝假 land, 中止")
+                  sys.exit(1)
+              p = subprocess.run(["git", "merge", "--no-ff", "--no-edit",
+                                  "-m", f"trunk-gate: merge {c['id']} ({full})", full])
+              if p.returncode != 0:
+                  print(f"::error::重演 merge {c['id']} 失败 (gate 时绿, 环境漂移?), 中止")
+                  sys.exit(1)
+          PY
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          if [ "$tree" != "$EXPECTED_TREE_SHA" ]; then
+            echo "::error::重演 tree $tree != gate 验过的 tree $EXPECTED_TREE_SHA, 中止 land"
+            exit 1
+          fi
+          new_head="$(git rev-parse HEAD)"
+          echo "FF main: $BASE_SHA -> $new_head (tree $tree)"
+          git push origin "HEAD:refs/heads/main"
+          remote_head="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$remote_head" != "$new_head" ]; then
+            echo "::error::push 后远端 main=$remote_head, 期望 $new_head"
+            exit 1
+          fi
+          echo "landed main = $new_head" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dispatch docker build
+        if: steps.decide.outputs.action == 'land' && inputs.dispatch_docker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh workflow run docker.yml --ref main
+          echo "dispatched docker.yml @ main" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report non-land outcome
+        if: steps.decide.outputs.action != 'land'
+        env:
+          ACTION: ${{ steps.decide.outputs.action }}
+          LANDED_IDS: ${{ steps.decide.outputs.landed_ids }}
+        run: |
+          case "$ACTION" in
+            dry-run)
+              echo "dry_run: 将 FF land [$LANDED_IDS], 未 push / 未 dispatch 构建." ;;
+            none)
+              echo "::error::无绿前缀, 全部候选踢出, main 未动."
+              exit 1 ;;
+            stale)
+              echo "::error::main 在 gate 期间被推进, 本轮 verdict 作废, 请重新 dispatch."
+              exit 1 ;;
+            *)
+              echo "::error::未知 action: $ACTION"
+              exit 1 ;;
+          esac
