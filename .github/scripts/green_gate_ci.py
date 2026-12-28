@@ -43,6 +43,17 @@ def changed_pkgs(base):
     pkgs = sorted({"./" + str(Path(f).parent) for f in r["out"].splitlines() if f.endswith(".go")})
     return [p for p in pkgs if p != "./."]
 
+def mutation_cmd(base, threshold, explicit_pkgs):
+    # 默认 --diff 只变异 diff 触及行 (整包 gremlins PR#148 timeout900); 显式 MUTATION_PKGS 按包整包跑
+    head = "~/go/bin/gremlins unleash"
+    if explicit_pkgs:
+        return f"{head} --timeout-coefficient 2 --threshold-efficacy {threshold} " + " ".join(explicit_pkgs)
+    return f"{head} --diff {base} --timeout-coefficient 2 --threshold-efficacy {threshold}"
+
+def mutation_status(rc):
+    # gremlins exit20 = 无可变异目标 (diff 无 Go 变更行), 记 skipped 不 fail
+    return {0: "pass", 20: "skipped", 124: "timeout"}.get(rc, "fail")
+
 def changed_py_tests(base):
     r = run(f"git diff --name-only {base}...HEAD -- ':(glob)**/test_*.py' ':(glob)**/*_test.py'")
     return [f for f in r["out"].splitlines() if f.endswith(".py")]
@@ -88,15 +99,17 @@ def main():
     sc = skip_cover_gate(base); cmds.append({"cmd": "skip_cover_gate", "rc": sc["rc"], "dur_s": 0})
     # 变异: gremlins 对改动包, 阈值门
     threshold = float(os.environ.get("MUTATION_THRESHOLD", "90"))
-    pkgs = [p for p in os.environ.get("MUTATION_PKGS", "").split(",") if p] or changed_pkgs(base)
-    mut = {"pkgs": pkgs, "threshold": threshold, "score": None, "status": "skipped"}
+    explicit = [p for p in os.environ.get("MUTATION_PKGS", "").split(",") if p]
+    pkgs = explicit or changed_pkgs(base)
+    mut = {"pkgs": pkgs, "threshold": threshold, "score": None, "status": "skipped",
+           "mode": "pkgs" if explicit else "diff"}
     if pkgs and build["rc"] == 0:
         run("go install github.com/go-gremlins/gremlins/cmd/gremlins@latest", timeout=300, stage="mutation-install")
-        m = run(f"~/go/bin/gremlins unleash --timeout-coefficient 2 --threshold-efficacy {threshold} " + " ".join(pkgs), timeout=900, stage="mutation")
+        m = run(mutation_cmd(base, threshold, explicit), timeout=900, stage="mutation")
         cmds.append(m)
         hit = re.search(r"[Ee]fficacy[^0-9]*([\d.]+)\s*%", m["out"])
         mut["score"] = float(hit.group(1)) if hit else None
-        mut["status"] = "timeout" if m["rc"] == 124 else ("pass" if m["rc"] == 0 else "fail")
+        mut["status"] = mutation_status(m["rc"])
     env = {"schema_version": 2, "row_id": os.environ.get("ROW_ID", "ci"),
            "base_sha": base, "candidate_tree": head, "head_sha": head,
            "build_rc": build["rc"],
