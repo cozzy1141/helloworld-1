@@ -1,0 +1,27 @@
+account-node-daemon
+Copyright 2026 bridge-colab contributors
+
+This product includes software developed by the
+multi-agent-account-manager (叠号 / diehao) project
+(https://github.com/ldjx7/multi-agent-account-manager),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Extracted from upstream commit d71eb8013864de60a91edf802faf8940b8847061:
+- src/protocol_muse.rs   (upstream src-tauri/src/protocol_muse.rs, verbatim + header)
+- src/protocol_client.rs (upstream src-tauri/src/protocol_client.rs, verbatim + header)
+- src/storage.rs         (four types verbatim from upstream storage.rs)
+- src/providers.rs       (ProviderId subset of upstream providers.rs)
+- src/platform.rs        (new_reqwest_client_builder_with_alpn from upstream platform.rs,
+                          native root certs merge dropped, webpki roots only)
+- src/extensions.rs      (community-edition behavior; upstream private
+                          extensions are NOT included)
+- src/observability.rs   (minimal stderr sink replacing upstream ring buffer)
+- src/proxy_bridge.rs    (minimal direct + HTTP CONNECT replacement for the
+                          upstream sing-box proxy bridge; socks5 and rotating
+                          templates are rejected explicitly)
+
+New code written for this daemon: src/main.rs, src/accounts.rs,
+Cargo.toml, Dockerfile, compose.yaml.
+
+Modifications are described in each file header. No upstream trademarks
+are used to endorse this product.

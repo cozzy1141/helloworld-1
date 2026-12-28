@@ -1,0 +1,26 @@
+# Fragment for the new server (8.221.108.244): loopback only, never public.
+# ACCOUNT_NODE_TOKEN comes from the host env-file (mode 600), never inline.
+services:
+  account-node:
+    build: .
+    image: account-node-daemon:0.1.0
+    container_name: account-node
+    restart: unless-stopped
+    mem_limit: 512m
+    env_file:
+      - /home/collin/.config/bridge/account-node.env
+    environment:
+      ACCOUNT_NODE_PORT: "19733"
+      ACCOUNT_NODE_DATA: /data/accounts.json
+    ports:
+      - "127.0.0.1:19733:19733"
+    volumes:
+      - account-node-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  account-node-data:
