@@ -41,7 +41,7 @@ func MapWorkdir(workingDir string) (project string, folderID int, err error) {
 	if !ok {
 		return "", 0, fmt.Errorf("%w: %s", errUnknownWorkdir, d)
 	}
-	return m.Project, m.FolderID, nil
+	return m.Project, guardFolderID(m.FolderID), nil
 }
 
 // WorkdirsForProject is the reverse of MapWorkdir for the single-project
