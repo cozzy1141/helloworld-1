@@ -80,7 +80,7 @@ def skip_cover_gate(base):
     diff = run(f"git diff {base}...HEAD")
     Path("/tmp/skip-cover.diff").write_text(diff["out"])
     enforce = os.environ.get("SKIP_COVER_ENFORCE") == "1"
-    r = run(f"python3 {script} --diff /tmp/skip-cover.diff" + (" --enforce" if enforce else ""))
+    r = run(_skip_cover_cmd(script, enforce))
     return _gate("enforce" if enforce else "shadow", r)
 
 def main():
