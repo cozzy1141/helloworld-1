@@ -40,9 +40,10 @@ func classifyArtifactFailure(err error) artifactFailureInfo {
 		info.Exit, _ = strconv.Atoi(m[1])
 	}
 	info.Detail = artifactFailureDetail(msg)
+	// needles are lowercase literals matched against the lowered message.
 	has := func(needles ...string) bool {
 		for _, n := range needles {
-			if strings.Contains(lower, strings.ToLower(n)) {
+			if strings.Contains(lower, n) {
 				return true
 			}
 		}
@@ -50,44 +51,41 @@ func classifyArtifactFailure(err error) artifactFailureInfo {
 	}
 	// Global config/manifest errors are deterministic and must keep an
 	// explicit, named fatal so operations can fix the manifest once instead
-	// of silently probing every backend forever.
-	if info.Exit == 2 || has(
+	// of silently probing every backend forever. Exit codes are the
+	// contract: ensure script exit 2 = invalid manifest, exit 3 = backend
+	// download failure, exit 4 = missing after unpack. A nonzero exit other
+	// than 2 is backend-local even when its text mentions "manifest" —
+	// classifying it global would fatal-cancel the spawn with no candidate
+	// switch, breaker, or backoff (plan-adaa14a9). Text needles therefore
+	// only apply when no exit code was reported (local config load).
+	if info.Exit == 2 || (info.Exit == 0 && has(
 		"artifact config invalid",
-		"invalid manifest",
 		"没有提供",
 		"未声明",
 		"清单中没有工件",
 		"清单里没有",
 		"manifest",
-	) {
+	)) {
 		info.Class = "config"
 		info.Global = true
 		info.Code = "artifact_config_invalid"
 		return info
 	}
-	switch {
-	case has("sha256 mismatch", "checksum", "版本"):
-		info.Class = "version"
-	case has(
-		"returned error: 403", "returned error: 401",
-		"http 403", "http 401", "status 403", "status 401",
-		"repo-not-allowed", "forbidden", "permission", "权限", "unauthorized",
-	):
-		info.Class = "permission"
-	case has("no space left", "disk quota", "enospc", "磁盘", "空间不足", "quota exceeded"):
-		info.Class = "disk"
-	case has(
-		"missing after unpack", "missing required", "404",
-		"not found", "不存在", "缺失", "缺少",
-	):
-		info.Class = "missing"
-	case has(
-		"download failed", "curl exit=", "curl: (", "timeout", "timed out",
-		"connection", "network", "temporary failure", "try again",
-	):
-		info.Class = "network"
-	default:
-		info.Class = "unknown"
+	// Ordered: first matching class wins (version before permission etc.).
+	for _, tc := range []struct {
+		class   string
+		needles []string
+	}{
+		{"version", []string{"sha256 mismatch", "checksum", "版本"}},
+		{"permission", []string{"returned error: 403", "returned error: 401", "http 403", "http 401", "status 403", "status 401", "repo-not-allowed", "forbidden", "permission", "权限", "unauthorized"}},
+		{"disk", []string{"no space left", "disk quota", "enospc", "磁盘", "空间不足", "quota exceeded"}},
+		{"missing", []string{"missing after unpack", "missing required", "404", "not found", "不存在", "缺失", "缺少"}},
+		{"network", []string{"download failed", "curl exit=", "curl: (", "timeout", "timed out", "connection", "network", "temporary failure", "try again"}},
+	} {
+		if has(tc.needles...) {
+			info.Class = tc.class
+			break
+		}
 	}
 	return info
 }
@@ -171,10 +169,6 @@ func (r *acpRunner) handleArtifactSpawnFailure(target preflight.Target, err erro
 		}
 		return kept, r.transientRetryExhausted("spawn", "artifact_failed", backend, err)
 	}
-	// The measured spawn backoff has elapsed; the retry ensure must really
-	// re-probe the endpoint, not be refused by the artifact shared-cache
-	// backoff (which would count a cache refusal as another failure).
-	r.artifactBypassBackoff = true
 	return kept, stepResult{action: stepRetry}
 }
 
