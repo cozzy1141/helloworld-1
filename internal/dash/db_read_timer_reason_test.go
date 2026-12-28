@@ -17,3 +17,17 @@ func TestDBReadFrameEvidenceNamesStaleSources(t *testing.T) {
 		t.Fatalf("ok=%v reason=%q want timer_stale:sessions,events", ok, reason)
 	}
 }
+
+// Stale with no named bad source: reason is exactly timer_stale, no
+// trailing colon (kills the len(bad)>0 boundary mutant).
+func TestDBReadFrameEvidenceStaleNoBadSource(t *testing.T) {
+	rep := greenShadowReportForTest()
+	rep.Freshness.Status = "stale"
+	rep.Freshness.Sources = []DBReadShadowSourceFreshness{
+		{Source: "components", Status: "ok"},
+	}
+	ok, reason := dbReadFrameEvidence(rep)
+	if ok || reason != "timer_stale" {
+		t.Fatalf("ok=%v reason=%q want timer_stale", ok, reason)
+	}
+}
