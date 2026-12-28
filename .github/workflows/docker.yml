@@ -8,9 +8,14 @@
 # deploy-gated: publishing bridge-lane is a deployment step, not a build step.
 #
 # Triggers:
-#   - push to main: build + push, tags `latest` and `sha-<short sha>`
+#   - push to main: build + push, tags `latest` and bare 7-char
+#     `<short sha>` (metadata type=sha,prefix=,format=short below: the
+#     GHCR tag has NO `sha-` prefix, so `:sha-XXXXXXX` is manifest
+#     unknown; normalize any sha-/sha-sha- spelling read from local
+#     listings to bare 7-char before judging or pulling -- machine
+#     check: deploy/image_tag_caliber.py)
 #   - push of a v* tag: build + push, tags `<version>` (without the v),
-#     `latest`, and `sha-<short sha>`
+#     `latest`, and bare 7-char `<short sha>`
 #   - pull_request to main: build only (no push), to catch Dockerfile
 #     breakage before merge
 #
