@@ -83,6 +83,19 @@ def skip_cover_gate(base):
     r = run(_skip_cover_cmd(script, enforce))
     return _gate("enforce" if enforce else "shadow", r)
 
+def trunk_drills_gate():
+    """trunk-gate-11 caller: three drills (bad-image/bad-combination/revert) acceptance in gate."""
+    script = Path("scripts/trunk-gate-11/runner.py")
+    if not script.exists():
+        return _gate("absent", {"rc": 0, "out": ""})
+    return _gate("drills", run(f"python3 {script} all"))
+
+def _wiring():
+    """caller 接线声明 (validator R5 口径 env.wiring.caller_refs), 单一真相."""
+    return {"caller_refs": [
+        ".github/scripts/green_gate_ci.py trunk_drills_gate() in main, ci-envelope trunk_gate_11",
+        ".github/workflows/trunk-gate.yml scripts/trunk-gate-11/runner.py all"]}
+
 def main():
     base = os.environ.get("BASE_SHA") or "origin/main"
     head = run("git rev-parse HEAD", timeout=120, stage="head")["out"].strip()
@@ -108,6 +121,7 @@ def main():
         r = run(f"python3 {f}", timeout=300, stage="py-test"); cmds.append(r)
         py.append({"file": f, "rc": r["rc"]})
     sc = skip_cover_gate(base); cmds.append({"cmd": "skip_cover_gate", "rc": sc["rc"], "dur_s": 0})
+    td = trunk_drills_gate(); cmds.append({"cmd": "trunk_drills_gate", "rc": td["rc"], "dur_s": 0})
     # 变异: gremlins 对改动包, 阈值门
     threshold = float(os.environ.get("MUTATION_THRESHOLD", "90"))
     explicit = [p for p in os.environ.get("MUTATION_PKGS", "").split(",") if p]
@@ -131,7 +145,8 @@ def main():
            "test_delta": {"base_fail": test_fails(base_test["out"]),
                           "cand_fail": test_fails(cand_test["out"]), "new_fail": test_new},
            "property": {"status": prop_status, "rc": prop["rc"]},
-           "mutation": mut, "python_tests": py, "skip_cover": sc,
+           "mutation": mut, "python_tests": py, "skip_cover": sc, "trunk_gate_11": td,
+           "wiring": _wiring(),
            "commands": [{k: c[k] for k in ("cmd", "rc", "dur_s")} for c in cmds],
            "ci": {"provider": "github-actions", "run_id": os.environ.get("GITHUB_RUN_ID"),
                   "repo": os.environ.get("GITHUB_REPOSITORY"), "head_sha": head}}
@@ -139,7 +154,7 @@ def main():
     print(json.dumps(env, ensure_ascii=False, indent=1))
     ok = build["rc"] == 0 and not vet_new and not test_new \
         and prop_status != "fail" and mut["status"] not in ("fail", "timeout") \
-        and all(t["rc"] == 0 for t in py) and sc["rc"] == 0
+        and all(t["rc"] == 0 for t in py) and sc["rc"] == 0 and td["rc"] == 0
     return 0 if ok else 1
 
 if __name__ == "__main__":
