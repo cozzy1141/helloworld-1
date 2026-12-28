@@ -21,4 +21,8 @@ impl ProviderId {
   pub fn is_muse(&self) -> bool {
     self.0 == "muse"
   }
+
+  pub fn is_xiaodou(&self) -> bool {
+    self.0 == "xiaodou"
+  }
 }
