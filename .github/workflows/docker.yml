@@ -35,6 +35,12 @@
 # PR builds (possibly from forks, no packages:write) and the unpushed
 # `lane` target use GHA cache only, so lane layers are never published
 # indirectly through a buildcache tag.
+# Cache export is best-effort (ignore-error=true on every cache-to):
+# a PR run whose token has no cache-write scope (fork PR, or a run
+# created after the PR already merged, cache mode=read) must not fail
+# an otherwise green build at the cache-export step (run 52249636427:
+# binaries exported, then "cache write denied: token has no writable
+# scopes"). Cache is an optimisation, never a gate.
 
 name: Docker images
 
@@ -98,7 +104,7 @@ jobs:
           target: bin-export
           outputs: type=local,dest=./bin-artifact
           cache-from: type=gha,scope=bridge-compile
-          cache-to: type=gha,mode=max,scope=bridge-compile
+          cache-to: type=gha,mode=max,scope=bridge-compile,ignore-error=true
           provenance: false
           sbom: false
 
@@ -197,8 +203,8 @@ jobs:
             type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache
             type=gha,scope=bridge-${{ matrix.target }}
           cache-to: |
-            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache,mode=max
-            type=gha,mode=max,scope=bridge-${{ matrix.target }}
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache,mode=max,ignore-error=true
+            type=gha,mode=max,scope=bridge-${{ matrix.target }},ignore-error=true
           provenance: false
           sbom: false
 
@@ -221,6 +227,6 @@ jobs:
             VERSION=${{ steps.version.outputs.version }}
             BRIDGE_BASE_IMAGE=ghcr.io/stickland1101/bridge-acp-base@sha256:c167cd376bfed73a50afe75c8819675a0ef517e0e91905f126104dced45b0823
           cache-from: type=gha,scope=bridge-${{ matrix.target }}
-          cache-to: type=gha,mode=max,scope=bridge-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=bridge-${{ matrix.target }},ignore-error=true
           provenance: false
           sbom: false
