@@ -124,6 +124,42 @@ class TestDashDBReadWiring(unittest.TestCase):
         self.assertIn(f"-v {mount}", RUN_DOCKER.read_text(encoding="utf-8"),
                       "run-control-docker.sh missing provider-status ro mount")
 
+    def test_dash_tasks_cannot_clobber_shared_marker(self) -> None:
+        # RCA 2026-12-28: dash-tasks runs the same `bridge dash` binary on
+        # the shared state volume but without BRIDGE_DASH_DB_READ_* env, so
+        # it resolved default_off + the shared marker path and overwrote
+        # the authoritative dash marker every refresh. It must be pinned
+        # to container-private marker/ledger paths with ENABLE hard 0
+        # (not operator-overridable: arming it would create a second
+        # marker writer and double-append the evidence ledger).
+        with COMPOSE.open(encoding="utf-8") as f:
+            compose = yaml.safe_load(f)
+        svc = (compose.get("services") or {}).get("dash-tasks")
+        self.assertIsNotNone(svc, "compose.control.yml must define dash-tasks")
+        env = svc.get("environment") or {}
+        if isinstance(env, list):
+            env = dict(item.split("=", 1) for item in env if "=" in str(item))
+        env = {str(k): str(v) for k, v in env.items()}
+        self.assertEqual(env.get("BRIDGE_DASH_DB_READ_ENABLE"), "0")
+        self.assertEqual(env.get("BRIDGE_DASH_DB_READ_MARKER"),
+                         "/tmp/dash-db-read-applied.json")
+        self.assertEqual(env.get("BRIDGE_DASH_DB_READ_SHADOW_LEDGER"),
+                         "/tmp/dash-db-read-shadow.jsonl")
+        spec = json.loads(SPEC.read_text(encoding="utf-8"))
+        entry = (spec.get("services") or {}).get("dash-tasks")
+        self.assertIsNotNone(entry, "containers.spec.json must have dash-tasks")
+        spec_env = (entry.get("definition") or {}).get("environment") or {}
+        for name in ("BRIDGE_DASH_DB_READ_ENABLE",
+                     "BRIDGE_DASH_DB_READ_MARKER",
+                     "BRIDGE_DASH_DB_READ_SHADOW_LEDGER"):
+            self.assertEqual(spec_env.get(name), env[name],
+                             f"containers.spec.json dash-tasks {name} out of sync")
+            self.assertIn(name, entry.get("environment_keys") or [])
+        # Host keepalive: an unarmed (ENABLE not truthy) fallback dash must
+        # not write the shared marker either; armed keeps the shared path.
+        text = KEEPALIVE.read_text(encoding="utf-8")
+        self.assertIn("/tmp/bridge-dash-keepalive-applied.json", text)
+
     def test_env_example_documents_evidence_envs(self) -> None:
         text = ENV_EXAMPLE.read_text(encoding="utf-8")
         for name in ENVS:

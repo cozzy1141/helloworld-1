@@ -16,7 +16,17 @@ export BRIDGE_DASH_DB_READ_DISABLED="${BRIDGE_DASH_DB_READ_DISABLED:-0}"
 # defaults empty (diff must be 0 unless explicitly named).
 export BRIDGE_DASH_DB_READ_SHADOW_LEDGER="${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-$HOME/.local/state/bridge/dash-db-read-shadow.jsonl}"
 export BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW="${BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW:-}"
-export BRIDGE_DASH_DB_READ_MARKER="${BRIDGE_DASH_DB_READ_MARKER:-$HOME/.local/state/bridge/dash-db-read-applied.json}"
+# Single-writer marker (RCA 2026-12-28): an unarmed fallback dash
+# (ENABLE not truthy) must not write the shared marker -- default_off is
+# "not authorised to speak", and overwriting applied=true with it was the
+# clobber. Armed keepalive keeps the shared authoritative path. An
+# explicit operator BRIDGE_DASH_DB_READ_MARKER always wins.
+case "$(printf '%s' "$BRIDGE_DASH_DB_READ_ENABLE" | tr '[:upper:]' '[:lower:]')" in
+  1|true|yes|on)
+    export BRIDGE_DASH_DB_READ_MARKER="${BRIDGE_DASH_DB_READ_MARKER:-$HOME/.local/state/bridge/dash-db-read-applied.json}" ;;
+  *)
+    export BRIDGE_DASH_DB_READ_MARKER="${BRIDGE_DASH_DB_READ_MARKER:-/tmp/bridge-dash-keepalive-applied.json}" ;;
+esac
 BIN=/home/collin/.local/bin/bridge
 STATE="$HOME/.local/state/bridge"
 LOG="$STATE/dash.log"
