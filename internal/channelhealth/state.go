@@ -86,8 +86,6 @@ func SaveState(path string, st *StateFile) error {
 	data = append(data, '\n')
 	return fsutil.WriteFileAtomic(path, data, 0o600)
 }
-
-// withStateLock takes an exclusive flock next to the state file and invokes fn.
 func withStateLock(path string, fn func() error) error {
 	if path == "" {
 		return fmt.Errorf("channel-health state path empty")
