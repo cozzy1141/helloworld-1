@@ -115,6 +115,8 @@ func main() {
 		cmdDocs(os.Args[2:])
 	case "flag-audit":
 		cmdFlagAudit(os.Args[2:])
+	case "smallfam-plan":
+		cmdSmallfamPlan(os.Args[2:])
 	case "tasks":
 		cmdTasks(os.Args[2:])
 	case "task":
