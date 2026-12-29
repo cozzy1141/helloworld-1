@@ -13,7 +13,7 @@ import (
 	"os"
 
 	"github.com/stickland1101/bridge/internal/auditredact"
-	"github.com/stickland1101/bridge/internal/sessionguard"
+	"github.com/stickland1101/bridge/internal/session"
 )
 
 func main() {
@@ -36,7 +36,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "audit-redact: marshal report: %v\n", err)
 		os.Exit(1)
 	}
-	raw = []byte(sessionguard.Redact(string(raw)))
+	raw = []byte(session.Redact(string(raw)))
 	raw = append(raw, '\n')
 	if *reportPath != "" {
 		if err := os.WriteFile(*reportPath, raw, 0o600); err != nil {
