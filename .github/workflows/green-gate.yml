@@ -17,7 +17,8 @@ on:
       mutation_threshold: {description: "变异分数门槛%", default: "90"}
 permissions: {contents: read}
 concurrency:
-  group: green-gate-${{ github.ref }}-${{ github.event_name }}
+  # 快道按 branch 取消旧 run 只测最新; 慢道按 head branch 同理 (event 分组防快道取消慢道)
+  group: green-gate-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
   green-gate-fast-build:
