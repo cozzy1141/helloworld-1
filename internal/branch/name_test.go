@@ -1,4 +1,4 @@
-package branchpolicy
+package branch
 
 import "testing"
 
