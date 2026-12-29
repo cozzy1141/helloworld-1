@@ -15,6 +15,9 @@ SECRET_KEYS = {"api_key", "apikey", "token", "secret", "password", "passwd",
                "private_key", "access_key", "auth", "credential", "credentials"}
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
 class ManifestError(Exception):
     pass
 
@@ -64,7 +67,7 @@ def manifest_hash(m):
     validate(m)
     canon = json.dumps(m, sort_keys=True, separators=(",", ":"),
                        ensure_ascii=False).encode()
-    return hashlib.sha256(canon).hexdigest()
+    return _sha256(canon)
 
 def _selected(m, platform):
     sel = [a for a in m["artifacts"]
@@ -78,7 +81,7 @@ def plan(m, root, platform=None):
     for a in sel:
         p = Path(root) / "blobs" / a["sha256"]
         if p.exists() and p.stat().st_size == a["size"] and \
-                hashlib.sha256(p.read_bytes()).hexdigest() == a["sha256"]:
+                _sha256(p.read_bytes()) == a["sha256"]:
             present.append(a["name"])
         else:
             missing.append(a)
@@ -114,7 +117,7 @@ def apply(m, root, fetch, platform=None):
         for a in p["missing"]:
             data = fetch(a)
             if len(data) != a["size"] or \
-                    hashlib.sha256(data).hexdigest() != a["sha256"]:
+                    _sha256(data) != a["sha256"]:
                 raise ManifestError(f"blob tampered/size mismatch: {a['name']}")
             (staging / a["sha256"]).write_bytes(data)
             fetched += 1
