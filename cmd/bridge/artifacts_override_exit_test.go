@@ -171,3 +171,64 @@ func TestRunArtifactOverrideExitEnsureFailureRollsBack(t *testing.T) {
 		t.Fatalf("rollback must restore override: err=%v equal=%v", rerr, string(after) == string(before))
 	}
 }
+
+func TestParseOverrideExitArgs(t *testing.T) {
+	t.Setenv("BRIDGE_ARTIFACTS", "/tmp/override-exit/artifacts.json")
+	sha := strings.Repeat("b", 64)
+	opts, err := parseOverrideExitArgs([]string{"-source-sha256", sha})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.SourceSHA != sha || opts.Apply || opts.JSON || opts.ManifestPath != "/tmp/override-exit/artifacts.json" {
+		t.Fatalf("defaults opts=%+v want dry-run, text, DefaultManifestPath", opts)
+	}
+	opts, err = parseOverrideExitArgs([]string{"-source-sha256", sha, "-apply", "-json", "-manifest", "/x/y.json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opts.Apply || !opts.JSON || opts.ManifestPath != "/x/y.json" {
+		t.Fatalf("explicit opts=%+v want apply+json+manifest", opts)
+	}
+	if _, err := parseOverrideExitArgs(nil); err == nil {
+		t.Fatal("missing -source-sha256 must error")
+	}
+	if _, err := parseOverrideExitArgs([]string{"-source-sha256", "  "}); err == nil {
+		t.Fatal("blank -source-sha256 must error")
+	}
+	if _, err := parseOverrideExitArgs([]string{"-nope"}); err == nil {
+		t.Fatal("unknown flag must error")
+	}
+}
+
+func TestFormatOverrideExitVerdict(t *testing.T) {
+	v := artifact.OverrideExitVerdict{
+		State: artifact.OverrideReadyToDelete, CanDelete: true,
+		Reasons: []string{"source matches embedded"}, BackupPath: "/x/artifacts.json.bak",
+	}
+	text, err := formatOverrideExitVerdict(v, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ready_to_delete", "can_delete=true", "apply=false", "/x/artifacts.json.bak", "source matches embedded"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("text %q missing %q", text, want)
+		}
+	}
+	js, err := formatOverrideExitVerdict(v, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded artifact.OverrideExitVerdict
+	if err := json.Unmarshal([]byte(js), &decoded); err != nil {
+		t.Fatalf("json output must decode: %v (%s)", err, js)
+	}
+	if decoded.State != v.State || !decoded.CanDelete || decoded.BackupPath != v.BackupPath {
+		t.Fatalf("decoded=%+v want %+v", decoded, v)
+	}
+}
+
+func TestVerifyEmbeddedOverrideArtifact(t *testing.T) {
+	if err := verifyEmbeddedOverrideArtifact(); err != nil {
+		t.Fatalf("embedded manifest must carry %s spec: %v", artifact.OverrideArtifactName, err)
+	}
+}
