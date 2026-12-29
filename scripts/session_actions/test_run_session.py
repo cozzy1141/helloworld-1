@@ -79,3 +79,14 @@ class TestParallelCanary(unittest.TestCase):
             self.assertEqual(env["verdict"], "smoke_ok")
             self.assertEqual(len(env["sweep"]), 3)
             self.assertIn(env["sweet_spot"], [1, 2, 4])
+
+
+class TestBudget(unittest.TestCase):
+    def test_budget_gate(self):
+        import budget
+        self.assertTrue(budget.check(traffic_gb=2.0, image_gb=0.7,
+                                     disk_used_pct=36)["ok"])
+        self.assertFalse(budget.check(traffic_gb=9.8, image_gb=0.7,
+                                      disk_used_pct=36)["ok"])
+        self.assertFalse(budget.check(traffic_gb=1.0, image_gb=0.7,
+                                      disk_used_pct=75)["ok"])
