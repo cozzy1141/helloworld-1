@@ -392,6 +392,9 @@ COPY --from=build /out/a2a-server /usr/local/bin/a2a-server
 COPY --from=build /out/cred-key /usr/local/bin/cred-key
 COPY --from=build /out/cred-broker /usr/local/bin/cred-broker
 COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
+# audit-redact: retroactive audit-log credential scrubber (dry-run default,
+# -write atomic 0600, value-free report), same control-only operator class.
+COPY --from=build /out/audit-redact /usr/local/bin/audit-redact
 # ACP-REMOTE-CONTROL-IMAGE (2026-12-14)：acp-remote 与上面三个 cred-* 同层
 # 装进控制面镜像，成为分发端唯一的可信来源。镜像只是「带上可执行文件」，
 # 不 ENV 任何 BRIDGE_CRED_*、不写 git config、不挂分发目录——发布 tarball 与
@@ -399,10 +402,6 @@ COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
 # docs/acp-remote-control-image-20261214.md）。relay/executor/lane 三个阶段
 # 都不装它，保持既有二进制集合不变。
 COPY --from=build /out/acp-remote /usr/local/bin/acp-remote
-# audit-redact: retroactive audit-log credential scrubber (dry-run default,
-# -write atomic 0600, value-free report). Control-only operator tool; no
-# credential switch/env baked, relay/executor/lane binary sets unchanged.
-COPY --from=build /out/audit-redact /usr/local/bin/audit-redact
 # A2A 服务端（a2a-server）要求真实 ACP adapter（-acp-command）。控制面镜像必须自带
 # 一份，否则按仓库 compose 部署会以 "-acp-command is required to serve real ACP
 # turns" 崩溃循环（2026-12-01 线上实证）。这里复用 executor 阶段已经做过 sha256
