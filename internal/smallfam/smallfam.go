@@ -14,7 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 )
 
@@ -105,7 +105,7 @@ func Plan(pkgs []Pkg) Result {
 			srcs = append(srcs, p)
 		}
 	}
-	sort.Strings(srcs)
+	slices.Sort(srcs)
 
 	// First pass: collisions (same export from two sources, or vs target).
 	collide := map[string]map[string]string{} // src -> export -> rename
@@ -134,29 +134,9 @@ func Plan(pkgs []Pkg) Result {
 	for _, src := range srcs {
 		dst, _ := targetOf(src)
 		p := byPath[src]
-		var reasons []string
-		if p.Main {
-			reasons = append(reasons, "main")
-		}
-		if p.Embed {
-			reasons = append(reasons, "embed")
-		}
-		if p.Init {
-			reasons = append(reasons, "init")
-		}
-		if p.Testdata || strings.Contains(src, "/testdata") {
-			reasons = append(reasons, "testdata")
-		}
-		for _, imp := range p.Imports {
-			if imp == dst {
-				reasons = append(reasons, "cycle")
-			}
-		}
-		if len(collide[src]) > 0 {
-			reasons = append(reasons, "export-collision")
-		}
+		reasons := hardGateReasons(src, dst, p, len(collide[src]) > 0)
 		if len(reasons) > 0 {
-			sort.Strings(reasons)
+			slices.Sort(reasons)
 			res.Blocked = append(res.Blocked, Blocked{Src: src, Dst: dst, Reasons: reasons, Renames: collide[src]})
 			continue
 		}
@@ -171,6 +151,27 @@ func Plan(pkgs []Pkg) Result {
 		res.Shortfall = 20 + res.NetDelta
 	}
 	return res
+}
+
+
+// hardGateReasons is the single hard-gate table (blue: extracted from Plan,
+// tests unchanged); any hit holds the package for a later batch.
+func hardGateReasons(src, dst string, p Pkg, collision bool) []string {
+	var reasons []string
+	for _, g := range []struct {
+		hit  bool
+		name string
+	}{
+		{p.Main, "main"}, {p.Embed, "embed"}, {p.Init, "init"},
+		{p.Testdata || strings.Contains(src, "/testdata"), "testdata"},
+		{slices.Contains(p.Imports, dst), "cycle"},
+		{collision, "export-collision"},
+	} {
+		if g.hit {
+			reasons = append(reasons, g.name)
+		}
+	}
+	return reasons
 }
 
 // renameSuggestion: branchinventory.Options -> InventoryOptions.
