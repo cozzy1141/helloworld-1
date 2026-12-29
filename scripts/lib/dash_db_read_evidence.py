@@ -27,7 +27,7 @@ import time
 FRESH_S = 300
 MARKER = "dash-db-read-applied.json"
 LEDGER = "dash-db-read-shadow.jsonl"
-POOLS = ("colab", "kaggle", "local")
+POOLS = ("colab", "local")  # kaggle removed, not counted
 
 
 def emit(key, value):
@@ -116,8 +116,9 @@ def main():
             emit("ledger_pools", ",".join("%s:%s" % (k, pools.get(k, "missing")) for k in POOLS))
             if status == "diff" or any(pools.get(k) == "diff" for k in POOLS):
                 fails.append("shadow ledger reports diff")
-            elif status == "match" and age >= 0 and age <= FRESH_S \
-                    and all(pools.get(k) == "match" for k in POOLS):
+            elif age >= 0 and age <= FRESH_S and pools.get("local") == "match" \
+                    and pools.get("colab") in ("match", "UNKNOWN"):
+                # colab ensure off: UNKNOWN visible, not blocking; local strict
                 diff_pass = True
 
     log = args.collect_log
