@@ -10,6 +10,7 @@ type Budget struct {
 	UsedTodayBytes *int64
 	EstimateBytes  *int64
 	DiskFreeBytes  *int64
+	DiskTotalBytes *int64
 	DiskNeedBytes  *int64
 	SingleWriter   bool
 	WriterID       string
