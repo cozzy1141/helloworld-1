@@ -11,11 +11,11 @@ type Pointer struct {
 }
 
 type Candidate struct {
-	SHA      string
-	Digest   string
-	CIOk     bool
+	SHA       string
+	Digest    string
+	CIOk      bool
 	TrafficOK bool
-	DiskOK   bool
+	DiskOK    bool
 }
 
 func validDigest(d string) bool {
@@ -31,36 +31,34 @@ func NextTrain(cur string) string {
 }
 
 // Flip moves pointer to candidate on the next train iff all gates pass.
-// Returns new pointer and reason; on failure returns cur unchanged.
 func Flip(cur Pointer, c Candidate) (Pointer, string) {
-	if c.SHA == "" {
-		return cur, "missing_sha"
+	gates := []struct {
+		bad    bool
+		reason string
+	}{
+		{c.SHA == "", "missing_sha"},
+		{!validDigest(c.Digest), "missing_digest_pin"},
+		{!c.CIOk, "ci_not_ok"},
+		{!c.TrafficOK, "traffic_budget"},
+		{!c.DiskOK, "disk_budget"},
+		{c.SHA == cur.SHA && c.Digest == cur.Digest, "noop_same_pointer"},
 	}
-	if !validDigest(c.Digest) {
-		return cur, "missing_digest_pin"
-	}
-	if !c.CIOk {
-		return cur, "ci_not_ok"
-	}
-	if !c.TrafficOK {
-		return cur, "traffic_budget"
-	}
-	if !c.DiskOK {
-		return cur, "disk_budget"
-	}
-	if c.SHA == cur.SHA && c.Digest == cur.Digest {
-		return cur, "noop_same_pointer"
+	for _, g := range gates {
+		if g.bad {
+			return cur, g.reason
+		}
 	}
 	return Pointer{SHA: c.SHA, Digest: c.Digest, Train: NextTrain(cur.Train)}, "flipped"
 }
 
 // Rollback restores previous pointer only if it is fully pinned.
 func Rollback(cur, prev Pointer) (Pointer, string) {
-	if prev.SHA == "" || !validDigest(prev.Digest) {
+	switch {
+	case prev.SHA == "" || !validDigest(prev.Digest):
 		return cur, "prev_not_pinned"
-	}
-	if prev.SHA == cur.SHA {
+	case prev.SHA == cur.SHA:
 		return cur, "noop_same_pointer"
+	default:
+		return prev, "rolled_back"
 	}
-	return prev, "rolled_back"
 }
