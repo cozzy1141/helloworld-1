@@ -24,28 +24,27 @@ const RequiredChecks = 37
 
 func Judge(checks []Check, b Budget) Result {
 	var f []string
-	if len(checks) != RequiredChecks {
-		f = append(f, "check_count")
+	add := func(cond bool, name string) {
+		if cond {
+			f = append(f, name)
+		}
 	}
+	add(len(checks) != RequiredChecks, "check_count")
 	for _, c := range checks {
-		if c.Name == "" || c.OK == nil || !*c.OK {
-			f = append(f, "check:"+c.Name)
-		}
+		add(c.Name == "" || c.OK == nil || !*c.OK, "check:"+c.Name)
 	}
-	if b.DailyCapBytes == nil || b.UsedTodayBytes == nil || b.EstimateBytes == nil || b.DiskFreeBytes == nil || b.DiskNeedBytes == nil {
-		f = append(f, "budget_missing")
-	} else {
-		if *b.DailyCapBytes <= 0 || *b.EstimateBytes <= 0 || *b.UsedTodayBytes < 0 {
-			f = append(f, "budget_invalid")
-		} else if (*b.UsedTodayBytes+*b.EstimateBytes)*10 > *b.DailyCapBytes*9 {
-			f = append(f, "traffic_budget_90pct")
-		}
-		if *b.DiskFreeBytes < *b.DiskNeedBytes {
-			f = append(f, "disk_budget")
-		}
+	vals := []*int64{b.DailyCapBytes, b.UsedTodayBytes, b.EstimateBytes, b.DiskFreeBytes, b.DiskNeedBytes}
+	missing := false
+	for _, v := range vals {
+		missing = missing || v == nil
 	}
-	if !b.SingleWriter || b.WriterID == "" {
-		f = append(f, "single_writer")
+	add(missing, "budget_missing")
+	if !missing {
+		invalid := *b.DailyCapBytes <= 0 || *b.EstimateBytes <= 0 || *b.UsedTodayBytes < 0
+		add(invalid, "budget_invalid")
+		add(!invalid && (*b.UsedTodayBytes+*b.EstimateBytes)*10 > *b.DailyCapBytes*9, "traffic_budget_90pct")
+		add(*b.DiskFreeBytes < *b.DiskNeedBytes, "disk_budget")
 	}
+	add(!b.SingleWriter || b.WriterID == "", "single_writer")
 	return Result{OK: len(f) == 0, Failures: f}
 }
