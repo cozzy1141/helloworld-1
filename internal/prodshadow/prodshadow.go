@@ -42,12 +42,13 @@ type Report struct {
 	SnapshotSHA256 string   `json:"snapshot_sha256,omitempty"`
 }
 
-func validDigest(d string) bool {
-	hexPart, ok := strings.CutPrefix(d, "sha256:")
-	if !ok || len(hexPart) != 64 {
+// isLowerHex64 reports whether s is exactly 64 lowercase hex chars, the
+// shared shape of a sha256 digest body and a snapshot checksum.
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
 		return false
 	}
-	for _, c := range hexPart {
+	for _, c := range s {
 		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
 			return false
 		}
@@ -55,52 +56,71 @@ func validDigest(d string) bool {
 	return true
 }
 
-func validSHA256Hex(s string) bool { return validDigest("sha256:" + s) }
+func validDigest(d string) bool {
+	hexPart, ok := strings.CutPrefix(d, "sha256:")
+	return ok && isLowerHex64(hexPart)
+}
+
+func validSHA256Hex(s string) bool { return isLowerHex64(s) }
+
+// problems accumulates fail-closed findings so callers see every defect in
+// one pass instead of fix-one-rerun cycles.
+type problems []string
+
+func (ps *problems) add(msg string) { *ps = append(*ps, msg) }
+
+func (ps *problems) addf(format string, args ...any) {
+	*ps = append(*ps, fmt.Sprintf(format, args...))
+}
+
+func (ps problems) err(prefix string) error {
+	if len(ps) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%s: %s", prefix, strings.Join(ps, "; "))
+}
 
 // ValidateAt checks the static invariants of the plan at time now.
 func (p Plan) ValidateAt(now time.Time) error {
-	var bad []string
+	var bad problems
 	if !validDigest(p.ProdDigest) || !validDigest(p.ShadowDigest) {
-		bad = append(bad, "prod/shadow digest must be sha256:<64 lowercase hex>")
+		bad.add("prod/shadow digest must be sha256:<64 lowercase hex>")
 	} else if p.ProdDigest != p.ShadowDigest {
-		bad = append(bad, fmt.Sprintf("digest mismatch: prod %s != shadow %s", p.ProdDigest, p.ShadowDigest))
+		bad.addf("digest mismatch: prod %s != shadow %s", p.ProdDigest, p.ShadowDigest)
 	}
 	if strings.TrimSpace(p.ProdDBPath) == "" {
-		bad = append(bad, "prod DB path empty")
+		bad.add("prod DB path empty")
 	}
 	if strings.TrimSpace(p.SnapshotPath) == "" {
-		bad = append(bad, "snapshot path empty")
+		bad.add("snapshot path empty")
 	} else if filepath.Clean(p.SnapshotPath) == filepath.Clean(p.ProdDBPath) {
-		bad = append(bad, "snapshot path equals prod DB path (shadow must not open the live DB)")
+		bad.add("snapshot path equals prod DB path (shadow must not open the live DB)")
 	}
 	if !validSHA256Hex(p.ExpectedSnapshotSHA256) {
-		bad = append(bad, "expected snapshot sha256 must be 64 lowercase hex")
+		bad.add("expected snapshot sha256 must be 64 lowercase hex")
 	}
 	if strings.TrimSpace(p.SnapshotSource) == "" {
-		bad = append(bad, "snapshot source empty (record host/db/method)")
+		bad.add("snapshot source empty (record host/db/method)")
 	}
 	if p.SnapshotTakenAt.IsZero() {
-		bad = append(bad, "snapshot taken-at zero (record when the snapshot was taken)")
+		bad.add("snapshot taken-at zero (record when the snapshot was taken)")
 	} else if p.SnapshotTakenAt.After(now) {
-		bad = append(bad, "snapshot taken-at is in the future")
+		bad.add("snapshot taken-at is in the future")
 	}
 	if u, err := url.Parse(p.HealthzURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		bad = append(bad, "healthz url must be http(s)://host/.../healthz")
+		bad.add("healthz url must be http(s)://host/.../healthz")
 	} else if strings.TrimSuffix(u.Path, "/") != "/healthz" && !strings.HasSuffix(strings.TrimSuffix(u.Path, "/"), "/healthz") {
-		bad = append(bad, "healthz url path must end in /healthz")
+		bad.add("healthz url path must end in /healthz")
 	}
 	if strings.TrimSpace(p.WriterHost) == "" {
-		bad = append(bad, "writer host empty (name the single writer)")
+		bad.add("writer host empty (name the single writer)")
 	} else if p.ShadowHost != p.WriterHost {
-		bad = append(bad, fmt.Sprintf("shadow host %q != single-writer host %q (local clone only, no second writer)", p.ShadowHost, p.WriterHost))
+		bad.addf("shadow host %q != single-writer host %q (local clone only, no second writer)", p.ShadowHost, p.WriterHost)
 	}
 	if !p.ReadOnly {
-		bad = append(bad, "shadow is not read-only (ReadOnly must be true)")
+		bad.add("shadow is not read-only (ReadOnly must be true)")
 	}
-	if len(bad) > 0 {
-		return fmt.Errorf("prod shadow plan invalid: %s", strings.Join(bad, "; "))
-	}
-	return nil
+	return bad.err("prod shadow plan invalid")
 }
 
 // VerifySnapshot hashes the snapshot file and requires it to be a regular,
