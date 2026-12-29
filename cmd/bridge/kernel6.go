@@ -76,13 +76,29 @@ func kernel6ReadInputs(paths []string) ([][]byte, error) {
 // `bridge kernel6 judge-envelope [FILE...]` (no file: stdin). Read-only
 // shadow judgement; exit 2 only on usage/parse failure.
 func kernel6ArgsOK(args []string) bool {
-	return len(args) > 0 && (args[0] == "judge-envelope" || args[0] == "shadow-summary")
+	return len(args) > 0 && (args[0] == "judge-envelope" || args[0] == "shadow-summary" || args[0] == "reconcile-views")
 }
 
 func cmdKernel6(args []string) {
 	if !kernel6ArgsOK(args) {
-		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...] | shadow-summary [LEDGER]")
+		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...] | shadow-summary [LEDGER] | reconcile-views [FILE]")
 		os.Exit(2)
+	}
+	if args[0] == "reconcile-views" {
+		inputs, err := kernel6ReadInputs(args[1:])
+		if err != nil || len(inputs) != 1 {
+			fmt.Fprintln(os.Stderr, "reconcile-views: one input file or stdin")
+			os.Exit(2)
+		}
+		res, err := kernel6ReconcileViews(inputs[0])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(res)
+		return
 	}
 	if args[0] == "shadow-summary" {
 		path := os.Getenv("BRIDGE_KERNEL6_SHADOW_LEDGER")
