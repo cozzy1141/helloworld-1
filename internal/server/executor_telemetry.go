@@ -160,6 +160,9 @@ func (s *Server) executorDescriptor(now time.Time) execmodel.Descriptor {
 func (s *Server) executorCapabilities() []string {
 	caps := append([]string{}, credtools.Features()...)
 	caps = append(caps, "exec", "fs")
+	if ps := platform.CurrentManifest().PathStyle; ps != "" {
+		caps = append(caps, "path_style:"+string(ps))
+	}
 	if s.cfg.AllowSession {
 		caps = append(caps, "session")
 	}
