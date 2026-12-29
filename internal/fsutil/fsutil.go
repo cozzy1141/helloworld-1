@@ -2,6 +2,7 @@
 package fsutil
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,4 +54,14 @@ func writeTmp(dir string, data []byte, perm os.FileMode) (string, error) {
 		return "", err
 	}
 	return name, nil
+}
+
+// WriteJSONAtomic marshals v as indented JSON (trailing newline) and writes
+// it via WriteFileAtomic. Shared by JSON state-file callers (decouple-2).
+func WriteJSONAtomic(path string, v any, perm os.FileMode) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return WriteFileAtomic(path, append(data, '\n'), perm)
 }
