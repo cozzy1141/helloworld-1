@@ -54,20 +54,22 @@ func Evaluate(ev Evidence) Decision {
 	if ev.FlakeOnly && ev.RerunPassed {
 		return decide(false, "none", "flake_rerun_passed")
 	}
+	// Four auto-revert conditions, table-driven; order is the reason order.
+	conditions := []struct {
+		failed bool
+		reason string
+	}{
+		{strings.TrimSpace(ev.CulpritSHA) == "", "no_culprit"},
+		{ev.CulpritAgeMin < 0, "age_invalid"},
+		{ev.CulpritAgeMin > MaxCulpritAgeMin, "culprit_stale"},
+		{!ev.RevertClean, "revert_conflict"},
+		{ev.AlreadyReverted, "already_reverted"},
+	}
 	reasons := []string{"main_red"}
-	if strings.TrimSpace(ev.CulpritSHA) == "" {
-		reasons = append(reasons, "no_culprit")
-	}
-	if ev.CulpritAgeMin < 0 {
-		reasons = append(reasons, "age_invalid")
-	} else if ev.CulpritAgeMin > MaxCulpritAgeMin {
-		reasons = append(reasons, "culprit_stale")
-	}
-	if !ev.RevertClean {
-		reasons = append(reasons, "revert_conflict")
-	}
-	if ev.AlreadyReverted {
-		reasons = append(reasons, "already_reverted")
+	for _, c := range conditions {
+		if c.failed {
+			reasons = append(reasons, c.reason)
+		}
 	}
 	if len(reasons) == 1 {
 		return decide(true, "revert", "main_red", "revert_conditions_met")
