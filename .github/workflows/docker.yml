@@ -70,10 +70,10 @@ permissions:
   packages: write
 
 concurrency:
-  group: docker-${{ github.ref }}
-  # Only PR builds cancel each other; cancelling a main build mid-push
-  # leaves the registry cache half-written for the next train.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # 只构建最新 (2026-12-29 用户令): main 新 sha 取消旧构建, 不逐版本构建;
+  # 部署只用最近成功构建。tag/PR 各自 group 互不取消。
+  group: ${{ github.ref == 'refs/heads/main' && 'docker-main' || format('docker-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'push' || github.ref == 'refs/heads/main' }}
 
 jobs:
   compile:
