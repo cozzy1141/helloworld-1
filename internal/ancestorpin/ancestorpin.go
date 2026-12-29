@@ -7,9 +7,11 @@
 package ancestorpin
 
 import (
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -40,15 +42,8 @@ type Result struct {
 func normalizeSHA(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
 func validSHA(s string) bool {
-	if len(s) != 40 {
-		return false
-	}
-	for _, c := range s {
-		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
-			return false
-		}
-	}
-	return true
+	_, err := hex.DecodeString(s)
+	return len(s) == 40 && err == nil
 }
 
 // Check judges one candidate against the pinned baseline.
@@ -71,14 +66,12 @@ func Check(in Input) Result {
 		r.Verdict, r.Reason = Unknown, "ancestors_unknown"
 	case r.Candidate == r.PinnedBaseline:
 		r.Verdict, r.Reason = Pass, "baseline_is_ancestor"
+	case slices.ContainsFunc(in.Ancestors, func(a string) bool {
+		return normalizeSHA(a) == r.PinnedBaseline
+	}):
+		r.Verdict, r.Reason = Pass, "baseline_is_ancestor"
 	default:
 		r.Verdict, r.Reason = Fail, "baseline_not_ancestor"
-		for _, a := range in.Ancestors {
-			if normalizeSHA(a) == r.PinnedBaseline {
-				r.Verdict, r.Reason = Pass, "baseline_is_ancestor"
-				break
-			}
-		}
 	}
 	return r
 }
@@ -151,12 +144,8 @@ func countString(n *int) string {
 }
 
 func exitCode(v Verdict) int {
-	switch v {
-	case Pass:
-		return 0
-	case Fail:
-		return 1
-	default:
-		return 2
+	if code, ok := map[Verdict]int{Pass: 0, Fail: 1}[v]; ok {
+		return code
 	}
+	return 2
 }
