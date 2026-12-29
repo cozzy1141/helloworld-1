@@ -13,7 +13,7 @@ import (
 // Applied 恒 false、legacy 选择永不被改变；影子样本积累
 // false-block=0 后才谈 enforce（另行裁决）。无候选不写行。
 func logManifestShadow(out []routingCandidate, bs []client.Backend, req Request) {
-	if len(bs) == 0 || len(out) == 0 {
+	if len(bs) == 0 || len(out) == 0 || req.Require.Empty() {
 		return
 	}
 	ms := make([]execcap.Manifest, 0, len(out))
