@@ -152,6 +152,12 @@ func syncDBReadAppliedMarker(path string, applied bool, reason string, now time.
 		return nil
 	}
 	if !applied {
+		// default_off = this process was never authorised to speak
+		// (e.g. dash-tasks without ENABLE); it must not clobber a
+		// marker written by the authorised dash process.
+		if reason == dashDBReadReasonDefaultOff {
+			return nil
+		}
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

@@ -15,6 +15,10 @@ import (
 const (
 	DashDBReadEnableEnv   = "BRIDGE_DASH_DB_READ_ENABLE"
 	DashDBReadDisabledEnv = "BRIDGE_DASH_DB_READ_DISABLED"
+
+	// dashDBReadReasonDefaultOff: process never authorised to speak;
+	// its marker sync must be a no-op (see syncDBReadAppliedMarker).
+	dashDBReadReasonDefaultOff = "default_off"
 )
 
 func dashEnvTruthy(name string) bool {
@@ -36,7 +40,7 @@ func DashDBReadCutoverStatus(explicit bool) (bool, string) {
 		return false, "rollback_disabled"
 	}
 	if !explicit && !dashEnvTruthy(DashDBReadEnableEnv) {
-		return false, "default_off"
+		return false, dashDBReadReasonDefaultOff
 	}
 	return true, "enabled"
 }
