@@ -16,6 +16,17 @@ func logManifestShadow(out []routingCandidate, bs []client.Backend, req Request)
 	if len(bs) == 0 || req.Require.Empty() {
 		return
 	}
+	row := execcap.ShadowReconcile(bs[0].Name, shadowManifests(out), execcap.ManifestRequirement{
+		Kind:       "executor",
+		Capability: req.Require,
+	})
+	raw, _ := json.Marshal(row) // ShadowRow 全为可序列化字段
+	Logf("router: capability-manifest-shadow %s", raw)
+}
+
+// shadowManifests 把已准入候选映射为 executor manifest 声明
+// （注册声明与 health 自报合并口径同 legacy 匹配）。
+func shadowManifests(out []routingCandidate) []execcap.Manifest {
 	ms := make([]execcap.Manifest, 0, len(out))
 	for _, x := range out {
 		ms = append(ms, execcap.Manifest{
@@ -24,10 +35,5 @@ func logManifestShadow(out []routingCandidate, bs []client.Backend, req Request)
 			Capability: x.b.EffectiveCapability(x.h),
 		})
 	}
-	row := execcap.ShadowReconcile(bs[0].Name, ms, execcap.ManifestRequirement{
-		Kind:       "executor",
-		Capability: req.Require,
-	})
-	raw, _ := json.Marshal(row) // ShadowRow 全为可序列化字段
-	Logf("router: capability-manifest-shadow %s", raw)
+	return ms
 }
