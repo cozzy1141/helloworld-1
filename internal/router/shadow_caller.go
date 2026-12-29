@@ -28,10 +28,6 @@ func logManifestShadow(out []routingCandidate, bs []client.Backend, req Request)
 		Kind:       "executor",
 		Capability: req.Require,
 	})
-	raw, err := json.Marshal(row)
-	if err != nil {
-		Logf("router: capability-manifest-shadow marshal failed: %v", err)
-		return
-	}
+	raw, _ := json.Marshal(row) // ShadowRow 全为可序列化字段
 	Logf("router: capability-manifest-shadow %s", raw)
 }
