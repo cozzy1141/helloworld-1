@@ -108,6 +108,10 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "MANIFEST_VALID release_id=%s\n", m.ReleaseID)
+	if m.Declarative != nil {
+		plan, _ := RollbackPlan(*m.Declarative)
+		fmt.Fprintf(stdout, "GATE7_VALID deploy_method=%s rollback_image=%s\n", plan.Method, plan.Image)
+	}
 	return 0
 }
 
