@@ -57,3 +57,13 @@ func writeJSON(w http.ResponseWriter, code int, explicit bool, v any) {
 	}
 	Encode(w, v)
 }
+
+// DecodeBounded decodes one JSON value from r, failing with ErrTooLarge
+// when the body exceeds max bytes and on trailing data.
+func DecodeBounded(r io.Reader, max int64, v any) error {
+	b, err := ReadBounded(r, max)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, v)
+}
