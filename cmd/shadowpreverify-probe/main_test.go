@@ -20,3 +20,15 @@ func TestRunAdmitsFreshGreenAndDeniesRedAndStale(t *testing.T) {
 		t.Fatalf("missing candidate: %+v code=%d", d, code)
 	}
 }
+
+func TestFormatDecision(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	d, _ := run("c1", "abc", "green", 0, true, now.Add(-time.Hour), now)
+	if got := formatDecision(d); got != "admit=true refresh=false reason=green_fresh" {
+		t.Fatalf("formatDecision=%q", got)
+	}
+	d, _ = run("c1", "abc", "green", 0, true, now.Add(-49*time.Hour), now)
+	if got := formatDecision(d); got != "admit=false refresh=true reason=stale_refresh_due" {
+		t.Fatalf("formatDecision stale=%q", got)
+	}
+}
