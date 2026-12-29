@@ -157,28 +157,36 @@ func supplyWaterAlerts(sum bridgedb.SupplySummary, nowMS int64, maxAge time.Dura
 	if maxAge > 0 {
 		maxAgeSec = int64(maxAge / time.Second)
 	}
+	required := bridgedb.RequiredSupplyPools()
+	cfg := supplywater.Config{MinLive: 1, MaxAgeSec: maxAgeSec, MinPools: len(required)}
+	return supplywater.Evaluate(supplyWaterSamples(sum, required), cfg, nowMS/1000)
+}
+
+func supplyWaterSamples(sum bridgedb.SupplySummary, required []string) []supplywater.Sample {
 	seen := make(map[string]bool, len(sum.Pools))
-	samples := make([]supplywater.Sample, 0, len(sum.Pools)+len(bridgedb.RequiredSupplyPools()))
+	samples := make([]supplywater.Sample, 0, len(sum.Pools)+len(required))
 	for _, pool := range sum.Pools {
 		seen[pool.Pool] = true
-		sample := supplywater.Sample{Pool: pool.Pool, SampledAt: pool.ObservedAtMS / 1000}
-		if pool.RelayObserved {
-			live := pool.RelayAgents
-			sample.Live = &live
-		}
-		if pool.ProviderObserved {
-			warm := pool.ProviderActive
-			sample.Warm = &warm
-		}
-		samples = append(samples, sample)
+		samples = append(samples, supplywater.Sample{
+			Pool:      pool.Pool,
+			Live:      observedCount(pool.RelayAgents, pool.RelayObserved),
+			Warm:      observedCount(pool.ProviderActive, pool.ProviderObserved),
+			SampledAt: pool.ObservedAtMS / 1000,
+		})
 	}
-	for _, pool := range bridgedb.RequiredSupplyPools() {
+	for _, pool := range required {
 		if !seen[pool] {
 			samples = append(samples, supplywater.Sample{Pool: pool})
 		}
 	}
-	cfg := supplywater.Config{MinLive: 1, MaxAgeSec: maxAgeSec, MinPools: len(bridgedb.RequiredSupplyPools())}
-	return supplywater.Evaluate(samples, cfg, nowMS/1000)
+	return samples
+}
+
+func observedCount(n int, observed bool) *int {
+	if !observed {
+		return nil
+	}
+	return &n
 }
 
 func formatSupplyWaterAlerts(alerts []supplywater.Alert) string {
