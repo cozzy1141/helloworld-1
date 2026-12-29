@@ -7,5 +7,38 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
-      - run: python -m unittest discover -s tests -p 'test_gitcred_circuit.py' -v
-      - run: python -m unittest discover -s tests -p 'test_gitcred_caller.py' -v
+      - id: tests
+        run: |
+          set +e
+          python -m unittest discover -s tests -p 'test_gitcred_circuit.py' -v
+          echo "circuit_rc=$?" >> "$GITHUB_OUTPUT"
+          python -m unittest discover -s tests -p 'test_gitcred_caller.py' -v
+          echo "caller_rc=$?" >> "$GITHUB_OUTPUT"
+      - if: always()
+        env:
+          CIRCUIT_RC: ${{ steps.tests.outputs.circuit_rc }}
+          CALLER_RC: ${{ steps.tests.outputs.caller_rc }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os
+          rc = {"circuit": int(os.environ.get("CIRCUIT_RC") or 1),
+                "caller": int(os.environ.get("CALLER_RC") or 1)}
+          ok = all(v == 0 for v in rc.values())
+          env = {"schema_version": 2, "row_id": "plan-d1b7d917",
+                 "head_sha": os.environ["GITHUB_SHA"],
+                 "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                 "workflow": "green-gate", "ok": ok,
+                 "verdict": "OK" if ok else "FAIL", "test_rc": rc,
+                 "commands": [
+                   {"cmd": "python -m unittest discover -s tests -p test_gitcred_circuit.py", "rc": rc["circuit"]},
+                   {"cmd": "python -m unittest discover -s tests -p test_gitcred_caller.py", "rc": rc["caller"]}]}
+          open("ci-envelope.json", "w").write(json.dumps(env, indent=1) + "\n")
+          print("VERDICT=" + env["verdict"] + " ok=" + str(ok).lower())
+          PYEOF
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-envelope
+          path: ci-envelope.json
+      - if: steps.tests.outputs.circuit_rc != '0' || steps.tests.outputs.caller_rc != '0'
+        run: exit 1
