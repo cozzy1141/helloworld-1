@@ -15,6 +15,7 @@ import (
 	"github.com/stickland1101/bridge/internal/fsinfo"
 	"github.com/stickland1101/bridge/internal/laneinbox"
 	"github.com/stickland1101/bridge/internal/sched"
+	"github.com/stickland1101/bridge/internal/truthsource"
 )
 
 // SupplyPolicyFromEnv reads alert thresholds. Every value has the documented
@@ -70,6 +71,11 @@ func buildSupplyInput(opts Options, leases []bridgedb.DashLease,
 	if fi, err := os.Stat(opts.SessionsPath); err == nil && !fi.IsDir() {
 		in.TelemetryBytes = fi.Size()
 		in.TelemetryObserved = true
+	}
+	if proj := truthsource.Project(truthsource.DefaultDir()); proj.Accounts != nil {
+		sig := in.PoolSignals[bridgedb.SupplyPoolColab]
+		sig.Accounts = proj.Accounts
+		in.PoolSignals[bridgedb.SupplyPoolColab] = sig
 	}
 	if total, used, ok := fsinfo.DiskUsage(filepath.Dir(opts.DBPath)); ok {
 		free := total - used
