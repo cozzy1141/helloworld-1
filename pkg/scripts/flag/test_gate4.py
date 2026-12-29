@@ -52,3 +52,9 @@ r = subprocess.run([sys.executable, caller, "--db", dbp, "--evidence-out", evp,
 assert r.returncode == 1 and "old" in r.stdout, (r.returncode, r.stdout, r.stderr)
 evj = json.load(open(evp)); assert evj["expire_scan_last_run_rows"] >= 1, evj
 print("PASS gate4 7/7 scenarios")
+# S8 seed owners named + deadline (trunk-gate4-seed-owner)
+seed=json.load(open(os.path.join(os.path.dirname(__file__),"seed.json")))
+assert len(seed)==7 and all(s["owner"] not in ("main-session","") for s in seed), seed
+assert all(s.get("deadline") for s in seed), seed
+print("PASS seed owners named 7/7 + deadline")
+
