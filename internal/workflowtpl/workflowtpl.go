@@ -122,8 +122,8 @@ func Pick(d Definition, color string) []Step {
 }
 
 // Advance is the pure state machine: pass follows next (empty next =
-// deliverable), fail increments the round in place, exceeding the bounded
-// rounds trips the breaker to blocked. No fourth state exists.
+// deliverable), fail increments the round in place, reaching the bounded
+// round limit trips the breaker to blocked. No fourth state exists.
 func Advance(d Definition, r Run, verdict string) (Run, error) {
 	if r.Outcome != "" {
 		return r, fmt.Errorf("run already terminal: %s", r.Outcome)
@@ -157,8 +157,10 @@ func Advance(d Definition, r Run, verdict string) (Run, error) {
 	}
 }
 
+// CheckBreaker trips when the round reaches MaxRounds: with the bounded
+// 3-round limit, round 3 is already terminal-blocked, round 2 is not.
 func CheckBreaker(d Definition, round int) bool {
-	return round > d.MaxRounds
+	return round >= d.MaxRounds
 }
 
 // SignColor machine-issues the color from the step definition; the
