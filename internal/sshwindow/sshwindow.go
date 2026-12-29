@@ -80,10 +80,23 @@ func isHex64(s string) bool {
 
 func secretPath(p string) bool {
 	base := p[strings.LastIndex(p, "/")+1:]
-	if base == ".env" || strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") {
-		return true
+	for _, prefix := range []string{".env", "id_rsa", "id_ed25519"} {
+		if base == prefix || strings.HasPrefix(base, prefix) && prefix != ".env" {
+			return true
+		}
 	}
 	return strings.Contains(p, "/.ssh/") || strings.Contains(base, "credentials")
+}
+
+func checkBudget(b Budget, total int64, add func(string)) {
+	if b.TrafficCapBytes <= 0 {
+		add("traffic_cap_required")
+	} else if b.TrafficUsedBytes+total > b.TrafficCapBytes {
+		add("traffic_budget_exceeded")
+	}
+	if b.DiskFreeBytes-total < b.DiskReserveBytes {
+		add("disk_budget_exceeded")
+	}
 }
 
 func dedupWrites(in []Write) ([]Write, bool) {
@@ -162,14 +175,7 @@ func Plan(m Manifest, obs Observed) PlanResult {
 			total += p.Size
 		}
 	}
-	if m.Budget.TrafficCapBytes <= 0 {
-		add("traffic_cap_required")
-	} else if m.Budget.TrafficUsedBytes+total > m.Budget.TrafficCapBytes {
-		add("traffic_budget_exceeded")
-	}
-	if m.Budget.DiskFreeBytes-total < m.Budget.DiskReserveBytes {
-		add("disk_budget_exceeded")
-	}
+	checkBudget(m.Budget, total, add)
 	res := PlanResult{TotalBytes: total, ManifestHash: ManifestHash(m), Reasons: []string{}}
 	for r := range reasons {
 		res.Reasons = append(res.Reasons, r)
