@@ -42,6 +42,9 @@ func TestCandidatesForLogsManifestShadowRow(t *testing.T) {
 		`"shadow_pick":"linux-second"`,
 		`"verdict":"disagree"`,
 		"os_unknown",
+		`"legacy_state":"rejected"`,
+		`"node_id":"legacy-first","accepted":false`,
+		`"node_id":"linux-second","accepted":true`,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("shadow decision 行缺 %q; logs=%s", want, joined)
