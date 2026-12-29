@@ -68,6 +68,9 @@ func Precheck(manifestPath, observeDir string, getenv func(string) (string, bool
 		report.Checks = append(report.Checks, checkComponent(observeDir, item.name, item.c, pin))
 	}
 	report.Checks = append(report.Checks, checkConfig(observeDir, m.Config.Keys, getenv)...)
+	if m.Declarative != nil {
+		report.Checks = append(report.Checks, gate7Check(*m.Declarative, observeDir))
+	}
 	report.Status = aggregate(report.Checks)
 	return report, nil
 }
@@ -270,4 +273,23 @@ func aggregate(checks []Check) State {
 		}
 	}
 	return status
+}
+
+// gate7Check grades the declarative spec against the observed bridge image
+// (observeDir/bridge_image.version). PASS only on observed match; a missing
+// or mismatched observation is UNKNOWN, never PASS.
+func gate7Check(spec DeclarativeSpec, observeDir string) Check {
+	plan, _ := RollbackPlan(spec)
+	raw, _ := os.ReadFile(filepath.Join(observeDir, "bridge_image.version"))
+	observed := strings.TrimSpace(string(raw))
+	ev := Gate7Evidence(spec, observed, "")
+	check := Check{
+		Name: "gate7_declarative", Kind: "gate7", State: UNKNOWN,
+		Expected: spec.Image, Actual: observed,
+		Reason: "rollback_image=" + plan.Image,
+	}
+	if ev.ComposePinUsed {
+		check.State = PASS
+	}
+	return check
 }
