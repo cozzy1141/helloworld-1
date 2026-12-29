@@ -43,7 +43,7 @@ import (
 	"github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
-	"github.com/stickland1101/bridge/internal/sessionlog"
+	sessionlog "github.com/stickland1101/bridge/internal/session"
 )
 
 // migrationConfig 是迁移的预算参数（env 可覆盖，便于灰度/回滚）。
@@ -913,6 +913,50 @@ func (r *acpRunner) migrateSession(src *client.Client, res sessionclient.Result,
 	}
 }
 
+// applyCheckpointFallback 在现捞收获不完整时补走远端 checkpoint ref 恢复
+// dirty 态，并把结果合并进现捞结果。源租约在收获中途死亡时发现脚本可能
+// 已成功、逐目录收获才失败（status/tar 连接断开），此时 Unreachable=false
+// 但收获带 warnings/Dropped，现捞只剩 patch 降级甚至空导出。无控制面快照
+// 可用时才补走（有快照则快照更新、优先于 checkpoint，见调用方上面分支
+// 口径）；checkpoint 脚本自带干净工作区+HEAD 一致守卫，已现捞恢复的目录
+// 不会被覆盖。restore 的错误只经 logf 显形、不阻断合并：已恢复目录照常
+// 并入，Patched 中已被 checkpoint 恢复的目录移除（不再只是 patch 降级）。
+func applyCheckpointFallback(isoRes isoRestoreResult, snap *gitSnapshot, h *isolationHarvest,
+	restore func() (isoRestoreResult, error),
+	logf func(ckRes isoRestoreResult, err error)) isoRestoreResult {
+	if snap != nil || h == nil || (len(h.warnings()) == 0 && len(h.Dropped) == 0) {
+		return isoRes
+	}
+	ckRes, ckErr := restore()
+	logf(ckRes, ckErr)
+	if len(ckRes.Restored) == 0 {
+		return isoRes
+	}
+	isoRes.Restored = append(isoRes.Restored, ckRes.Restored...)
+	isoRes.Recovery = append(isoRes.Recovery, ckRes.Recovery...)
+	isoRes.Warnings = append(isoRes.Warnings, ckRes.Warnings...)
+	kept := isoRes.Patched[:0]
+	for _, patched := range isoRes.Patched {
+		restored := false
+		for _, dir := range ckRes.Restored {
+			if patched == dir {
+				restored = true
+			}
+		}
+		if !restored {
+			kept = append(kept, patched)
+		}
+	}
+	isoRes.Patched = kept
+	switch {
+	case isoRes.Note != "" && ckRes.Note != "":
+		isoRes.Note += "；" + ckRes.Note
+	case ckRes.Note != "":
+		isoRes.Note = ckRes.Note
+	}
+	return isoRes
+}
+
 func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Result, source preflight.Target, srcName string) (sessionclient.Result, *client.Client, preflight.Target, *stepResult) {
 	cfg := migrationConfigFromEnv()
 	start := r.migrationNow()
@@ -1341,7 +1385,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 		// 进恢复 prompt；失败/降级发 preserve-isolation-* 事件，绝不静默。
 		var isoRes isoRestoreResult
 		var isoErr error
-		if snap, snapPath := r.recoveryGitSnapshot(); isoHarvest.Unreachable && snap != nil {
+		snap, snapPath := r.recoveryGitSnapshot()
+		if isoHarvest.Unreachable && snap != nil {
 			r.logf("MIGRATE-PRESERVE-GIT-SNAPSHOT trace=%s to=%s path=%s repos=%d at=%d",
 				r.cfg.trace, tgtName, snapPath, len(snap.Repos), snap.At)
 			isoRes, isoErr = restoreGitSnapshotIsolation(r.ctx, c, snap, r.cfg.trace, snapPath)
@@ -1351,6 +1396,14 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 				r.cfg.trace, tgtName, len(isoRes.Restored), isoErr)
 		} else {
 			isoRes, isoErr = restoreIsolationWork(r.ctx, c, isoHarvest, r.cfg.trace)
+			isoRes = applyCheckpointFallback(isoRes, snap, isoHarvest,
+				func() (isoRestoreResult, error) {
+					return r.restoreCheckpointOnRecovery(r.ctx, c)
+				},
+				func(ckRes isoRestoreResult, ckErr error) {
+					r.logf("MIGRATE-PRESERVE-CHECKPOINT trace=%s to=%s restored=%d err=%v",
+						r.cfg.trace, tgtName, len(ckRes.Restored), ckErr)
+				})
 		}
 		if isoErr != nil {
 			r.logf("MIGRATE-PRESERVE-ISO-ERR trace=%s to=%s err=%v", r.cfg.trace, tgtName, isoErr)

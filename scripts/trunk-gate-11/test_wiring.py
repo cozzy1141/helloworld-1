@@ -7,7 +7,8 @@ SRC = (ROOT / ".github/scripts/green_gate_ci.py").read_text()
 TREE = ast.parse(SRC)
 
 def _main():
-    return next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+    fns = {n.name: n for n in TREE.body if isinstance(n, ast.FunctionDef)}
+    return fns.get("main_inner") or fns["main"]
 
 def _env_keys():
     for n in ast.walk(_main()):
@@ -19,9 +20,15 @@ def _env_keys():
 
 class Wiring(unittest.TestCase):
     def test_main_calls_trunk_drills_gate(self):
+        # main -> extra_gates -> trunk_drills_gate (间接接线)
         calls = {n.func.id for n in ast.walk(_main())
                  if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-        self.assertIn("trunk_drills_gate", calls)
+        self.assertIn("extra_gates", calls)
+        eg = next(n for n in TREE.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "extra_gates")
+        eg_calls = {n.func.id for n in ast.walk(eg)
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        self.assertIn("trunk_drills_gate", eg_calls)
 
     def test_ci_envelope_has_trunk_gate_11_and_wiring_caller_refs(self):
         keys = _env_keys()
@@ -34,7 +41,7 @@ class Wiring(unittest.TestCase):
 
     def test_td_rc_gates_overall_ok(self):
         seg = ast.get_source_segment(SRC, _main())
-        self.assertIn('td["rc"] == 0', seg)
+        self.assertIn('bool(td["rc"])', seg)  # td rc非0入failures门控ok
 
     def test_trunk_gate_workflow_caller(self):
         yml = (ROOT / ".github/workflows/trunk-gate.yml").read_text()

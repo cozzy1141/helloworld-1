@@ -139,6 +139,13 @@ func readDBReadAppliedMarker(path string) (DBReadAppliedMarker, error) {
 // process sharing the state volume (e.g. dash-tasks) clobbers the
 // authoritative writer's applied marker every Refresh round. Rollback
 // (rollback_disabled) stays authoritative and still clears applied.
+// markerClearAuthoritative reports whether reason may clear an earned
+// applied marker: explicit rollback or post-cutover freshness regression.
+func markerClearAuthoritative(reason string) bool {
+	return reason == "rollback_disabled" ||
+		strings.HasPrefix(reason, "post_cutover_freshness_")
+}
+
 func syncDBReadAppliedMarker(path string, applied bool, reason string, now time.Time) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -180,6 +187,13 @@ func syncDBReadAppliedMarker(path string, applied bool, reason string, now time.
 	switch {
 	case err == nil:
 		if existing.Applied == applied && existing.Reason == reason {
+			return nil
+		}
+		// Only rollback and post-cutover freshness regression may clear an
+		// earned applied marker. An armed process whose evidence gate has
+		// not passed yet (evidence_* reasons, e.g. its own ledger path is
+		// unconfigured) must not clobber another writer's applied=true.
+		if existing.Applied && !applied && !markerClearAuthoritative(reason) {
 			return nil
 		}
 	case errors.Is(err, os.ErrNotExist):
@@ -502,7 +516,22 @@ func dashDBReadResidualAllowlist() map[string]bool {
 	return out
 }
 
-var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolKaggle, OverviewPoolLocal}
+// Evidence pool caliber (2026-12-29): Kaggle is removed and never counts;
+// Colab ensure is off (cold standby) so its UNKNOWN stays visible but does
+// not block applied; a Colab diff still blocks. Local stays strict.
+var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolLocal}
+
+// evidenceResidualTolerated is the single pool-caliber predicate shared by
+// frame and ledger judging.
+func evidenceResidualTolerated(r DBReadShadowResidual) bool {
+	switch r.Pool {
+	case OverviewPoolKaggle:
+		return true
+	case OverviewPoolColab:
+		return r.Status == DBReadShadowStatusUnknown
+	}
+	return false
+}
 
 // dbReadFrameEvidence judges one shadow frame: freshness ok, every pool
 // present, every metric match or an explicitly named diff residual.
@@ -534,17 +563,23 @@ func dbReadFrameEvidence(rep *DBReadShadowReport) (bool, string) {
 	for _, p := range rep.Pools {
 		present[p.Pool] = true
 	}
-	for _, pool := range dbReadEvidencePools {
-		if !present[pool] {
-			return false, "pool_missing_" + pool
-		}
+	if !present[OverviewPoolLocal] {
+		return false, "pool_missing_" + OverviewPoolLocal
 	}
 	allow := dashDBReadResidualAllowlist()
 	for _, r := range dbReadShadowResiduals(rep) {
+		if evidenceResidualTolerated(r) {
+			continue
+		}
 		if r.Status == DBReadShadowStatusDiff && allow[r.Name] && strings.TrimSpace(r.Detail) != "" {
 			continue
 		}
 		return false, "residual_" + r.Name
+	}
+	for _, p := range rep.Pools {
+		if p.Pool == OverviewPoolLocal && p.Status != DBReadShadowStatusMatch && p.Status != DBReadShadowStatusDiff {
+			return false, "pool_" + p.Pool + "_" + p.Status
+		}
 	}
 	return true, "evidence_green"
 }
@@ -574,6 +609,9 @@ func dbReadLedgerRowEvidence(row DBReadShadowLedgerRow) bool {
 		if r.Metric == "sessions" && row.Pools[r.Pool] == DBReadShadowStatusMatch {
 			continue
 		}
+		if evidenceResidualTolerated(r) {
+			continue
+		}
 		if r.Status != DBReadShadowStatusDiff || !allow[r.Name] || strings.TrimSpace(r.Detail) == "" {
 			return false
 		}
@@ -586,8 +624,12 @@ func dbReadLedgerRowEvidence(row DBReadShadowLedgerRow) bool {
 			if !named[pool] {
 				return false // diff without a recorded named residual
 			}
+		case DBReadShadowStatusUnknown, "":
+			if pool != OverviewPoolColab {
+				return false // local missing/UNKNOWN/stale blocks
+			}
 		default:
-			return false // missing/UNKNOWN/stale pool
+			return false
 		}
 	}
 	return true
@@ -700,12 +742,7 @@ func (c *Collector) applyDBReadCutoverState(rep *DBReadShadowReport) {
 			for _, p := range rep.Pools {
 				present[p.Pool] = true
 			}
-			poolsOK := true
-			for _, pool := range dbReadEvidencePools {
-				if !present[pool] {
-					poolsOK = false
-				}
-			}
+			poolsOK := present[OverviewPoolLocal]
 			if rep.Freshness.Status == "ok" && rep.Error == "" && poolsOK {
 				reason = marker.Reason
 			} else {

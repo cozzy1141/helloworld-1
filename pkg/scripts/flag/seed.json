@@ -1,0 +1,74 @@
+[
+ {
+  "canary": "single session read-end, dual snapshot blob rows",
+  "default": "no-flag wiring",
+  "name": "blob-cas",
+  "owner": "9ada67f6-storage",
+  "rollback": "close write-end, keep ExpandLine",
+  "state": "off",
+  "target": "4-piece wiring",
+  "deadline": "2027-01-05"
+ },
+ {
+  "canary": "traffic gate + applied_target==slot_desired dual snapshot",
+  "default": "applied=false",
+  "name": "dynconc",
+  "owner": "7c329593-routing",
+  "rollback": "applied=false",
+  "state": "shadow",
+  "target": "applied=true",
+  "deadline": "2027-01-05"
+ },
+ {
+  "canary": "A/B/C/D gates PASS first",
+  "default": "PIPELINE_ENABLED=0",
+  "name": "auto-claim",
+  "owner": "ec77229c-merge",
+  "rollback": "PIPELINE_ENABLED=0",
+  "state": "off",
+  "target": "auto-claim one train",
+  "deadline": "2027-01-05"
+ },
+ {
+  "canary": "shadow row non-HOLD + 12 gates",
+  "default": "MODE=shadow",
+  "name": "trunk-caller",
+  "owner": "feae9da9-loop",
+  "rollback": "delete trunk-caller.env",
+  "state": "shadow",
+  "target": "REAL land",
+  "deadline": "2027-01-05"
+ },
+ {
+  "canary": "verify rc0 dual snapshot + deny true row",
+  "default": "mode=shadow",
+  "name": "channel-health",
+  "owner": "2b7949d3-traffic",
+  "rollback": "rollback.py --apply",
+  "state": "shadow",
+  "target": "enforce",
+  "deadline": "2027-01-05"
+ },
+ {
+  "canary": "canary PASS 2026-12-23",
+  "default": "on",
+  "name": "cred-direct",
+  "owner": "d782b2bc-cutover",
+  "rollback": "flag off",
+  "state": "enforce",
+  "target": "cleaned",
+  "evidence": "seed-import:canary PASS 2026-12-23",
+  "deadline": "2027-01-12"
+ },
+ {
+  "canary": "PASS 2026-12-23",
+  "default": "on",
+  "name": "retention",
+  "owner": "71218240-retention",
+  "rollback": "flag off",
+  "state": "enforce",
+  "target": "cleaned",
+  "evidence": "seed-import:PASS 2026-12-23",
+  "deadline": "2027-01-12"
+ }
+]

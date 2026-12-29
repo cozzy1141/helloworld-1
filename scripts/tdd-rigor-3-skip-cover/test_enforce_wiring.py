@@ -5,9 +5,9 @@ spec = importlib.util.spec_from_file_location("green_gate_ci", ROOT/".github/scr
 gg = importlib.util.module_from_spec(spec); spec.loader.exec_module(gg)
 def sh(cwd, *a): subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True)
 class T(unittest.TestCase):
-    def test_workflow_beta_trigger_and_enforce_env(self):
+    def test_workflow_main_trigger_and_enforce_env(self):
         y = (ROOT/".github/workflows/green-gate.yml").read_text()
-        self.assertIn('"beta"', y.split("branches:")[1].splitlines()[0])
+        self.assertIn("[main]", y.split("pull_request:")[1].split("branches:")[1].splitlines()[0])
         self.assertIn('SKIP_COVER_ENFORCE: "1"', y)
         self.assertIn('SKIP_COVER_BUDGET: "3"', y)
     def test_budget_env_respected(self):

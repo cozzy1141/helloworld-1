@@ -1,0 +1,49 @@
+# session 用 GitHub Actions 跑 (替代 Colab 租约连续启动)
+# 派发: bridge/keeper 经 workflow_dispatch (cozzy1141 fork 同步后在其账号计费/并发)
+# 回收: artifact session-<task_id> 内 envelope.json verdict 闭集, bridge 只认 envelope
+# 凭据: secret SESSION_PI_API_KEY (pi 模式必需, 缺失 fail-closed blocked); 输入禁带密钥/全文任务书, 只带仓内指针
+name: session
+on:
+  workflow_dispatch:
+    inputs:
+      task_id: {description: "task-table 行 id", required: true}
+      task_ref: {description: "仓内任务书相对路径指针(空=smoke)", default: ""}
+      mode: {description: "smoke|pi|canary", default: "smoke"}
+      parallel: {description: "单job多pi并行路数1-32", default: "1"}
+      model: {description: "pi model(空=默认)", default: ""}
+      timeout_minutes: {description: "上限330", default: "60"}
+permissions: {contents: read}
+concurrency:
+  group: session-${{ inputs.task_id }}
+  cancel-in-progress: false
+jobs:
+  session:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.mode == 'pi'
+        with: {node-version: "22"}
+      - name: install pi (pi mode only)
+        if: inputs.mode == 'pi'
+        run: npm install -g @mariozechner/pi-coding-agent
+      - name: run session
+        env:
+          SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
+        run: >
+          python3 scripts/session_actions/run_session.py
+          --task-id "${{ inputs.task_id }}"
+          --mode "${{ inputs.mode }}"
+          --task-ref "${{ inputs.task_ref }}"
+          --model "${{ inputs.model }}"
+          --timeout-minutes "${{ inputs.timeout_minutes }}" --parallel "${{ inputs.parallel }}"
+          --out-dir session-out
+      - name: upload envelope artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: session-${{ inputs.task_id }}
+          path: session-out/
+          if-no-files-found: warn
+          retention-days: 14
