@@ -10,7 +10,6 @@ var Deleted = []string{
 	"releasebootstrap",
 	"sandboxgate",
 	"sockpathguard",
-	"tasktablereconcile",
 }
 
 // IsDeleted reports whether name is a removed dead package.
