@@ -12,27 +12,31 @@ var workflowDef, workflowErr = func() (workflowtpl.Definition, error) {
 	if err != nil {
 		return workflowtpl.Definition{}, err
 	}
-	if err := workflowtpl.ValidateGraph(d); err != nil {
-		return workflowtpl.Definition{}, err
-	}
-	return d, nil
+	return d, workflowtpl.ValidateGraph(d)
 }()
+
+// withWorkflow is the single fail-closed gate for template callers.
+func withWorkflow[T any](fn func(workflowtpl.Definition) (T, error)) (T, error) {
+	var zero T
+	if workflowErr != nil {
+		return zero, workflowErr
+	}
+	return fn(workflowDef)
+}
 
 // SignWorkflowColor machine-issues the color for a workflow step;
 // claimed is the executor's self-report and never signs.
 func SignWorkflowColor(step, claimed string) (string, error) {
-	if workflowErr != nil {
-		return "", workflowErr
-	}
-	return workflowtpl.SignColor(workflowDef, step, claimed)
+	return withWorkflow(func(d workflowtpl.Definition) (string, error) {
+		return workflowtpl.SignColor(d, step, claimed)
+	})
 }
 
 // AdvanceWorkflow applies one verdict to a red-green-blue run at the
 // given step/round through the template state machine (bounded
 // rounds, three terminal outcomes, no fourth state).
 func AdvanceWorkflow(step string, round int, verdict string) (workflowtpl.Run, error) {
-	if workflowErr != nil {
-		return workflowtpl.Run{}, workflowErr
-	}
-	return workflowtpl.Advance(workflowDef, workflowtpl.Run{Step: step, Round: round}, verdict)
+	return withWorkflow(func(d workflowtpl.Definition) (workflowtpl.Run, error) {
+		return workflowtpl.Advance(d, workflowtpl.Run{Step: step, Round: round}, verdict)
+	})
 }
