@@ -130,6 +130,8 @@ func main() {
 		cmdKernel6(os.Args[2:])
 	case "sandboxgate":
 		cmdSandboxgate(os.Args[2:])
+	case "ssh-window":
+		cmdSSHWindow(os.Args[2:])
 	case "queue":
 		cmdQueue(os.Args[2:])
 	case "laneq":
