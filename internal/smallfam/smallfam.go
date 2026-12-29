@@ -245,7 +245,7 @@ func Apply(root, module string, plan Result) (Stats, error) {
 func rewritePackage(body, fam string) string {
 	lines := strings.SplitAfter(body, "\n")
 	for i, ln := range lines {
-		if strings.HasPrefix(ln, "package ") {
+		if _, ok := strings.CutPrefix(ln, "package "); ok {
 			lines[i] = "package " + fam + "\n"
 			break
 		}
