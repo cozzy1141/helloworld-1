@@ -885,6 +885,12 @@ func (s *Store) SyncDashSnapshot(ctx context.Context, snap DashSnapshot) (DashSy
 			res.SupplyAlerts = alerts
 		}
 	}
+	// Checkpoint so passive immutable readers (dash DB-read shadow) see
+	// this round: immutable=1 ignores the WAL, so without a checkpoint
+	// freshness ages until autocheckpoint (~8min in prod) and cycles
+	// stale past the 300s window, breaking the evidence streak.
+	// Best-effort: a busy checkpoint retries next collect round.
+	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 	return res, nil
 }
 
