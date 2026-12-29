@@ -8,7 +8,7 @@ import (
 	"github.com/stickland1101/bridge/internal/flakyledger"
 	"github.com/stickland1101/bridge/internal/flakyrigor"
 	"github.com/stickland1101/bridge/internal/kit"
-	"github.com/stickland1101/bridge/internal/sessionguard"
+	"github.com/stickland1101/bridge/internal/session"
 )
 
 // wiringCheck exercises the four small packages from a production entry
@@ -26,9 +26,9 @@ func wiringCheck(now time.Time) string {
 		fmt.Sprintf("ledger_unregistered=%v", ledger.Verdict("other", false, true, now)),
 		"rigor=" + flakyrigor.Verdict([]bool{true, false, true}),
 		fmt.Sprintf("sleep_lint=%v", flakyrigor.SleepLint("time.Sleep(1)")),
-		"redacted=" + sessionguard.Redact("token=abc123"),
-		fmt.Sprintf("wip_push=%v", sessionguard.ShouldWIPPush(3, 3, 0, 0)),
-		fmt.Sprintf("watchdog=%v", sessionguard.WatchdogTimeout(120, 60)),
+		"redacted=" + session.Redact("token=abc123"),
+		fmt.Sprintf("wip_push=%v", session.ShouldWIPPush(3, 3, 0, 0)),
+		fmt.Sprintf("watchdog=%v", session.WatchdogTimeout(120, 60)),
 	}
 	return strings.Join(parts, " ")
 }
