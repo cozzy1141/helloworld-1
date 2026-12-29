@@ -19,18 +19,14 @@ SURFACES = [
 ]
 KNOWN = {s["name"] for s in SURFACES}
 
+REQUIRED = ("exit_condition", "deadline", "paths")
+
+def _surface_violations(s):
+    out = [f"unknown surface {s['name']}"] if s["name"] not in KNOWN else []
+    return out + [f"{s['name']}: missing {k}" for k in REQUIRED if not s.get(k)]
+
 def violations(surfaces):
-    out = []
-    for s in surfaces:
-        if s["name"] not in KNOWN:
-            out.append(f"unknown surface {s['name']}")
-        if not s.get("exit_condition"):
-            out.append(f"{s['name']}: missing exit_condition")
-        if not s.get("deadline"):
-            out.append(f"{s['name']}: missing deadline")
-        if not s.get("paths"):
-            out.append(f"{s['name']}: missing paths")
-    return out
+    return [v for s in surfaces for v in _surface_violations(s)]
 
 if __name__ == "__main__":
     v = violations(SURFACES)
