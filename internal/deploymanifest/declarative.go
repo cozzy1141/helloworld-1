@@ -30,11 +30,11 @@ type Gate7EvidenceRow struct {
 // pinnedRepo splits a digest-pinned ref into its repository, reporting
 // false for tag refs, bare digests, and malformed digests alike.
 func pinnedRepo(ref string) (string, bool) {
-	repo, digest, ok := strings.Cut(ref, "@sha256:")
-	if !ok || repo == "" || strings.Contains(digest, "@") {
+	i := strings.LastIndex(ref, "@sha256:")
+	if i <= 0 {
 		return "", false
 	}
-	return repo, sha256Re.MatchString(digest)
+	return ref[:i], sha256Re.MatchString(ref[i+len("@sha256:"):])
 }
 
 func ValidateDeclarativeSpec(s DeclarativeSpec) error {
