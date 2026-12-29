@@ -137,13 +137,21 @@ func Run(args []string, stdout io.Writer) int {
 		r = Check(Input{Candidate: *candidate, PinnedBaseline: *baseline,
 			Ancestors: anc, AncestorsKnown: *known})
 	}
-	count := "unknown"
-	if r.AncestorCount != nil {
-		count = fmt.Sprint(*r.AncestorCount)
-	}
 	fmt.Fprintf(stdout, "ancestor_pin verdict=%s reason=%s candidate=%s pinned_baseline=%s ancestor_count=%s\n",
-		r.Verdict, r.Reason, r.Candidate, r.PinnedBaseline, count)
-	switch r.Verdict {
+		r.Verdict, r.Reason, r.Candidate, r.PinnedBaseline, countString(r.AncestorCount))
+	return exitCode(r.Verdict)
+}
+
+// countString renders unknown evidence as "unknown", never 0.
+func countString(n *int) string {
+	if n == nil {
+		return "unknown"
+	}
+	return fmt.Sprint(*n)
+}
+
+func exitCode(v Verdict) int {
+	switch v {
 	case Pass:
 		return 0
 	case Fail:
