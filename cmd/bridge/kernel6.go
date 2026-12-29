@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/stickland1101/bridge/internal/envelope"
 	"github.com/stickland1101/bridge/internal/verify"
@@ -20,6 +21,10 @@ type kernel6JudgeResult struct {
 	Hash      string   `json:"hash"`
 	Duplicate bool     `json:"duplicate"`
 	Shadow    bool     `json:"shadow"`
+	Claimed   string   `json:"claimed"`
+	// FalseBlock: shadow judge would block a claimed-deliverable
+	// envelope. Counted in the shadow ledger toward the Ready gate.
+	FalseBlock bool `json:"false_block"`
 }
 
 func kernel6JudgeOne(reg *verify.Registry, b []byte) (kernel6JudgeResult, error) {
@@ -33,6 +38,8 @@ func kernel6JudgeOne(reg *verify.Registry, b []byte) (kernel6JudgeResult, error)
 	return kernel6JudgeResult{
 		TaskID: e.TaskID, State: string(state), Reasons: reasons,
 		Hash: hash, Duplicate: dup, Shadow: true,
+		Claimed:    e.Verdict,
+		FalseBlock: e.Verdict == "deliverable" && state != "deliverable",
 	}, nil
 }
 
@@ -69,18 +76,38 @@ func kernel6ReadInputs(paths []string) ([][]byte, error) {
 // `bridge kernel6 judge-envelope [FILE...]` (no file: stdin). Read-only
 // shadow judgement; exit 2 only on usage/parse failure.
 func kernel6ArgsOK(args []string) bool {
-	return len(args) > 0 && args[0] == "judge-envelope"
+	return len(args) > 0 && (args[0] == "judge-envelope" || args[0] == "shadow-summary")
 }
 
 func cmdKernel6(args []string) {
 	if !kernel6ArgsOK(args) {
-		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...]")
+		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...] | shadow-summary [LEDGER]")
 		os.Exit(2)
+	}
+	if args[0] == "shadow-summary" {
+		path := os.Getenv("BRIDGE_KERNEL6_SHADOW_LEDGER")
+		if len(args) > 1 {
+			path = args[1]
+		}
+		sum, err := kernel6ShadowSummary(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(sum)
+		return
 	}
 	inputs, err := kernel6ReadInputs(args[1:])
 	if err == nil {
 		var results []kernel6JudgeResult
 		results, err = kernel6JudgeEnvelopes(inputs)
+		if err == nil {
+			if ledger := os.Getenv("BRIDGE_KERNEL6_SHADOW_LEDGER"); ledger != "" {
+				_, err = kernel6RecordShadowSamples(ledger, results, time.Now())
+			}
+		}
 		if err == nil {
 			enc := json.NewEncoder(os.Stdout)
 			enc.SetEscapeHTML(false)
