@@ -23,6 +23,45 @@ type SurfaceExit struct {
 	Deadline   time.Time
 }
 
+var surfaceRules = []struct {
+	bad    func(string, SurfaceExit) string
+	always bool
+}{
+	{func(n string, e SurfaceExit) string {
+		if strings.TrimSpace(e.Owner) == "" {
+			return n + ":owner_unset"
+		}
+		return ""
+	}, true},
+	{func(n string, e SurfaceExit) string {
+		if e.Deadline.IsZero() {
+			return n + ":deadline_unset"
+		}
+		return ""
+	}, true},
+	{func(n string, e SurfaceExit) string {
+		if e.Threshold < 1 {
+			return fmt.Sprintf("%s:threshold=%d", n, e.Threshold)
+		}
+		if e.Samples < e.Threshold {
+			return fmt.Sprintf("%s:samples=%d<%d", n, e.Samples, e.Threshold)
+		}
+		return ""
+	}, false},
+	{func(n string, e SurfaceExit) string {
+		if e.FalseBlock != 0 {
+			return fmt.Sprintf("%s:false_block=%d", n, e.FalseBlock)
+		}
+		return ""
+	}, false},
+	{func(n string, e SurfaceExit) string {
+		if strings.TrimSpace(e.TrueRow) == "" {
+			return n + ":true_row_missing"
+		}
+		return ""
+	}, false},
+}
+
 // JudgeSurfacesExit is pure; now must be supplied. Promoted surfaces need
 // samples>=threshold>=1, zero false blocks and a true-row handle; deleted
 // surfaces are exempt from sample/true-row evidence (exit by deletion).
@@ -48,28 +87,15 @@ func JudgeSurfacesExit(entries []SurfaceExit, now time.Time) (bool, []string) {
 			blockers = append(blockers, name+":missing")
 			continue
 		}
-		if strings.TrimSpace(e.Owner) == "" {
-			blockers = append(blockers, name+":owner_unset")
-		}
-		if e.Deadline.IsZero() {
-			blockers = append(blockers, name+":deadline_unset")
-		}
-		switch e.Verdict {
-		case "deleted":
-		case "promoted":
-			if e.Threshold < 1 {
-				blockers = append(blockers, fmt.Sprintf("%s:threshold=%d", name, e.Threshold))
-			} else if e.Samples < e.Threshold {
-				blockers = append(blockers, fmt.Sprintf("%s:samples=%d<%d", name, e.Samples, e.Threshold))
-			}
-			if e.FalseBlock != 0 {
-				blockers = append(blockers, fmt.Sprintf("%s:false_block=%d", name, e.FalseBlock))
-			}
-			if strings.TrimSpace(e.TrueRow) == "" {
-				blockers = append(blockers, name+":true_row_missing")
-			}
-		default:
+		if e.Verdict != "promoted" && e.Verdict != "deleted" {
 			blockers = append(blockers, name+":verdict="+e.Verdict)
+		}
+		for _, r := range surfaceRules {
+			if r.always || e.Verdict == "promoted" {
+				if b := r.bad(name, e); b != "" {
+					blockers = append(blockers, b)
+				}
+			}
 		}
 	}
 	for _, e := range entries {
