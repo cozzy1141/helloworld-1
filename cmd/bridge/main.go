@@ -128,6 +128,8 @@ func main() {
 		cmdDispatch(os.Args[2:])
 	case "kernel6":
 		cmdKernel6(os.Args[2:])
+	case "sandboxgate":
+		cmdSandboxgate(os.Args[2:])
 	case "queue":
 		cmdQueue(os.Args[2:])
 	case "laneq":
