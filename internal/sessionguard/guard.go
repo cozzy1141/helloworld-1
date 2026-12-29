@@ -8,8 +8,10 @@ func Redact(s string) string {
 	return secretRe.ReplaceAllString(s, "$1$2[REDACTED]")
 }
 
+func reached(v, limit int) bool { return limit > 0 && v >= limit }
+
 func ShouldWIPPush(dirtyFiles, threshold, elapsedMin, periodMin int) bool {
-	return dirtyFiles > 0 && ((threshold > 0 && dirtyFiles >= threshold) || (periodMin > 0 && elapsedMin >= periodMin))
+	return dirtyFiles > 0 && (reached(dirtyFiles, threshold) || reached(elapsedMin, periodMin))
 }
 
 func WatchdogTimeout(elapsedSec, limitSec int) bool {
