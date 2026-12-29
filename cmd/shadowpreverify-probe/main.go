@@ -41,6 +41,10 @@ func main() {
 		verifiedAt = t
 	}
 	d, code := run(*candidate, *head, *status, *rc, *rc >= 0, verifiedAt, time.Now().UTC())
-	fmt.Printf("admit=%v refresh=%v reason=%s\n", d.Admit, d.Refresh, d.Reason)
+	fmt.Println(formatDecision(d))
 	os.Exit(code)
+}
+
+func formatDecision(d shadowpreverify.Decision) string {
+	return fmt.Sprintf("admit=%v refresh=%v reason=%s", d.Admit, d.Refresh, d.Reason)
 }
