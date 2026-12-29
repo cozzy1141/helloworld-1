@@ -45,52 +45,40 @@ func validSHA(s string) bool {
 
 func normRef(ref string) string { return strings.TrimPrefix(ref, "refs/heads/") }
 
-func deny(reason string) Verdict { return Verdict{Allow: false, State: "denied", Reason: reason} }
-
+// Judge evaluates gates in priority order; first failing gate names the denial.
 func Judge(r Request) Verdict {
 	ref := normRef(r.Ref)
-	if r.Repo == "" || r.Ref == "" || !validSHA(r.CurrentMain) || !validSHA(r.Candidate) || !validSHA(r.ExpectedMain) ||
-		(r.Actor != ActorSession && r.Actor != ActorBroker) {
-		return deny("invalid-request")
-	}
-	if r.Actor == ActorSession && ref == "main" {
-		return deny("session-main-forbidden")
-	}
-	allowed := false
+	isFeat := strings.HasPrefix(ref, "feat/") && len(ref) > len("feat/")
+	allowlisted := false
 	for _, a := range r.Allowlist {
-		if a == r.Repo {
-			allowed = true
+		allowlisted = allowlisted || a == r.Repo
+	}
+	broker := r.Actor == ActorBroker
+	gates := []struct {
+		bad    bool
+		reason string
+	}{
+		{r.Repo == "" || r.Ref == "" || !validSHA(r.CurrentMain) || !validSHA(r.Candidate) ||
+			!validSHA(r.ExpectedMain) || (r.Actor != ActorSession && !broker), "invalid-request"},
+		{r.Actor == ActorSession && ref == "main", "session-main-forbidden"},
+		{!allowlisted, "repo-not-allowlisted"},
+		{ref != "main" && !isFeat, "ref-not-allowed"},
+		{broker && ref != "main", "broker-main-only"},
+		{r.Force, "force-forbidden"},
+		{r.Candidate == r.CurrentMain, "noop"},
+		{broker && r.ExpectedMain != r.CurrentMain, "stale-base"},
+		{broker && !r.Green, "not-green"},
+		{broker && !r.FastForward, "non-fast-forward"},
+	}
+	for _, g := range gates {
+		if g.bad {
+			return Verdict{State: "denied", Reason: g.reason}
 		}
 	}
-	if !allowed {
-		return deny("repo-not-allowlisted")
+	if broker {
+		return Verdict{Allow: true, State: "would-land", Reason: "ok"}
 	}
-	isFeat := strings.HasPrefix(ref, "feat/") && len(ref) > len("feat/")
-	if ref != "main" && !isFeat {
-		return deny("ref-not-allowed")
-	}
-	if r.Actor == ActorBroker && ref != "main" {
-		return deny("broker-main-only")
-	}
-	if r.Force {
-		return deny("force-forbidden")
-	}
-	if r.Candidate == r.CurrentMain {
-		return deny("noop")
-	}
-	if r.Actor == ActorSession {
-		return Verdict{Allow: true, State: "allowed", Reason: "ok"}
-	}
-	if r.ExpectedMain != r.CurrentMain {
-		return deny("stale-base")
-	}
-	if !r.Green {
-		return deny("not-green")
-	}
-	if !r.FastForward {
-		return deny("non-fast-forward")
-	}
-	return Verdict{Allow: true, State: "would-land", Reason: "ok"}
+	return Verdict{Allow: true, State: "allowed", Reason: "ok"}
 }
 
 // AuditLine is the true-row keyword line for would-land/denied audit rows.
