@@ -1,0 +1,28 @@
+{
+ "tiers": {
+  "resident": [
+   "linux",
+   "unicom-win"
+  ],
+  "lease": [
+   "colab"
+  ],
+  "bounded": [
+   "actions"
+  ]
+ },
+ "actions_relay": false,
+ "close_codes": {
+  "4401": "auth",
+  "4403": "forbidden",
+  "4409": "epoch_replaced"
+ },
+ "streams": [
+  "acp",
+  "fs",
+  "exec",
+  "session-sync",
+  "push"
+ ],
+ "wire_truncate_kb": 16
+}
