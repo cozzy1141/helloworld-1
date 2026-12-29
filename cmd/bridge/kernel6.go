@@ -68,8 +68,12 @@ func kernel6ReadInputs(paths []string) ([][]byte, error) {
 // cmdKernel6 is the first production caller of the kernel6 packages:
 // `bridge kernel6 judge-envelope [FILE...]` (no file: stdin). Read-only
 // shadow judgement; exit 2 only on usage/parse failure.
+func kernel6ArgsOK(args []string) bool {
+	return len(args) > 0 && args[0] == "judge-envelope"
+}
+
 func cmdKernel6(args []string) {
-	if len(args) == 0 || args[0] != "judge-envelope" {
+	if !kernel6ArgsOK(args) {
 		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...]")
 		os.Exit(2)
 	}

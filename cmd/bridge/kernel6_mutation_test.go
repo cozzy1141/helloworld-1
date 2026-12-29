@@ -91,3 +91,21 @@ func TestKernel6StdinInputs(t *testing.T) {
 		t.Fatalf("cmd stdin judge missing deliverable:\n%s", out)
 	}
 }
+
+func TestKernel6ArgsOK(t *testing.T) {
+	for _, c := range []struct {
+		args []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{}, false},
+		{[]string{"bogus"}, false},
+		{[]string{"judge-envelope"}, true},
+		{[]string{"judge-envelope", "f.json"}, true},
+		{[]string{"", "judge-envelope"}, false},
+	} {
+		if got := kernel6ArgsOK(c.args); got != c.want {
+			t.Errorf("kernel6ArgsOK(%q)=%v want %v", c.args, got, c.want)
+		}
+	}
+}
