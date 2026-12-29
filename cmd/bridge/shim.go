@@ -32,7 +32,7 @@ import (
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
 	sessionlog "github.com/stickland1101/bridge/internal/session"
-	"github.com/stickland1101/bridge/internal/sessiontmp"
+	sessiontmp "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sysprobe"
 )
 

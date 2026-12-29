@@ -1,11 +1,11 @@
-// Package sessiontmp 把一个会话的临时目录钉在会话自己的 sessions 目录下，
+// sessiontmp 把一个会话的临时目录钉在会话自己的 sessions 目录下，
 // 避免同租约的多个 lane 共用 /tmp 时互相踩日志和临时文件。
 //
 // 执行端 buildEnvHome 默认写平台临时目录（Linux /tmp，Windows %TEMP%）。
 // 控制面在 argv wrapper / acp envPairs 里覆盖；Windows 原生 serve 没有 POSIX
 // wrapper，由 internal/server 在启动会话时把 TMP/TEMP/TMPDIR 直接注入子进程
 // 环境（见 Env/DirFor），两边都保持同一形状。
-package sessiontmp
+package session
 
 import (
 	"context"
