@@ -55,5 +55,5 @@ func writeJSON(w http.ResponseWriter, code int, explicit bool, v any) {
 	if explicit {
 		w.WriteHeader(code)
 	}
-	_ = json.NewEncoder(w).Encode(v)
+	Encode(w, v)
 }

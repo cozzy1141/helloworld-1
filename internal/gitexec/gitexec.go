@@ -28,8 +28,9 @@ func Run(ctx context.Context, dir string, env []string, stdin string, args ...st
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdin = strings.NewReader(stdin)
 	out, err := cmd.CombinedOutput()
+	trimmed := strings.TrimSpace(string(out))
 	if err != nil {
-		return string(out), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return string(out), fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, trimmed)
 	}
-	return strings.TrimSpace(string(out)), nil
+	return trimmed, nil
 }
