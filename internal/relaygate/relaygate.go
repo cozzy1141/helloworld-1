@@ -115,6 +115,21 @@ func artifactPass(ev Evidence) bool {
 		ev.InstallDryRunOK && ev.InstallDryRunNoWrite
 }
 
+// gateSpec is one row of the G1-G6 table; G0 is handled separately because
+// its pass bit is the user order itself, not an evidence status.
+type gateSpec struct{ id, name, status, detail string }
+
+func gateTable(ev Evidence) []gateSpec {
+	return []gateSpec{
+		{"G1", "capability-health", ev.G1CapabilityStatus, "health seven fields + decision landing"},
+		{"G2", "wrapper", ev.G2WrapperStatus, "wrapper fixed/bypass true row, self-check rc0"},
+		{"G3", "true-session", ev.G3TrueSessionStatus, "dual-snapshot growth + first turn_end + NOEXT>=180s"},
+		{"G4", "git-push", ev.G4GitPushStatus, "ls-remote/clone/push/delete-branch, no residue"},
+		{"G5", "mcp-tunnel", ev.G5McpTunnelStatus, "mcp_tunnel_failed delta 0 in canary window"},
+		{"G6", "rollback", ev.G6RollbackStatus, "disable/rollback ready, dry-run readback"},
+	}
+}
+
 // Evaluate judges the artifact pre-gate and G0-G6, in stage order:
 // pre-enable (artifact+G1+G2+G6) -> READY_FOR_G0 -> G0 -> CANARY
 // (G3+G4+G5) -> FULL_PASS. Any FAIL, or an UNKNOWN pre gate, is
@@ -124,40 +139,23 @@ func Evaluate(ev Evidence) Report {
 	if ev.UserAuthorizedEnable {
 		g0Status = StatusPass
 	}
-	gates := []Gate{
-		{ID: "G0", Name: "user-order", Status: g0Status, Pass: ev.UserAuthorizedEnable,
-			Detail: "explicit user enable order; absent = awaiting order"},
-		{ID: "G1", Name: "capability-health", Status: normStatus(ev.G1CapabilityStatus),
-			Detail: "health seven fields + decision landing"},
-		{ID: "G2", Name: "wrapper", Status: normStatus(ev.G2WrapperStatus),
-			Detail: "wrapper fixed/bypass true row, self-check rc0"},
-		{ID: "G3", Name: "true-session", Status: normStatus(ev.G3TrueSessionStatus),
-			Detail: "dual-snapshot growth + first turn_end + NOEXT>=180s"},
-		{ID: "G4", Name: "git-push", Status: normStatus(ev.G4GitPushStatus),
-			Detail: "ls-remote/clone/push/delete-branch, no residue"},
-		{ID: "G5", Name: "mcp-tunnel", Status: normStatus(ev.G5McpTunnelStatus),
-			Detail: "mcp_tunnel_failed delta 0 in canary window"},
-		{ID: "G6", Name: "rollback", Status: normStatus(ev.G6RollbackStatus),
-			Detail: "disable/rollback ready, dry-run readback"},
-	}
-	for i := range gates {
-		if gates[i].ID != "G0" {
-			gates[i].Pass = gates[i].Status == StatusPass
-		}
+	gates := []Gate{{ID: "G0", Name: "user-order", Status: g0Status,
+		Pass: ev.UserAuthorizedEnable,
+		Detail: "explicit user enable order; absent = awaiting order"}}
+	pass := map[string]bool{}
+	anyFail := false
+	for _, s := range gateTable(ev) {
+		st := normStatus(s.status)
+		gates = append(gates, Gate{ID: s.id, Name: s.name, Status: st,
+			Pass: st == StatusPass, Detail: s.detail})
+		pass[s.id] = st == StatusPass
+		anyFail = anyFail || st == StatusFail
 	}
 	art := artifactPass(ev)
-	byID := map[string]Gate{}
-	anyFail := false
-	for _, g := range gates {
-		byID[g.ID] = g
-		if g.ID != "G0" && g.Status == StatusFail {
-			anyFail = true
-		}
-	}
-	prePass := art && byID["G1"].Pass && byID["G2"].Pass && byID["G6"].Pass
+	prePass := art && pass["G1"] && pass["G2"] && pass["G6"]
 	allPass := art
 	for _, id := range []string{"G1", "G2", "G3", "G4", "G5", "G6"} {
-		allPass = allPass && byID[id].Pass
+		allPass = allPass && pass[id]
 	}
 	enableAllowed := allPass && ev.UserAuthorizedEnable
 
