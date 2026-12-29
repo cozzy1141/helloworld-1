@@ -59,9 +59,9 @@ func Reconcile(truth []Row, views map[string][]Row) Diff {
 		d.ByView[view]++
 	}
 	for name, rows := range views {
-		seen := make(map[string]bool, len(rows))
+		seen := make(map[string]struct{}, len(rows))
 		for _, r := range rows {
-			seen[r.ID] = true
+			seen[r.ID] = struct{}{}
 			t, ok := tm[r.ID]
 			if !ok {
 				add(name, r.ID, "orphan_in_view", "", r.State)
@@ -79,7 +79,7 @@ func Reconcile(truth []Row, views map[string][]Row) Diff {
 			}
 		}
 		for _, t := range truth {
-			if !seen[t.ID] {
+			if _, ok := seen[t.ID]; !ok {
 				add(name, t.ID, "missing_in_view", t.State, "")
 			}
 		}
