@@ -308,6 +308,11 @@ type Snapshot struct {
 	// DashSnapshots 是 dash_snapshots 真实行的只读新鲜度视图；
 	// stale/no_data 为显式 UNKNOWN，不返回 last-known 计数。
 	DashSnapshots supplyread.DashSnapshotsSummary `json:"dash_snapshots"`
+	// CredsOn 表示凭据库已配置（broker socket 或旧 store+key）；五项真行
+	// 验收字段，恒输出不 omitempty，false 是诚实值不是缺失。
+	CredsOn bool `json:"creds_on"`
+	// FirstFrame 是 relay 首帧观测状态（observed/no_data），恒输出。
+	FirstFrame *FirstFrameState `json:"first_frame"`
 }
 
 // SchedState 是面板用的调度快照。
@@ -758,6 +763,8 @@ func (c *Collector) Snapshot() Snapshot {
 		Backends:           make([]Backend, len(c.snap.Backends)),
 		RelayAgents:        relayAgentsSnap,
 		DashSnapshots:      dashSnapshotsSnap,
+		CredsOn:            c.credsEnabled(),
+		FirstFrame:         firstFrameState(c.snap.Relay),
 		Backpressure:       readBackpressure(supplyPath),
 	}
 	if relayAgentsErr != nil {
@@ -1173,6 +1180,8 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	c.recordQueueBackpressure(out.Queue, time.Now())
 	out.Sched = schedState
 	out.Relay = relayState
+	out.CredsOn = c.credsEnabled()
+	out.FirstFrame = firstFrameState(relayState)
 	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
 	if out.ThreePool != nil {
