@@ -576,6 +576,11 @@ func dbReadFrameEvidence(rep *DBReadShadowReport) (bool, string) {
 		}
 		return false, "residual_" + r.Name
 	}
+	for _, p := range rep.Pools {
+		if p.Pool == OverviewPoolLocal && p.Status != DBReadShadowStatusMatch && p.Status != DBReadShadowStatusDiff {
+			return false, "pool_" + p.Pool + "_" + p.Status
+		}
+	}
 	return true, "evidence_green"
 }
 
