@@ -71,10 +71,7 @@ func kernel6RecordShadowSamples(path string, results []kernel6JudgeResult, now t
 	if err != nil {
 		return 0, err
 	}
-	seen := make(map[string]bool, len(existing))
-	for _, s := range existing {
-		seen[s.Hash] = true
-	}
+	seen := kernel6ShadowSeen(existing)
 	var fresh []kernel6ShadowSample
 	for _, r := range results {
 		if r.Hash == "" || seen[r.Hash] {
@@ -118,14 +115,29 @@ func kernel6ShadowSummary(path string) (kernel6ShadowSummaryResult, error) {
 	var shadow verify.Shadow
 	seen := map[string]bool{}
 	for _, s := range samples {
-		if seen[s.Hash] {
+		if !kernel6ShadowMark(seen, s.Hash) {
 			continue
 		}
-		seen[s.Hash] = true
 		shadow.Record(s.FalseBlock)
 	}
 	return kernel6ShadowSummaryResult{
 		Samples: shadow.Samples, FalseBlock: shadow.FalseBlock,
 		Ready: shadow.Ready(),
 	}, nil
+}
+
+func kernel6ShadowMark(seen map[string]bool, hash string) bool {
+	if seen[hash] {
+		return false
+	}
+	seen[hash] = true
+	return true
+}
+
+func kernel6ShadowSeen(samples []kernel6ShadowSample) map[string]bool {
+	seen := make(map[string]bool, len(samples))
+	for _, s := range samples {
+		seen[s.Hash] = true
+	}
+	return seen
 }
