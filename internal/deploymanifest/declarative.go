@@ -35,6 +35,13 @@ func digestPinned(ref string) bool {
 	return sha256Re.MatchString(ref[i+len("@sha256:"):])
 }
 
+func repoOf(ref string) string {
+	if i := strings.LastIndex(ref, "@sha256:"); i > 0 {
+		return ref[:i]
+	}
+	return ref
+}
+
 func ValidateDeclarativeSpec(s DeclarativeSpec) error {
 	if s.Method != "compose" {
 		return errors.New("deploy_method must be compose")
@@ -50,6 +57,9 @@ func ValidateDeclarativeSpec(s DeclarativeSpec) error {
 	}
 	if s.Image == s.PreviousImage {
 		return errors.New("previous_image must differ from image")
+	}
+	if repoOf(s.Image) != repoOf(s.PreviousImage) {
+		return errors.New("previous_image must be same repository as image (rollback swaps digest only)")
 	}
 	return nil
 }
