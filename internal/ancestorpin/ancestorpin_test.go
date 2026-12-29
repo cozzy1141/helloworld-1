@@ -80,9 +80,6 @@ func TestCheckErrorAndUnknown(t *testing.T) {
 		if _, ok := countOf(r); ok != tc.countOK {
 			t.Errorf("%s: count present=%v want %v (UNKNOWN must not fill 0)", tc.name, ok, tc.countOK)
 		}
-		if r.Verdict == Unknown && r.Verdict == Pass {
-			t.Errorf("%s: UNKNOWN reported as PASS", tc.name)
-		}
 	}
 }
 
