@@ -763,10 +763,9 @@ func (c *Collector) Snapshot() Snapshot {
 		Backends:           make([]Backend, len(c.snap.Backends)),
 		RelayAgents:        relayAgentsSnap,
 		DashSnapshots:      dashSnapshotsSnap,
-		CredsOn:            c.credsEnabled(),
-		FirstFrame:         firstFrameState(c.snap.Relay),
 		Backpressure:       readBackpressure(supplyPath),
 	}
+	c.applySnapshotFields(&out, c.snap.Relay)
 	if relayAgentsErr != nil {
 		out.RelayAgents = supplyread.RelayAgentsSummary{Status: supplyread.StatusError}
 	}
@@ -1180,8 +1179,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	c.recordQueueBackpressure(out.Queue, time.Now())
 	out.Sched = schedState
 	out.Relay = relayState
-	out.CredsOn = c.credsEnabled()
-	out.FirstFrame = firstFrameState(relayState)
+	c.applySnapshotFields(&out, relayState)
 	out.Registry = registry
 	out.ThreePool = c.cachedThreePool()
 	if out.ThreePool != nil {
