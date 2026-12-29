@@ -22,27 +22,47 @@ type kernel6JudgeResult struct {
 	Shadow    bool     `json:"shadow"`
 }
 
+func kernel6JudgeOne(reg *verify.Registry, b []byte) (kernel6JudgeResult, error) {
+	e, err := envelope.ParseJSON(b)
+	if err != nil {
+		return kernel6JudgeResult{}, err
+	}
+	state, reasons := e.Validate()
+	hash := e.Hash()
+	_, dup := reg.Register(hash)
+	return kernel6JudgeResult{
+		TaskID: e.TaskID, State: string(state), Reasons: reasons,
+		Hash: hash, Duplicate: dup, Shadow: true,
+	}, nil
+}
+
 func kernel6JudgeEnvelopes(inputs [][]byte) ([]kernel6JudgeResult, error) {
 	reg := verify.NewRegistry()
 	out := make([]kernel6JudgeResult, 0, len(inputs))
 	for i, b := range inputs {
-		e, err := envelope.ParseJSON(b)
+		r, err := kernel6JudgeOne(reg, b)
 		if err != nil {
 			return nil, fmt.Errorf("envelope %d: %w", i, err)
 		}
-		state, reasons := e.Validate()
-		hash := e.Hash()
-		_, dup := reg.Register(hash)
-		out = append(out, kernel6JudgeResult{
-			TaskID:    e.TaskID,
-			State:     string(state),
-			Reasons:   reasons,
-			Hash:      hash,
-			Duplicate: dup,
-			Shadow:    true,
-		})
+		out = append(out, r)
 	}
 	return out, nil
+}
+
+func kernel6ReadInputs(paths []string) ([][]byte, error) {
+	if len(paths) == 0 {
+		b, err := io.ReadAll(os.Stdin)
+		return [][]byte{b}, err
+	}
+	inputs := make([][]byte, 0, len(paths))
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		inputs = append(inputs, b)
+	}
+	return inputs, nil
 }
 
 // cmdKernel6 is the first production caller of the kernel6 packages:
@@ -53,30 +73,17 @@ func cmdKernel6(args []string) {
 		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...]")
 		os.Exit(2)
 	}
-	var inputs [][]byte
-	if len(args) == 1 {
-		b, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(2)
-		}
-		inputs = [][]byte{b}
-	} else {
-		for _, p := range args[1:] {
-			b, err := os.ReadFile(p)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(2)
-			}
-			inputs = append(inputs, b)
+	inputs, err := kernel6ReadInputs(args[1:])
+	if err == nil {
+		var results []kernel6JudgeResult
+		results, err = kernel6JudgeEnvelopes(inputs)
+		if err == nil {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetEscapeHTML(false)
+			_ = enc.Encode(results)
+			return
 		}
 	}
-	results, err := kernel6JudgeEnvelopes(inputs)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetEscapeHTML(false)
-	_ = enc.Encode(results)
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(2)
 }
