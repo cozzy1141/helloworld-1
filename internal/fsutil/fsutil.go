@@ -1,26 +1,23 @@
-// Package fsutil is the single home for atomic file replacement
-// (decouple-2: formerly ~64 hand-rolled tmp+rename copies).
+// Package fsutil holds shared filesystem helpers (decouple-2 收口).
 package fsutil
 
 import (
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
 
-// WriteFileAtomic writes data to path atomically: parent dirs are created
-// (0700), data goes to a temp file in the same directory, is chmod'ed to
-// perm, fsync'ed, then renamed over path. On any error the temp file is
-// removed and the previous content of path is left untouched.
+// WriteFileAtomic writes data to path via tmp+rename in the same dir,
+// creating parent dirs (0700) and applying perm. No tmp residue on error.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if path == "" {
-		return errors.New("fsutil: empty path")
+		return fmt.Errorf("fsutil: empty path")
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmpName, err := writeTemp(dir, data, perm)
+	tmpName, err := writeTmp(dir, data, perm)
 	if err != nil {
 		return err
 	}
@@ -31,25 +28,29 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return os.Chmod(path, perm)
 }
 
-// writeTemp creates, fills, chmods and fsyncs a temp file in dir,
-// removing it on any failure.
-func writeTemp(dir string, data []byte, perm os.FileMode) (string, error) {
+func writeTmp(dir string, data []byte, perm os.FileMode) (string, error) {
 	tmp, err := os.CreateTemp(dir, ".fsutil-*.tmp")
 	if err != nil {
 		return "", err
 	}
 	name := tmp.Name()
-	for _, step := range []func() error{
-		func() error { return tmp.Chmod(perm) },
-		func() error { _, err := tmp.Write(data); return err },
-		tmp.Sync,
-		tmp.Close,
-	} {
-		if err := step(); err != nil {
-			_ = tmp.Close()
-			_ = os.Remove(name)
-			return "", err
-		}
+	fail := func(err error) (string, error) {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		return fail(err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
 	}
 	return name, nil
 }
