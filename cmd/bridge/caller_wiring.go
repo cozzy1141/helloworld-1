@@ -13,7 +13,7 @@ import (
 
 // wiringCheck exercises the four small packages from a production entry
 // point so they are not dead code: kit helpers, flaky ledger/rigor
-// verdicts, and sessionguard redaction/WIP/watchdog decisions.
+// verdicts, and session redaction/WIP/watchdog decisions.
 func wiringCheck(now time.Time) string {
 	ledger := flakyledger.Ledger{Entries: map[string]flakyledger.Entry{
 		"known-flake": {Name: "known-flake", ExpiresAt: now.Add(time.Hour)},
