@@ -16,7 +16,7 @@ func TestCandidatesForLogsManifestShadowRow(t *testing.T) {
 	linux := fakeHealth(t, map[string]any{"ok": true, "active": 0, "max_jobs": 4, "session": true, "exec": true, "os": "linux"})
 	rt := loadRouter(t, map[string]any{
 		"backends": []map[string]any{
-			{"name": "legacy-first", "url": legacy.URL, "priority": 1, "session": true, "exec": true},
+			{"name": "legacy-first", "url": legacy.URL, "priority": 10, "session": true, "exec": true},
 			{"name": "linux-second", "url": linux.URL, "priority": 2, "session": true, "exec": true},
 		},
 		"health_ttl_s": 30,
