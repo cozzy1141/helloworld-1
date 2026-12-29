@@ -10,6 +10,7 @@ package httpx
 
 import (
 	"encoding/json"
+	"bytes"
 	"errors"
 	"io"
 	"net/http"
@@ -56,4 +57,24 @@ func writeJSON(w http.ResponseWriter, code int, explicit bool, v any) {
 		w.WriteHeader(code)
 	}
 	Encode(w, v)
+}
+
+// DecodeBounded decodes one JSON value from r, failing with ErrTooLarge
+// when the body exceeds max bytes and on trailing data.
+func DecodeBounded(r io.Reader, max int64, v any) error {
+	b, err := io.ReadAll(io.LimitReader(r, max+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(b)) > max {
+		return ErrTooLarge
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("httpx: trailing data after JSON value")
+	}
+	return nil
 }
