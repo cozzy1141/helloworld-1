@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/supplywater"
 )
 
 func dbSupply(dbPath string, jsonOut bool, maxAge time.Duration) {
@@ -54,6 +55,8 @@ func dbSupply(dbPath string, jsonOut bool, maxAge time.Duration) {
 		b.WriteString(time.UnixMilli(sum.ObservedAtMS).UTC().Format(time.RFC3339))
 	}
 	writeSupplyPools(&b, sum)
+	b.WriteString(" ")
+	b.WriteString(formatSupplyWaterAlerts(supplyWaterAlerts(sum, time.Now().UnixMilli(), maxAge)))
 	fmt.Fprintf(&b, " open=%d", len(sum.OpenAlerts))
 	if len(sum.OpenAlerts) > 0 {
 		keys := make([]string, 0, len(sum.OpenAlerts))
@@ -142,4 +145,49 @@ func supplyStaleDetail(sum bridgedb.SupplySummary, nowMS int64, maxAge time.Dura
 		}
 	}
 	return ""
+}
+
+// supplyWaterAlerts is the production caller for internal/supplywater:
+// it maps the latest pool watermark summary into water-level samples and
+// evaluates low-water / unknown / stale alerts. An unobserved relay or
+// provider source stays nil (UNKNOWN), never a synthetic zero; a required
+// pool with no row is named with unknown/stale alerts instead of vanishing.
+func supplyWaterAlerts(sum bridgedb.SupplySummary, nowMS int64, maxAge time.Duration) []supplywater.Alert {
+	maxAgeSec := int64(300)
+	if maxAge > 0 {
+		maxAgeSec = int64(maxAge / time.Second)
+	}
+	seen := make(map[string]bool, len(sum.Pools))
+	samples := make([]supplywater.Sample, 0, len(sum.Pools)+len(bridgedb.RequiredSupplyPools()))
+	for _, pool := range sum.Pools {
+		seen[pool.Pool] = true
+		sample := supplywater.Sample{Pool: pool.Pool, SampledAt: pool.ObservedAtMS / 1000}
+		if pool.RelayObserved {
+			live := pool.RelayAgents
+			sample.Live = &live
+		}
+		if pool.ProviderObserved {
+			warm := pool.ProviderActive
+			sample.Warm = &warm
+		}
+		samples = append(samples, sample)
+	}
+	for _, pool := range bridgedb.RequiredSupplyPools() {
+		if !seen[pool] {
+			samples = append(samples, supplywater.Sample{Pool: pool})
+		}
+	}
+	cfg := supplywater.Config{MinLive: 1, MaxAgeSec: maxAgeSec, MinPools: len(bridgedb.RequiredSupplyPools())}
+	return supplywater.Evaluate(samples, cfg, nowMS/1000)
+}
+
+func formatSupplyWaterAlerts(alerts []supplywater.Alert) string {
+	if len(alerts) == 0 {
+		return "water=ok"
+	}
+	parts := make([]string, 0, len(alerts))
+	for _, a := range alerts {
+		parts = append(parts, a.Severity+":"+a.Code+":"+a.Pool)
+	}
+	return "water=[" + strings.Join(parts, ",") + "]"
 }
