@@ -4,7 +4,7 @@
 目标形态：
 * ``enabled=false`` 时不发起新认领/补位，只记一条可观测日志（含抑制计数），
   不每 tick 刷屏；
-* ``enabled=true`` 或字段缺失时行为与历史完全一致（缺失默认启用）；
+* ``enabled=true`` 为回滚开关恢复认领；字段缺失/文件缺失/损坏默认 desired=0 不认领（colab-close-ensure 止血）；
 * 配置热更新：改文件后下一轮生效，不需要重启进程。
 """
 
@@ -128,7 +128,7 @@ class EnsureRotationGateTest(unittest.TestCase):
         self.assertEqual(self.app._ensure_suppressed_ticks, 5)
         self.assertEqual(self.app._ensure_suppressed_claims, 5)
 
-    # —— enabled=true / 字段缺失：历史行为不变 ——
+    # —— enabled=true 回滚认领 / 字段缺失 desired=0 ——
 
     def test_enabled_true_claims_and_audits(self):
         self.write_cfg({"enabled": True})
@@ -139,20 +139,23 @@ class EnsureRotationGateTest(unittest.TestCase):
         self.assertEqual(auto[0]["account"], "primary")
         self.assertTrue(auto[0]["created"])
 
-    def test_missing_enabled_field_defaults_to_enabled(self):
+    def test_missing_enabled_field_desired_zero(self):
         self.write_cfg({"accounts": {"primary": {"port": 8664}}})
-        self.assertEqual(self.app._ensure_tick(), 1)
-        self.assertEqual(self.mgr.ensure_calls, ["primary"])
+        with self.assertLogs(aa.LOG, level="INFO"):
+            self.assertEqual(self.app._ensure_tick(), 0)
+        self.assertEqual(self.mgr.ensure_calls, [])
 
-    def test_missing_config_file_defaults_to_enabled(self):
+    def test_missing_config_file_desired_zero(self):
         self.assertFalse(self.cfg_path.exists())
-        self.assertEqual(self.app._ensure_tick(), 1)
-        self.assertEqual(self.mgr.ensure_calls, ["primary"])
+        with self.assertLogs(aa.LOG, level="INFO"):
+            self.assertEqual(self.app._ensure_tick(), 0)
+        self.assertEqual(self.mgr.ensure_calls, [])
 
-    def test_corrupt_config_defaults_to_enabled(self):
+    def test_corrupt_config_desired_zero(self):
         self.cfg_path.write_text("{not json")
-        self.assertEqual(self.app._ensure_tick(), 1)
-        self.assertEqual(self.mgr.ensure_calls, ["primary"])
+        with self.assertLogs(aa.LOG, level="INFO"):
+            self.assertEqual(self.app._ensure_tick(), 0)
+        self.assertEqual(self.mgr.ensure_calls, [])
 
     def test_non_bool_enabled_fails_closed_like_loader(self):
         # load_rotation_config 对非布尔 enabled 告警并按 false 处理；ensure 门控

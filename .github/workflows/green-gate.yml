@@ -7,6 +7,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with: {python-version: '3.12'}
+      - run: pip install cryptography
       - id: tests
         run: |
           set +e
@@ -14,15 +15,23 @@ jobs:
           echo "circuit_rc=$?" >> "$GITHUB_OUTPUT"
           python -m unittest discover -s tests -p 'test_gitcred_caller.py' -v
           echo "caller_rc=$?" >> "$GITHUB_OUTPUT"
+          python -m unittest discover -s tests -p 'test_colab_close_ensure.py' -v
+          echo "colab_close_rc=$?" >> "$GITHUB_OUTPUT"
+          python -m unittest discover -s tests -p 'test_admin_ensure_rotation_gate.py' -v
+          echo "ensure_gate_rc=$?" >> "$GITHUB_OUTPUT"
       - if: always()
         env:
           CIRCUIT_RC: ${{ steps.tests.outputs.circuit_rc }}
           CALLER_RC: ${{ steps.tests.outputs.caller_rc }}
+          COLAB_CLOSE_RC: ${{ steps.tests.outputs.colab_close_rc }}
+          ENSURE_GATE_RC: ${{ steps.tests.outputs.ensure_gate_rc }}
         run: |
           python3 - <<'PYEOF'
           import json, os
           rc = {"circuit": int(os.environ.get("CIRCUIT_RC") or 1),
-                "caller": int(os.environ.get("CALLER_RC") or 1)}
+                "caller": int(os.environ.get("CALLER_RC") or 1),
+                "colab_close_ensure": int(os.environ.get("COLAB_CLOSE_RC") or 1),
+                "ensure_rotation_gate": int(os.environ.get("ENSURE_GATE_RC") or 1)}
           ok = all(v == 0 for v in rc.values())
           env = {"schema_version": 2, "row_id": "plan-d1b7d917",
                  "head_sha": os.environ["GITHUB_SHA"],
@@ -31,7 +40,9 @@ jobs:
                  "verdict": "OK" if ok else "FAIL", "test_rc": rc,
                  "commands": [
                    {"cmd": "python -m unittest discover -s tests -p test_gitcred_circuit.py", "rc": rc["circuit"]},
-                   {"cmd": "python -m unittest discover -s tests -p test_gitcred_caller.py", "rc": rc["caller"]}]}
+                   {"cmd": "python -m unittest discover -s tests -p test_gitcred_caller.py", "rc": rc["caller"]},
+                   {"cmd": "python -m unittest discover -s tests -p test_colab_close_ensure.py", "rc": rc["colab_close_ensure"]},
+                   {"cmd": "python -m unittest discover -s tests -p test_admin_ensure_rotation_gate.py", "rc": rc["ensure_rotation_gate"]}]}
           open("ci-envelope.json", "w").write(json.dumps(env, indent=1) + "\n")
           print("VERDICT=" + env["verdict"] + " ok=" + str(ok).lower())
           PYEOF
@@ -40,5 +51,5 @@ jobs:
         with:
           name: ci-envelope
           path: ci-envelope.json
-      - if: steps.tests.outputs.circuit_rc != '0' || steps.tests.outputs.caller_rc != '0'
+      - if: steps.tests.outputs.circuit_rc != '0' || steps.tests.outputs.caller_rc != '0' || steps.tests.outputs.colab_close_rc != '0' || steps.tests.outputs.ensure_gate_rc != '0'
         run: exit 1

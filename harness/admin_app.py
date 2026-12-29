@@ -1124,25 +1124,18 @@ class App:
     def _rotation_enabled(self) -> bool:
         """rotation.json 的 ``enabled`` 是否允许 ensure 循环发起新认领/补位。
 
-        只认**显式**开关：字段缺失（文件不存在/损坏/没有该键）按启用处理，
-        保持 ensure 循环的历史行为（向后兼容）；非布尔值与
-        ``load_rotation_config`` 的既有语义一致，按 false 处理（fail closed）。
-        每轮重读文件，运维改开关后下一 tick 生效，不需要重启进程。
+        只认**显式**开关（colab-close-ensure 止血）：desired 默认 0 降冷备，
+        字段缺失（文件不存在/损坏/没有该键）与非布尔值一律按 false 处理
+        （fail closed，starts 冻结）；显式 ``enabled=true`` 是回滚开关，
+        恢复连续启动。每轮重读文件，运维改开关后下一 tick 生效，
+        不需要重启进程。手动 ensure 入口不受此门控影响。
         """
         try:
-            raw = self._rotation_config_path().read_text()
+            doc = json.loads(self._rotation_config_path().read_text())
         except (OSError, ValueError):
-            return True
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            return True
-        if not isinstance(doc, dict):
-            return True
-        if "enabled" not in doc:
-            return True
-        enabled = doc["enabled"]
-        return enabled if isinstance(enabled, bool) else False
+            return False
+        enabled = doc.get("enabled") if isinstance(doc, dict) else None
+        return enabled is True
 
     def _note_ensure_suppressed(self) -> None:
         """enabled=false 的一轮：累加抑制计数；进入暂停时只记一条日志。"""
