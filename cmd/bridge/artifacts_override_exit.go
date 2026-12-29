@@ -19,10 +19,7 @@ import (
 func runArtifactOverrideExit(path, sourceSHA string, apply bool, ensureVerify func() error) (artifact.OverrideExitVerdict, error) {
 	embedded, err := artifact.Default()
 	if err != nil {
-		return artifact.OverrideExitVerdict{
-			State:   artifact.OverrideUnknown,
-			Reasons: []string{"load embedded manifest: " + err.Error()},
-		}, err
+		return unknownOverrideExitVerdict("load embedded manifest: " + err.Error()), err
 	}
 	if apply {
 		return artifact.RemoveOverrideIfReady(path, embedded, sourceSHA, ensureVerify)
@@ -32,19 +29,22 @@ func runArtifactOverrideExit(path, sourceSHA string, apply bool, ensureVerify fu
 		if os.IsNotExist(err) {
 			return artifact.JudgeOverrideExit(embedded, nil, sourceSHA), nil
 		}
-		return artifact.OverrideExitVerdict{
-			State:   artifact.OverrideUnknown,
-			Reasons: []string{"read override: " + err.Error()},
-		}, err
+		return unknownOverrideExitVerdict("read override: " + err.Error()), err
 	}
 	var override artifact.Manifest
 	if err := json.Unmarshal(raw, &override); err != nil {
-		return artifact.OverrideExitVerdict{
-			State:   artifact.OverrideUnknown,
-			Reasons: []string{"parse override: " + err.Error()},
-		}, err
+		return unknownOverrideExitVerdict("parse override: " + err.Error()), err
 	}
 	return artifact.JudgeOverrideExit(embedded, &override, sourceSHA), nil
+}
+
+// unknownOverrideExitVerdict 是所有本地失败的统一出口：状态 unknown、
+// CanDelete=false，调用方永不在证据缺失时删 override。
+func unknownOverrideExitVerdict(reason string) artifact.OverrideExitVerdict {
+	return artifact.OverrideExitVerdict{
+		State:   artifact.OverrideUnknown,
+		Reasons: []string{reason},
+	}
 }
 
 type overrideExitOptions struct {
