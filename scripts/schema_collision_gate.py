@@ -12,55 +12,36 @@ entries[] {schema,schema_version,fields{field:value}} 按合并后 schema
 import argparse, json, sys
 
 TYPES = {"bool", "int", "float", "string", "list", "object", "any"}
+# bool 必须排在 int 前 (isinstance(True, int) 为真)
+_VALUE_TYPES = ((bool, "bool"), (int, "int"), (float, "float"),
+                (str, "string"), (list, "list"), (dict, "object"))
 
 def value_type(v):
-    if isinstance(v, bool):
-        return "bool"
-    if isinstance(v, int):
-        return "int"
-    if isinstance(v, float):
-        return "float"
-    if isinstance(v, str):
-        return "string"
-    if isinstance(v, list):
-        return "list"
-    if isinstance(v, dict):
-        return "object"
-    return "null"
+    return next((t for cls, t in _VALUE_TYPES if isinstance(v, cls)), "null")
 
-def bad_version(v):
+def _bad_version(v):
     return not isinstance(v, int) or isinstance(v, bool) or v < 1
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--input", required=True)
-    ap.add_argument("--enforce", action="store_true")
-    ap.add_argument("--json", action="store_true")
-    a = ap.parse_args()
-
-    def emit(rc, obj):
-        print(json.dumps(obj, ensure_ascii=False) if a.json else obj)
-        return rc
-
-    try:
-        doc = json.load(open(a.input))
-    except Exception as e:
-        return emit(2, {"verdict": "UNKNOWN", "reason": f"input unreadable: {e}", "violations": []})
-    schemas = doc.get("schemas") if isinstance(doc, dict) else None
-    entries = doc.get("entries", []) if isinstance(doc, dict) else None
+def _structural_error(doc):
+    """返回结构错误原因或 None; 结构坏 = UNKNOWN, 与语义碰撞 FAIL 分开."""
+    if not isinstance(doc, dict):
+        return "input not object"
+    schemas, entries = doc.get("schemas"), doc.get("entries", [])
     if not isinstance(schemas, list) or not schemas or not isinstance(entries, list):
-        return emit(2, {"verdict": "UNKNOWN", "reason": "schemas empty/not list or entries not list", "violations": []})
+        return "schemas empty/not list or entries not list"
     for s in schemas:
-        if not isinstance(s, dict) or not s.get("name") or bad_version(s.get("schema_version")) \
-           or not isinstance(s.get("fields"), dict):
-            return emit(2, {"verdict": "UNKNOWN", "reason": f"schema fragment malformed: {s!r}", "violations": []})
+        if not isinstance(s, dict) or not s.get("name") \
+           or _bad_version(s.get("schema_version")) or not isinstance(s.get("fields"), dict):
+            return f"schema fragment malformed: {s!r}"
     for e in entries:
-        if not isinstance(e, dict) or not e.get("schema") or bad_version(e.get("schema_version")) \
-           or not isinstance(e.get("fields"), dict):
-            return emit(2, {"verdict": "UNKNOWN", "reason": f"entry malformed: {e!r}", "violations": []})
+        if not isinstance(e, dict) or not e.get("schema") \
+           or _bad_version(e.get("schema_version")) or not isinstance(e.get("fields"), dict):
+            return f"entry malformed: {e!r}"
+    return None
 
-    v = []
-    merged = {}  # name -> {version, policy, fields{field:type}}
+def _merge(schemas, v):
+    """合并同名片段; 碰撞记入 v, 返回 name -> {version, policy, fields}."""
+    merged = {}
     for s in schemas:
         name, ver = s["name"], s["schema_version"]
         policy = s.get("unknown_fields", "reject")
@@ -68,12 +49,11 @@ def main():
             v.append({"kind": "invalid_unknown_policy", "schema": name, "policy": policy})
             policy = "reject"
         m = merged.setdefault(name, {"version": ver, "policy": policy, "fields": {}})
-        if m["version"] != ver:
-            v.append({"kind": "schema_version_collision", "schema": name,
-                      "versions": sorted({m["version"], ver})})
-        if m["policy"] != policy:
-            v.append({"kind": "unknown_policy_collision", "schema": name,
-                      "policies": sorted({m["policy"], policy})})
+        for kind, old, new in (("schema_version_collision", m["version"], ver),
+                               ("unknown_policy_collision", m["policy"], policy)):
+            if old != new:
+                key = "versions" if kind.startswith("schema") else "policies"
+                v.append({"kind": kind, "schema": name, key: sorted({old, new})})
         for field, typ in s["fields"].items():
             if typ not in TYPES:
                 v.append({"kind": "unknown_type", "schema": name, "field": field, "type": typ})
@@ -84,7 +64,9 @@ def main():
             elif typ != "any" and old != typ:
                 v.append({"kind": "field_type_collision", "schema": name, "field": field,
                           "types": sorted({old, typ})})
+    return merged
 
+def _check_entries(entries, merged, v):
     for e in entries:
         m = merged.get(e["schema"])
         if m is None:
@@ -94,21 +76,43 @@ def main():
             v.append({"kind": "entry_version_mismatch", "schema": e["schema"],
                       "entry_version": e["schema_version"], "declared_version": m["version"]})
         for field, val in e["fields"].items():
-            declared = m["fields"].get(field)
+            declared, actual = m["fields"].get(field), value_type(val)
             if declared is None:
                 if m["policy"] == "reject":
                     v.append({"kind": "unknown_field", "schema": e["schema"], "field": field})
-            elif declared != "any" and value_type(val) != declared \
-                    and not (declared == "float" and value_type(val) == "int"):
+            elif declared != "any" and actual != declared \
+                    and not (declared == "float" and actual == "int"):
                 v.append({"kind": "entry_type_mismatch", "schema": e["schema"], "field": field,
-                          "declared": declared, "actual": value_type(val)})
+                          "declared": declared, "actual": actual})
 
-    verdict = "PASS" if not v else "FAIL"
+def judge(doc):
+    """纯判定: 返回 (verdict, violations, merged) 供组合门入口复用."""
+    v = []
+    merged = _merge(doc["schemas"], v)
+    _check_entries(doc.get("entries", []), merged, v)
+    return ("PASS" if not v else "FAIL"), v, merged
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--enforce", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    def emit(rc, obj):
+        print(json.dumps(obj, ensure_ascii=False) if a.json else obj)
+        return rc
+    try:
+        doc = json.load(open(a.input))
+    except Exception as e:
+        return emit(2, {"verdict": "UNKNOWN", "reason": f"input unreadable: {e}", "violations": []})
+    if err := _structural_error(doc):
+        return emit(2, {"verdict": "UNKNOWN", "reason": err, "violations": []})
+    verdict, v, merged = judge(doc)
     return emit(1 if (v and a.enforce) else 0,
                 {"verdict": verdict, "mode": "enforce" if a.enforce else "shadow",
                  "schemas": len(merged),
                  "merged_fields": sum(len(m["fields"]) for m in merged.values()),
-                 "entries": len(entries), "violations": v})
+                 "entries": len(doc.get("entries", [])), "violations": v})
 
 if __name__ == "__main__":
     sys.exit(main())
