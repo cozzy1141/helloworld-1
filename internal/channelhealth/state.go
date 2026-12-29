@@ -79,12 +79,7 @@ func SaveState(path string, st *StateFile) error {
 	if st.Channels == nil {
 		st.Channels = map[string]*ChannelState{}
 	}
-	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return fsutil.WriteFileAtomic(path, data, 0o600)
+	return fsutil.WriteJSONAtomic(path, st, 0o600)
 }
 func withStateLock(path string, fn func() error) error {
 	if path == "" {

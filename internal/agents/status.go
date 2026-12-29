@@ -121,11 +121,7 @@ func LoadStatusFile(path string) (*AgentStatusFile, error) {
 // SaveStatusFile 原子写状态文件（0600）。
 func SaveStatusFile(path string, st *AgentStatusFile) error {
 	st.Updated = time.Now().Unix()
-	raw, err := json.MarshalIndent(st, "", "  ")
-	if err != nil {
-		return err
-	}
-	return fsutil.WriteFileAtomic(path, raw, 0o600)
+	return fsutil.WriteJSONAtomic(path, st, 0o600)
 }
 
 // BuildRows 把 manifest + 驱动表 + 状态文件拼成表格行。
