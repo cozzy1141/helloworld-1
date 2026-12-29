@@ -24,3 +24,9 @@ def test_violation_reported_not_unknown():
     r = check_separation('run: ["go", "test", "./..."]\nconcurrency: trunk-land\n',
                          "green-gate")
     assert r["violations"], r
+
+if __name__ == "__main__":
+    test_trunk_gate_has_no_test_execution()
+    test_queue_combination_ff_retained()
+    test_violation_reported_not_unknown()
+    print("separation_guard ok")
