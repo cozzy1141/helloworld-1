@@ -31,6 +31,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/evidence"
 	"github.com/stickland1101/bridge/internal/funnel/c3"
+	"github.com/stickland1101/bridge/internal/verdict"
 )
 
 //go:embed schema.sql
@@ -255,4 +256,14 @@ func (k *Kernel) Issue(ctx context.Context, it Item, in c3.Input) (Item, c3.Verd
 		return it, c3.Verdict{}, fmt.Errorf("kernel item upsert: %w", err)
 	}
 	return it, v, nil
+}
+
+// JudgeClaim is the decouple-4 caller: verdict.Sign is the single
+// three-state judging entry and verdict.Fingerprint the evidence-set
+// identity. The fingerprint is the round handle, so identical
+// evidence is judged once and a repeat consumes a bounded round
+// instead of minting progress. Reports never sign deliverable.
+func JudgeClaim(it Item, c verdict.Claim) (Item, verdict.Verdict) {
+	v := verdict.Sign(c)
+	return Advance(it, v.Fingerprint, c3.Verdict{State: State(v.State), Reasons: v.Reasons}), v
 }
