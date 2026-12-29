@@ -147,6 +147,7 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		`DROP TABLE sched_replenish_observations`,
 		`DROP TABLE sched_lease_lifecycle`,
 		`DELETE FROM schema_migrations WHERE version=10`,
+		`DELETE FROM schema_migrations WHERE name='20261229173000_pool_watermark_accounts'`,
 		`DROP TABLE supply_alerts`,
 		`DROP TABLE pool_watermark`,
 		`DELETE FROM schema_migrations WHERE version=9`,
