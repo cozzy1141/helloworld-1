@@ -46,3 +46,12 @@ func TestRunExitCodes(t *testing.T) {
 		t.Fatalf("usage rc=%d want 2", rc)
 	}
 }
+
+func TestRunDirectoryEvidence(t *testing.T) {
+	if rc := run([]string{t.TempDir()}); rc != 2 {
+		t.Fatalf("directory evidence rc=%d want 2", rc)
+	}
+	if rc := run(nil); rc != 2 {
+		t.Fatalf("no args rc=%d want 2", rc)
+	}
+}

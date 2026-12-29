@@ -174,3 +174,83 @@ func TestDecodeEvidenceStrict(t *testing.T) {
 		t.Fatal("trailing JSON must be rejected")
 	}
 }
+
+func TestGateOrderNamesAndEachFail(t *testing.T) {
+	r := Evaluate(goodEvidence())
+	wantNames := []string{"user-order", "capability-health", "wrapper",
+		"true-session", "git-push", "mcp-tunnel", "rollback"}
+	for i, g := range r.Gates {
+		if g.Name != wantNames[i] || g.Detail == "" {
+			t.Fatalf("gate %d = %+v want name %s with detail", i, g, wantNames[i])
+		}
+		if i > 0 && (g.Status != StatusPass || !g.Pass) {
+			t.Fatalf("gate %s should pass: %+v", g.ID, g)
+		}
+	}
+	fails := []struct {
+		gate   string
+		mutate func(*Evidence)
+	}{
+		{"G1", func(e *Evidence) { e.G1CapabilityStatus = "fail" }},
+		{"G2", func(e *Evidence) { e.G2WrapperStatus = "fail" }},
+		{"G4", func(e *Evidence) { e.G4GitPushStatus = "fail" }},
+		{"G6", func(e *Evidence) { e.G6RollbackStatus = "fail" }},
+	}
+	for _, tc := range fails {
+		ev := goodEvidence()
+		ev.UserAuthorizedEnable = true
+		tc.mutate(&ev)
+		r := Evaluate(ev)
+		if r.State != StateNoGo || r.AllPass || r.EnableAllowed {
+			t.Fatalf("%s fail must NO_GO: %+v", tc.gate, r)
+		}
+		for _, g := range r.Gates {
+			if g.ID == tc.gate && (g.Status != StatusFail || g.Pass) {
+				t.Fatalf("%s gate = %+v want fail", tc.gate, g)
+			}
+			if g.ID != tc.gate && g.ID != "G0" && !g.Pass {
+				t.Fatalf("%s fail also broke %s", tc.gate, g.ID)
+			}
+		}
+	}
+}
+
+func TestArtifactBoundaries(t *testing.T) {
+	for _, bad := range []string{"/", ":", "@", "G", "`", "g", "-", " "} {
+		ev := goodEvidence()
+		ev.ActualSHA256 = strings.Repeat("a", 63) + bad
+		ev.ExpectedSHA256 = ev.ActualSHA256
+		if r := Evaluate(ev); r.ArtifactPass {
+			t.Fatalf("sha with %q must not pass", bad)
+		}
+	}
+	for _, sha := range []string{strings.Repeat("a", 63), strings.Repeat("a", 65), ""} {
+		ev := goodEvidence()
+		ev.ExpectedSHA256, ev.ActualSHA256 = sha, sha
+		if r := Evaluate(ev); r.ArtifactPass {
+			t.Fatalf("sha len %d must not pass", len(sha))
+		}
+	}
+	ev := goodEvidence()
+	ev.ArtifactSizeBytes = -1
+	if r := Evaluate(ev); r.ArtifactPass {
+		t.Fatal("negative size must not pass")
+	}
+	ev = goodEvidence()
+	ev.ArtifactName = " bridge-windows-amd64.EXE "
+	ev.ExpectedVersion, ev.ReportedVersion = " bdb10c2 ", "bdb10c2"
+	if r := Evaluate(ev); !r.ArtifactPass {
+		t.Fatalf("trim/case normalization must pass: %+v", r)
+	}
+	ev = goodEvidence()
+	ev.ReportedVersion = " "
+	if r := Evaluate(ev); r.ArtifactPass {
+		t.Fatal("blank reported version must not pass")
+	}
+	if _, err := DecodeEvidence(strings.NewReader("")); err == nil {
+		t.Fatal("empty evidence must error")
+	}
+	if _, err := DecodeEvidence(strings.NewReader("{}\n")); err != nil {
+		t.Fatalf("trailing newline ok: %v", err)
+	}
+}
