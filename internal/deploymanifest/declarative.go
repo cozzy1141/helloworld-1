@@ -27,19 +27,14 @@ type Gate7EvidenceRow struct {
 	RollbackDrillRow  string `json:"rollback_drill_row"`
 }
 
-func digestPinned(ref string) bool {
-	i := strings.LastIndex(ref, "@sha256:")
-	if i <= 0 {
-		return false
+// pinnedRepo splits a digest-pinned ref into its repository, reporting
+// false for tag refs, bare digests, and malformed digests alike.
+func pinnedRepo(ref string) (string, bool) {
+	repo, digest, ok := strings.Cut(ref, "@sha256:")
+	if !ok || repo == "" || strings.Contains(digest, "@") {
+		return "", false
 	}
-	return sha256Re.MatchString(ref[i+len("@sha256:"):])
-}
-
-func repoOf(ref string) string {
-	if i := strings.LastIndex(ref, "@sha256:"); i > 0 {
-		return ref[:i]
-	}
-	return ref
+	return repo, sha256Re.MatchString(digest)
 }
 
 func ValidateDeclarativeSpec(s DeclarativeSpec) error {
@@ -49,16 +44,18 @@ func ValidateDeclarativeSpec(s DeclarativeSpec) error {
 	if strings.TrimSpace(s.ComposeFile) == "" {
 		return errors.New("compose_file required")
 	}
-	if !digestPinned(s.Image) {
+	imageRepo, imagePinned := pinnedRepo(s.Image)
+	if !imagePinned {
 		return errors.New("image must be digest pinned (repo@sha256:<64hex>)")
 	}
-	if !digestPinned(s.PreviousImage) {
+	prevRepo, prevPinned := pinnedRepo(s.PreviousImage)
+	if !prevPinned {
 		return errors.New("previous_image must be digest pinned for layer-1 rollback")
 	}
 	if s.Image == s.PreviousImage {
 		return errors.New("previous_image must differ from image")
 	}
-	if repoOf(s.Image) != repoOf(s.PreviousImage) {
+	if imageRepo != prevRepo {
 		return errors.New("previous_image must be same repository as image (rollback swaps digest only)")
 	}
 	return nil
