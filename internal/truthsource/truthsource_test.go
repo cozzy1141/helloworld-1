@@ -44,3 +44,22 @@ func TestProjectMismatchFlaggedVaultWins(t *testing.T) {
 		t.Fatalf("vault wins=3 inconsistent, got %+v", p)
 	}
 }
+
+func TestProjectInvalidVaultUnknown(t *testing.T) {
+	dir := t.TempDir()
+	write(t, dir, "vault.json", `{bad`)
+	if p := Project(dir); p.Status != StatusUnknown || p.Accounts != nil {
+		t.Fatalf("invalid vault UNKNOWN, got %+v", p)
+	}
+	write(t, dir, "vault.json", `{"entries":{}}`)
+	if p := Project(dir); p.Status != StatusOK || p.Accounts == nil || *p.Accounts != 0 {
+		t.Fatalf("observed empty = ok 0, got %+v", p)
+	}
+}
+
+func TestDefaultDirEnv(t *testing.T) {
+	t.Setenv("BRIDGE_COLAB_CONFIG_DIR", "/x/colab")
+	if DefaultDir() != "/x/colab" {
+		t.Fatalf("env wins, got %s", DefaultDir())
+	}
+}
