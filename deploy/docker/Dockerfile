@@ -93,6 +93,15 @@ RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
     CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/acp-remote ./cmd/acp-remote
+# audit-redact (plan-bb4cd5cb R5/R6): cmd/audit-redact + internal/auditredact
+# + sessionguard were merged but never shipped, so the control container had
+# no production caller ("unknown command", envelope 2245). Build it here and
+# ship it in the control stage only; same no-main.Version rule as cred-*.
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/audit-redact ./cmd/audit-redact
 
 # ---------- artifact 复用 (2026-12-27) ----------
 # CI compile 单 job: target=bin-export type=local 导出 /out, upload-artifact;
@@ -390,6 +399,10 @@ COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
 # docs/acp-remote-control-image-20261214.md）。relay/executor/lane 三个阶段
 # 都不装它，保持既有二进制集合不变。
 COPY --from=build /out/acp-remote /usr/local/bin/acp-remote
+# audit-redact: retroactive audit-log credential scrubber (dry-run default,
+# -write atomic 0600, value-free report). Control-only operator tool; no
+# credential switch/env baked, relay/executor/lane binary sets unchanged.
+COPY --from=build /out/audit-redact /usr/local/bin/audit-redact
 # A2A 服务端（a2a-server）要求真实 ACP adapter（-acp-command）。控制面镜像必须自带
 # 一份，否则按仓库 compose 部署会以 "-acp-command is required to serve real ACP
 # turns" 崩溃循环（2026-12-01 线上实证）。这里复用 executor 阶段已经做过 sha256
@@ -442,7 +455,7 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
         /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp /usr/local/bin/healthcheck-laneq \
         /usr/local/bin/healthcheck-reconciler-owner \
         /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease \
-        /usr/local/bin/acp-remote \
+        /usr/local/bin/acp-remote /usr/local/bin/audit-redact \
     && chmod -R a+rX /opt/bridge/acp-bun \
     && test -x /opt/bridge/acp-bun/claude-agent-acp \
     && test -x /opt/bridge/acp-bun/claude \
@@ -455,10 +468,12 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
     && test -x /usr/local/bin/cred-broker \
     && test -x /usr/local/bin/cred-lease \
     && test -x /usr/local/bin/acp-remote \
+    && test -x /usr/local/bin/audit-redact \
     && /usr/local/bin/cred-key --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-broker --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-lease --help >/dev/null 2>&1 \
     && /usr/local/bin/acp-remote --help >/dev/null 2>&1 \
+    && /usr/local/bin/audit-redact --help >/dev/null 2>&1 \
     && git --version >/dev/null 2>&1
 
 # ARG VERSION/LABEL 放阶段末尾：每版 VERSION 不同，LABEL 在大层之前会使
