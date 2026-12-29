@@ -352,7 +352,7 @@ jobs:
                   fetch(c["sha"])  # 失败不在此判红, verify 步 missing_commit 统一判定
           PY
 
-      - name: Merge prefix and verify (build / vet / targeted test)
+      - name: Merge prefix and verify (combination build only; test/vet in green-gate)
         id: verify
         env:
           K: ${{ matrix.k }}
@@ -451,25 +451,7 @@ jobs:
           if p.returncode != 0:
               finish("build_fail", "go build ./...", (p.stdout or "")[-1500:])
 
-          p = run(["go", "vet", "./..."])
-          if p.returncode != 0:
-              finish("vet_fail", "go vet ./...", (p.stdout or "")[-1500:])
-
-          changed = git_out("diff", "--name-only", f"{base_sha}...HEAD").splitlines()
-          if any(f in ("go.mod", "go.sum") for f in changed):
-              test_pkgs = ["./..."]
-          else:
-              dirs = sorted({os.path.dirname(f) or "." for f in changed
-                             if f.endswith(".go") and not f.startswith("vendor/")})
-              test_pkgs = ["." if d == "." else f"./{d}/..." for d in dirs]
-          if test_pkgs:
-              p = run(["go", "test", "-count=1", *test_pkgs])
-              if p.returncode != 0:
-                  finish("test_fail", f"go test {' '.join(test_pkgs)}",
-                         (p.stdout or "")[-1500:])
-          else:
-              log.write("\n(no changed .go packages; targeted test skipped)\n")
-
+          # ci-6: vet/test execution owned by green-gate Actions; gate keeps merge+build combination judgement only.
           finish("green")
           PY
 
@@ -619,7 +601,7 @@ jobs:
                   fetch(c["sha"])  # 失败不在此判红, verify 步 missing_commit 统一判定
           PY
 
-      - name: Merge prefix and verify (build / vet / targeted test)
+      - name: Merge prefix and verify (combination build only; test/vet in green-gate)
         id: verify
         env:
           K: ${{ matrix.k }}
@@ -718,25 +700,7 @@ jobs:
           if p.returncode != 0:
               finish("build_fail", "go build ./...", (p.stdout or "")[-1500:])
 
-          p = run(["go", "vet", "./..."])
-          if p.returncode != 0:
-              finish("vet_fail", "go vet ./...", (p.stdout or "")[-1500:])
-
-          changed = git_out("diff", "--name-only", f"{base_sha}...HEAD").splitlines()
-          if any(f in ("go.mod", "go.sum") for f in changed):
-              test_pkgs = ["./..."]
-          else:
-              dirs = sorted({os.path.dirname(f) or "." for f in changed
-                             if f.endswith(".go") and not f.startswith("vendor/")})
-              test_pkgs = ["." if d == "." else f"./{d}/..." for d in dirs]
-          if test_pkgs:
-              p = run(["go", "test", "-count=1", *test_pkgs])
-              if p.returncode != 0:
-                  finish("test_fail", f"go test {' '.join(test_pkgs)}",
-                         (p.stdout or "")[-1500:])
-          else:
-              log.write("\n(no changed .go packages; targeted test skipped)\n")
-
+          # ci-6: vet/test execution owned by green-gate Actions; gate keeps merge+build combination judgement only.
           finish("green")
           PY
 
