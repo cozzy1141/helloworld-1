@@ -20,6 +20,6 @@ func Evaluate(samples []Sample, cfg Config, now int64) []Alert {
   for _,c:=range checks { if c.bad {add(c.code,s.Pool)} }
  }
  if len(seen)<cfg.MinPools { add("pool_count_low","") }
- sort.Slice(out,func(i,j int)bool{ if out[i].Pool!=out[j].Pool {return out[i].Pool<out[j].Pool}; return out[i].Code<out[j].Code })
+ sort.Slice(out,func(i,j int)bool{ a,b:=out[i].Pool,out[j].Pool; if (a=="")!=(b=="") {return b==""}; if a!=b {return a<b}; return out[i].Code<out[j].Code })
  return out
 }
