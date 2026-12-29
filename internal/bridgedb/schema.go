@@ -1150,7 +1150,14 @@ var migrations = []migration{
 	{Version: executorHeartbeatSchemaVersion, Name: "executor_heartbeat_state", SQL: schemaV11},
 	{Version: dynconcSchemaVersion, Name: "dynconc_shadow_controller", SQL: schemaDynconc},
 	{Version: laneEventsSchemaVersion, Name: "lane_events", SQL: schemaV13},
+	{ID: "20261229173000_pool_watermark_accounts", Name: "pool_watermark_accounts", SQL: schemaAccounts},
 }
+
+// schemaAccounts adds the truthsource accounts projection to pool_watermark.
+// NULL means UNKNOWN (vault not observed); it is never a measured zero.
+const schemaAccounts = `
+ALTER TABLE pool_watermark ADD COLUMN accounts INTEGER;
+`
 
 const schemaMigrationsSQL = `
 CREATE TABLE IF NOT EXISTS schema_migrations (
