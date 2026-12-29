@@ -65,3 +65,41 @@ func TestRollback(t *testing.T) {
 	}
 	if _, r := Rollback(cur, Pointer{SHA: "new", Digest: "sha256:99"}); r != "noop_same_pointer" { t.Fatal(r) }
 }
+
+func TestMutationKillers(t *testing.T) {
+	cur := Pointer{SHA: "old", Digest: "sha256:00", Train: "B"}
+	// 1-char digest is exactly at valid boundary (len == prefix+1)
+	c := ok(); c.Digest = "sha256:a"
+	if p, r := Flip(cur, c); r != "flipped" || p.Digest != "sha256:a" || p.Train != "A" { t.Fatalf("%+v %s", p, r) }
+	// prefix must be at start, exact case, with colon
+	for _, d := range []string{"xsha256:abc", "SHA256:abc", "sha256abc", "sha256", " sha256:abc"} {
+		c = ok(); c.Digest = d
+		if p, r := Flip(cur, c); r != "missing_digest_pin" || p != cur { t.Fatalf("%q %+v %s", d, p, r) }
+	}
+	// gate priority: earlier gate wins when several bad
+	c = Candidate{}
+	if _, r := Flip(cur, c); r != "missing_sha" { t.Fatal(r) }
+	c = Candidate{SHA: "x"}
+	if _, r := Flip(cur, c); r != "missing_digest_pin" { t.Fatal(r) }
+	c = Candidate{SHA: "x", Digest: "sha256:a"}
+	if _, r := Flip(cur, c); r != "ci_not_ok" { t.Fatal(r) }
+	c.CIOk = true
+	if _, r := Flip(cur, c); r != "traffic_budget" { t.Fatal(r) }
+	c.TrafficOK = true
+	if _, r := Flip(cur, c); r != "disk_budget" { t.Fatal(r) }
+	c.DiskOK = true
+	if _, r := Flip(cur, c); r != "flipped" { t.Fatal(r) }
+	// unknown train -> A, whitespace SHA is non-empty
+	c = ok(); c.SHA = " "
+	if p, r := Flip(Pointer{Train: "X"}, c); r != "flipped" || p.Train != "A" || p.SHA != " " { t.Fatalf("%+v %s", p, r) }
+	// rollback: empty SHA with valid digest, invalid prefix, 1-char digest valid
+	if p, r := Rollback(cur, Pointer{Digest: "sha256:a"}); r != "prev_not_pinned" || p != cur { t.Fatalf("%+v %s", p, r) }
+	if p, r := Rollback(cur, Pointer{SHA: "prev", Digest: "latest"}); r != "prev_not_pinned" || p != cur { t.Fatalf("%+v %s", p, r) }
+	prev := Pointer{SHA: "prev", Digest: "sha256:a", Train: "A"}
+	if p, r := Rollback(cur, prev); r != "rolled_back" || p != prev { t.Fatalf("%+v %s", p, r) }
+	if p, r := Rollback(Pointer{}, prev); r != "rolled_back" || p != prev { t.Fatalf("%+v %s", p, r) }
+	// rollback priority: unpinned beats noop; same SHA+digest noop
+	if _, r := Rollback(cur, Pointer{SHA: "old", Digest: ""}); r != "prev_not_pinned" { t.Fatal(r) }
+	if _, r := Rollback(cur, cur); r != "noop_same_pointer" { t.Fatal(r) }
+	if NextTrain("a") != "A" || NextTrain("AB") != "A" { t.Fatal("train exact") }
+}
