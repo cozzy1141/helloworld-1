@@ -1,7 +1,18 @@
 package main
 
-// Red stub: kernel6 caller not wired yet. Frozen tests in
-// kernel6_test.go must fail by assertion against this stub.
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+
+	"github.com/stickland1101/bridge/internal/envelope"
+	"github.com/stickland1101/bridge/internal/verify"
+)
+
+// kernel6JudgeResult is one shadow judgement of a settlement envelope
+// through the minimal kernel (envelope.Validate + verify.Registry
+// dedup). Shadow only: it signs nothing in production state.
 type kernel6JudgeResult struct {
 	TaskID    string   `json:"task_id"`
 	State     string   `json:"state"`
@@ -12,11 +23,60 @@ type kernel6JudgeResult struct {
 }
 
 func kernel6JudgeEnvelopes(inputs [][]byte) ([]kernel6JudgeResult, error) {
+	reg := verify.NewRegistry()
 	out := make([]kernel6JudgeResult, 0, len(inputs))
-	for range inputs {
-		out = append(out, kernel6JudgeResult{State: "unverified", Reasons: []string{"not_wired"}, Shadow: true})
+	for i, b := range inputs {
+		e, err := envelope.ParseJSON(b)
+		if err != nil {
+			return nil, fmt.Errorf("envelope %d: %w", i, err)
+		}
+		state, reasons := e.Validate()
+		hash := e.Hash()
+		_, dup := reg.Register(hash)
+		out = append(out, kernel6JudgeResult{
+			TaskID:    e.TaskID,
+			State:     string(state),
+			Reasons:   reasons,
+			Hash:      hash,
+			Duplicate: dup,
+			Shadow:    true,
+		})
 	}
 	return out, nil
 }
 
-func cmdKernel6(args []string) {}
+// cmdKernel6 is the first production caller of the kernel6 packages:
+// `bridge kernel6 judge-envelope [FILE...]` (no file: stdin). Read-only
+// shadow judgement; exit 2 only on usage/parse failure.
+func cmdKernel6(args []string) {
+	if len(args) == 0 || args[0] != "judge-envelope" {
+		fmt.Fprintln(os.Stderr, "usage: bridge kernel6 judge-envelope [FILE...]")
+		os.Exit(2)
+	}
+	var inputs [][]byte
+	if len(args) == 1 {
+		b, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		inputs = [][]byte{b}
+	} else {
+		for _, p := range args[1:] {
+			b, err := os.ReadFile(p)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+			inputs = append(inputs, b)
+		}
+	}
+	results, err := kernel6JudgeEnvelopes(inputs)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(results)
+}

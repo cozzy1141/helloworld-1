@@ -123,6 +123,8 @@ func main() {
 		cmdTaskRates(os.Args[2:])
 	case "dispatch":
 		cmdDispatch(os.Args[2:])
+	case "kernel6":
+		cmdKernel6(os.Args[2:])
 	case "queue":
 		cmdQueue(os.Args[2:])
 	case "laneq":
@@ -222,6 +224,7 @@ commit: %s
   bridge backtest plan -config FILE [-changed a,b] [-requests] # 候选树与 digest（只读规划）
   bridge branch   cleanup -source BRANCH [-merged-into beta] [-json] # 合入后删源分支 + ls-remote 复核
   bridge dispatch show <dispatch_id> [-json]              # 派发幂等：ledger 事件 + 完成收据（只读）
+  bridge kernel6  judge-envelope [FILE...]               # 内核6 shadow 只读判定结算 envelope（无文件读 stdin）
   bridge queue    list [-json]                           # exec/acp-remote 排队票据
   bridge mcp-bridge [-listen :18995] [-target 127.0.0.1:18990]  # Colab ↔ codeg-mcp WebSocket 桥
   bridge ui-proxy  [-listen 127.0.0.1:18771] [-target http://127.0.0.1:3080]  # 本地 codeg UI ACP 视图补丁代理
