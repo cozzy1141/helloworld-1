@@ -11,27 +11,18 @@ type OwnerFiveProbe struct {
 	Handle       string
 }
 
-// JudgeOwnerTables (gate #9 caller) is the production caller of ownerfive for the five
+// JudgeOwnerTables is the production caller of ownerfive for the five
 // pipeline tables: named owners from OwnerTables plus caller probes.
 // A table without a probe is judged missing, not zero.
 func JudgeOwnerTables(nowUnix int64, probes map[string]OwnerFiveProbe) ownerfive.Result {
-	var tables []string
-	rows := map[string]ownerfive.Row{}
-	for _, e := range OwnerTables() {
+	owners := OwnerTables()
+	tables := make([]string, 0, len(owners))
+	rows := make(map[string]ownerfive.Row, len(owners))
+	for _, e := range owners {
 		tables = append(tables, e.Table)
-		p, ok := probes[e.Table]
-		if !ok {
-			continue
+		if p, ok := probes[e.Table]; ok {
+			rows[e.Table] = ownerfive.Row{Owner: e.Owner, DeadlineUnix: p.DeadlineUnix, UpdatedUnix: p.UpdatedUnix, Handle: p.Handle}
 		}
-		row := ownerfive.Row{}
-		row.Owner = e.Owner
-		row.DeadlineUnix = p.DeadlineUnix
-		row.UpdatedUnix = p.UpdatedUnix
-		row.Handle = p.Handle
-		rows[e.Table] = row
 	}
-	in := ownerfive.Input{}
-	in.NowUnix = nowUnix
-	in.Rows = rows
-	return ownerfive.JudgeTables(tables, in)
+	return ownerfive.JudgeTables(tables, ownerfive.Input{NowUnix: nowUnix, Rows: rows})
 }
