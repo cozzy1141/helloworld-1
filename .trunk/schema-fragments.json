@@ -1,0 +1,38 @@
+{
+ "schemas": [
+  {
+   "name": "envelope",
+   "schema_version": 1,
+   "owner": "trunk-gate-8",
+   "unknown_fields": "reject",
+   "fields": {
+    "row_id": "string",
+    "then_hash": "string",
+    "verdict": "string",
+    "ci_ok": "bool"
+   }
+  },
+  {
+   "name": "task_row",
+   "schema_version": 1,
+   "owner": "trunk-gate-8",
+   "unknown_fields": "reject",
+   "fields": {
+    "id": "string",
+    "state": "string",
+    "owner": "string"
+   }
+  }
+ ],
+ "entries": [
+  {
+   "schema": "envelope",
+   "schema_version": 1,
+   "fields": {
+    "row_id": "trunk-gate-8",
+    "verdict": "unverified",
+    "ci_ok": false
+   }
+  }
+ ]
+}
