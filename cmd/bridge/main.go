@@ -19,7 +19,9 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"github.com/stickland1101/bridge/internal/kit"
 	"github.com/stickland1101/bridge/internal/relayzstd"
+	"github.com/stickland1101/bridge/internal/sessionguard"
 )
 
 // Version 由构建参数注入。
@@ -47,10 +49,7 @@ func buildCommit() string {
 }
 
 func commitDisplay() string {
-	if c := buildCommit(); c != "" {
-		return c
-	}
-	return "unknown"
+	return kit.FirstNonEmpty(buildCommit(), "unknown")
 }
 
 // versionLine 是既有消费者依赖的兼容格式：最后一个字段必须是 Version。
@@ -97,6 +96,8 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "wiring-check":
+		runWiringCheck()
 	case "serve":
 		cmdServe(os.Args[2:])
 	case "relay":
@@ -194,7 +195,7 @@ func main() {
 	case "help", "-h", "--help":
 		usage()
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", os.Args[1])
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", sessionguard.Redact(os.Args[1]))
 		usage()
 		os.Exit(2)
 	}
