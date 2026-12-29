@@ -21,7 +21,7 @@ import (
 
 	"github.com/stickland1101/bridge/internal/kit"
 	"github.com/stickland1101/bridge/internal/relayzstd"
-	"github.com/stickland1101/bridge/internal/sessionguard"
+	"github.com/stickland1101/bridge/internal/session"
 )
 
 // Version 由构建参数注入。
@@ -195,7 +195,7 @@ func main() {
 	case "help", "-h", "--help":
 		usage()
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", sessionguard.Redact(os.Args[1]))
+		fmt.Fprintf(os.Stderr, "unknown command: %s\n\n", session.Redact(os.Args[1]))
 		usage()
 		os.Exit(2)
 	}
