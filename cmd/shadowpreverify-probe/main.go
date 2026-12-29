@@ -18,10 +18,7 @@ func run(candidate, head, status string, rc int, hasRC bool, verifiedAt, now tim
 		rec.CloneSmokeRC = &rc
 	}
 	d := shadowpreverify.Decide(now, head, rec)
-	if d.Admit {
-		return d, 0
-	}
-	return d, 2
+	return d, exitCode(d)
 }
 
 func main() {
@@ -47,4 +44,11 @@ func main() {
 
 func formatDecision(d shadowpreverify.Decision) string {
 	return fmt.Sprintf("admit=%v refresh=%v reason=%s", d.Admit, d.Refresh, d.Reason)
+}
+
+func exitCode(d shadowpreverify.Decision) int {
+	if d.Admit {
+		return 0
+	}
+	return 2
 }
