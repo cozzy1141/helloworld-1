@@ -8,6 +8,7 @@ import (
 	"bytes"
 	_ "embed"
 	"fmt"
+	"slices"
 
 	"gopkg.in/yaml.v3"
 )
@@ -36,12 +37,12 @@ type Run struct {
 	Outcome string // "", or terminal deliverable|blocked|unverified
 }
 
-var colors = map[string]bool{"red": true, "green": true, "blue": true}
-var outcomes = map[string]bool{"deliverable": true, "blocked": true, "unverified": true}
-var blockedReasons = map[string]bool{
-	"no_handle": true, "credential": true, "dependency_wait": true,
-	"human_gate": true, "expired": true,
-}
+// Closed sets as ordered slices: single source, deterministic iteration.
+var (
+	colors         = []string{"red", "green", "blue"}
+	outcomes       = []string{"deliverable", "blocked", "unverified"}
+	blockedReasons = []string{"no_handle", "credential", "dependency_wait", "human_gate", "expired"}
+)
 
 func Parse(b []byte) (Definition, error) {
 	var d Definition
@@ -70,7 +71,7 @@ func ValidateGraph(d Definition) error {
 			return fmt.Errorf("duplicate or empty step id %q", s.ID)
 		}
 		ids[s.ID] = true
-		if !colors[s.Color] {
+		if !slices.Contains(colors, s.Color) {
 			return fmt.Errorf("step %s: bad color %q", s.ID, s.Color)
 		}
 		seenColor[s.Color] = true
@@ -78,7 +79,7 @@ func ValidateGraph(d Definition) error {
 			return fmt.Errorf("step %s: gate required (machine criteria, not prose)", s.ID)
 		}
 	}
-	for c := range colors {
+	for _, c := range colors {
 		if !seenColor[c] {
 			return fmt.Errorf("missing %s step (blue is mandatory, no fake done)", c)
 		}
@@ -94,7 +95,7 @@ func ValidateGraph(d Definition) error {
 		return fmt.Errorf("no outcomes")
 	}
 	for _, o := range d.Outcomes {
-		if !outcomes[o] {
+		if !slices.Contains(outcomes, o) {
 			return fmt.Errorf("bad outcome %q (three states only, no fourth)", o)
 		}
 	}
@@ -170,4 +171,4 @@ func SignColor(d Definition, stepID, _ string) (string, error) {
 	return s.Color, nil
 }
 
-func ValidBlockedReason(s string) bool { return blockedReasons[s] }
+func ValidBlockedReason(s string) bool { return slices.Contains(blockedReasons, s) }
