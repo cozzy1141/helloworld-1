@@ -521,11 +521,16 @@ func dashDBReadResidualAllowlist() map[string]bool {
 // not block applied; a Colab diff still blocks. Local stays strict.
 var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolLocal}
 
+// evidenceResidualTolerated is the single pool-caliber predicate shared by
+// frame and ledger judging.
 func evidenceResidualTolerated(r DBReadShadowResidual) bool {
-	if r.Pool == OverviewPoolKaggle {
-		return true // removed pool: not counted
+	switch r.Pool {
+	case OverviewPoolKaggle:
+		return true
+	case OverviewPoolColab:
+		return r.Status == DBReadShadowStatusUnknown
 	}
-	return r.Pool == OverviewPoolColab && r.Status == DBReadShadowStatusUnknown
+	return false
 }
 
 // dbReadFrameEvidence judges one shadow frame: freshness ok, every pool
