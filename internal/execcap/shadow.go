@@ -19,39 +19,30 @@ type ShadowRow struct {
 // legacy 被硬过滤拒绝或影子首选不同 = disagree；同选 = agree。
 // 重复 NodeID 以首个出现为准（注册表 generation fencing 的同口径）。
 func ShadowReconcile(legacyPick string, ms []Manifest, req ManifestRequirement) ShadowRow {
-	row := ShadowRow{
-		Mode:       "shadow",
-		Applied:    false,
-		LegacyPick: legacyPick,
-		Decisions:  make([]Decision, 0, len(ms)),
-	}
-	legacySeen := false
+	row := ShadowRow{Mode: "shadow", LegacyPick: legacyPick, Decisions: make([]Decision, 0, len(ms))}
 	for _, m := range ms {
 		d := MatchManifest(m, req)
 		row.Decisions = append(row.Decisions, d)
 		if d.Accepted && row.ShadowPick == "" {
 			row.ShadowPick = d.NodeID
 		}
-		if legacyPick != "" && !legacySeen && d.NodeID == legacyPick {
-			legacySeen = true
-			if d.Accepted {
-				row.LegacyState = "accepted"
-			} else {
-				row.LegacyState = "rejected"
-			}
+		if row.LegacyState == "" && legacyPick != "" && d.NodeID == legacyPick {
+			row.LegacyState = map[bool]string{true: "accepted", false: "rejected"}[d.Accepted]
 		}
 	}
+	row.LegacyState, row.Verdict = shadowVerdict(legacyPick, row.LegacyState, row.ShadowPick)
+	return row
+}
+
+func shadowVerdict(legacyPick, legacyState, shadowPick string) (string, string) {
 	switch {
 	case legacyPick == "":
-		row.LegacyState = "none"
-		row.Verdict = "unknown"
-	case !legacySeen:
-		row.LegacyState = "absent"
-		row.Verdict = "unknown"
-	case row.LegacyState == "accepted" && row.ShadowPick == legacyPick:
-		row.Verdict = "agree"
+		return "none", "unknown"
+	case legacyState == "":
+		return "absent", "unknown"
+	case legacyState == "accepted" && shadowPick == legacyPick:
+		return legacyState, "agree"
 	default:
-		row.Verdict = "disagree"
+		return legacyState, "disagree"
 	}
-	return row
 }
