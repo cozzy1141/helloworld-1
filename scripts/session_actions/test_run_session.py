@@ -59,3 +59,23 @@ class TestSmoke(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestParallelCanary(unittest.TestCase):
+    def test_parallel_smoke_aggregate(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = rs.run_parallel(task_id="par-1", mode="smoke", parallel=4,
+                                  workspace=d, out_dir=os.path.join(d, "out"),
+                                  env={})
+            self.assertEqual(env["verdict"], "smoke_ok")
+            self.assertEqual(env["parallel"], 4)
+            self.assertEqual(len(env["workers"]), 4)
+            self.assertGreater(env["wall_s"], 0)
+
+    def test_canary_sweep_sweet_spot(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = rs.canary_sweep(task_id="can-1", levels=[1, 2, 4],
+                                  workspace=d, out_dir=os.path.join(d, "out"))
+            self.assertEqual(env["verdict"], "smoke_ok")
+            self.assertEqual(len(env["sweep"]), 3)
+            self.assertIn(env["sweet_spot"], [1, 2, 4])

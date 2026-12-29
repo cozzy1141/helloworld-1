@@ -23,3 +23,8 @@ workflow 随仓同步到 cozzy1141/bridge fork 后，派发/并发/计费走 coz
 供给面切 Actions 后，Colab ensure 连续启动可关：keeper 派发改 dispatch.py，
 在飞租约自然回收；回滚 = 重新启用 ensure。真行验收 = 一次 pi 模式 run
 envelope done + patch 落分支 green-gate 绿。
+
+## 单 job 多 pi 并行 + TDD 全程 runner 内
+`parallel` 输入 1-32：单 job 内多 pi 并发（50-100MB/个，瓶颈 CPU/API 并发非内存），
+红绿蓝全程 runner 内跑、envelope artifact 回。`mode=canary` 扫 1/2/4/8/16/32 档量吞吐甜点；
+本地 smoke 为 GIL CPU 负载吞吐近乎持平，真 pi 为 API IO 负载须在 runner canary 实测甜点。
