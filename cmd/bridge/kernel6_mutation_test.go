@@ -54,3 +54,40 @@ func TestKernel6JudgeOneDirect(t *testing.T) {
 		t.Fatalf("judgeOne blocked: %+v %v", r3, err)
 	}
 }
+
+func TestKernel6StdinInputs(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdin
+	os.Stdin = r
+	defer func() { os.Stdin = old }()
+	if _, err := w.WriteString(kernel6ValidEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	inputs, err := kernel6ReadInputs(nil)
+	if err != nil || len(inputs) != 1 || string(inputs[0]) != kernel6ValidEnvelope {
+		t.Fatalf("readInputs stdin: %v %q", err, inputs)
+	}
+	r2, w2, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdin = r2
+	if _, err := w2.WriteString(kernel6ValidEnvelope); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		cmdKernel6([]string{"judge-envelope"})
+	})
+	if !strings.Contains(out, `"state":"deliverable"`) {
+		t.Fatalf("cmd stdin judge missing deliverable:\n%s", out)
+	}
+}
