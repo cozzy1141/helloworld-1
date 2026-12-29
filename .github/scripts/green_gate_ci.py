@@ -3,9 +3,62 @@
 候选树 go build + vet/test 与 base 差分(新增失败=红) + 属性测 + 变异(改动包).
 产出 ci-envelope.json artifact, 本地绿门只读它签发, 不再本地 build.
 env: BASE_SHA, ROW_ID, MUTATION_THRESHOLD(默认90), MUTATION_PKGS(逗号分隔,空=改动包)
+GATE_MODE=fast(push快道: build/vet/test差分+property, 跳变异<3m) | full(PR慢道merge门: +mutation)
 """
 import json, os, re, signal, subprocess, sys, time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+def mutation_enabled(mode):
+    return (mode or "full") != "fast"
+
+def shard_pkgs(pkgs, shard):
+    # test 分片: 包名 hash 确定性分区, 4 runner 并行跑 go test
+    if not shard or "/" not in shard:
+        return pkgs
+    i, n = (int(x) for x in shard.split("/", 1))
+    import hashlib
+    return [p for p in pkgs if int(hashlib.md5(p.encode()).hexdigest(), 16) % n == i]
+
+def needs_base(cand_findings):
+    # cand-first 差分: cand 无失败/发现时 base 基线无意义, 跳过省一半 test 时间
+    return bool(cand_findings)
+
+def stage_valid(stage):
+    return (stage or "") in ("", "build", "vet", "test", "property")
+
+def run_stage(stage, base):
+    # 快道并行 job 单段: vet/test 含 base 差分, 新增失败=红
+    if stage == "build":
+        return run("go build ./...", timeout=600, stage="build")["rc"]
+    if stage == "property":
+        p = run("go test -run 'Property|Rapid|Gopter' -count=1 ./...", timeout=600, stage="property")
+        print(p["out"][-2000:], flush=True)
+        return 0 if p["rc"] == 0 else 1
+    if stage == "vet":
+        cmd = "go vet ./..."
+    else:
+        shard = os.environ.get("TEST_SHARD") or ""
+        if shard:
+            pkgs = run("go list ./...", timeout=300, stage="list-pkgs")["out"].split()
+            sel = shard_pkgs(pkgs, shard)
+            print(f"[green-gate] test shard {shard} pkgs={len(sel)}/{len(pkgs)}", flush=True)
+            cmd = "go test " + " ".join(sel) if sel else "true"
+        else:
+            cmd = "go test ./..."
+    parse = vet_findings if stage == "vet" else test_fails
+    c = run(cmd, ".", 600, f"{stage}-cand")
+    if not needs_base(parse(c["out"])):
+        print(f"[green-gate] stage={stage} cand clean, base skipped", flush=True)
+        print("\n".join(l for l in c["out"].splitlines() if l.startswith(("ok", "FAIL", "?")))[-3000:], flush=True)
+        return 0
+    run(f"git worktree add -f /tmp/base-wt {base}", timeout=300, stage="base-worktree")
+    b = run(cmd, "/tmp/base-wt", 600, f"{stage}-base")
+    new = [x for x in parse(c["out"]) if x not in parse(b["out"])]
+    print(f"[green-gate] stage={stage} new={new}", flush=True)
+    if new:
+        print(c["out"][-3000:], flush=True)
+    return 1 if new else 0
 
 def run(cmd, cwd=".", timeout=None, stage=None):
     # 每段进度先行 flush: 挂死时日志能定位卡在哪段 (PR#148 变异段零输出跑满60m)
@@ -60,20 +113,32 @@ def mutation_status(rc):
 
 def main():
     base = os.environ.get("BASE_SHA") or "origin/main"
+    stage = os.environ.get("GATE_STAGE") or ""
+    if stage:
+        return run_stage(stage, base) if stage_valid(stage) else 2
     head = run("git rev-parse HEAD", timeout=120, stage="head")["out"].strip()
     cmds = []
     build = run("go build ./...", timeout=600, stage="build"); cmds.append(build)
     # base 差分: worktree 跑同命令取基线
-    run(f"git worktree add -f /tmp/base-wt {base}", timeout=300, stage="base-worktree")
-    base_vet = run("go vet ./...", "/tmp/base-wt", timeout=600, stage="vet-base")
-    cand_vet = run("go vet ./...", timeout=600, stage="vet-cand")
-    base_test = run("go test ./...", "/tmp/base-wt", timeout=600, stage="test-base")
-    cand_test = run("go test ./...", timeout=600, stage="test-cand")
+    # cand-first: vet/test/property 并行跑 cand, 有发现才补 base 差分
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        f = {k: ex.submit(run, *a) for k, a in {
+            "cand_vet": ("go vet ./...", ".", 600, "vet-cand"),
+            "cand_test": ("go test ./...", ".", 600, "test-cand"),
+            "prop": ("go test -run 'Property|Rapid|Gopter' -count=1 ./...", ".", 600, "property"),
+        }.items()}
+        cand_vet, cand_test, prop = f["cand_vet"].result(), f["cand_test"].result(), f["prop"].result()
+    empty = {"out": "", "rc": 0, "cmd": "skipped-cand-clean", "dur_s": 0}
+    base_vet = base_test = empty
+    if needs_base(vet_findings(cand_vet["out"])) or needs_base(test_fails(cand_test["out"])):
+        run(f"git worktree add -f /tmp/base-wt {base}", timeout=300, stage="base-worktree")
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            fv = ex.submit(run, "go vet ./...", "/tmp/base-wt", 600, "vet-base")
+            ft = ex.submit(run, "go test ./...", "/tmp/base-wt", 600, "test-base")
+            base_vet, base_test = fv.result(), ft.result()
     cmds += [cand_vet, cand_test]
     vet_new = [f for f in vet_findings(cand_vet["out"]) if f not in vet_findings(base_vet["out"])]
     test_new = [f for f in test_fails(cand_test["out"]) if f not in test_fails(base_test["out"])]
-    # 属性测: rapid/gopter 命名约定, 无匹配不假绿也不判红(记 skipped)
-    prop = run("go test -run 'Property|Rapid|Gopter' -count=1 ./...", timeout=600, stage="property")
     cmds.append(prop)
     prop_status = "pass" if prop["rc"] == 0 and "no tests to run" not in prop["out"] else \
                   ("skipped" if prop["rc"] == 0 else "fail")
@@ -83,7 +148,9 @@ def main():
     pkgs = explicit or changed_pkgs(base)
     mut = {"pkgs": pkgs, "threshold": threshold, "score": None, "status": "skipped",
            "mode": "pkgs" if explicit else "diff"}
-    if pkgs and build["rc"] == 0:
+    if not mutation_enabled(os.environ.get("GATE_MODE")):
+        mut["status"] = "skipped_fast"
+    elif pkgs and build["rc"] == 0:
         run("go install github.com/go-gremlins/gremlins/cmd/gremlins@latest", timeout=300, stage="mutation-install")
         m = run(mutation_cmd(base, threshold, explicit, pkgs), timeout=900, stage="mutation")
         cmds.append(m)
@@ -93,6 +160,7 @@ def main():
         mut["rc"] = m["rc"]; mut["out"] = m["out"][-2000:]
         print(f"[green-gate] mutation rc={m['rc']} status={mut['status']} score={mut['score']}\n{m['out'][-2000:]}", flush=True)
     env = {"schema_version": 2, "row_id": os.environ.get("ROW_ID", "ci"),
+           "gate_mode": os.environ.get("GATE_MODE") or "full",
            "base_sha": base, "candidate_tree": head, "head_sha": head,
            "build_rc": build["rc"],
            "vet_delta": {"base_n": len(vet_findings(base_vet["out"])),
