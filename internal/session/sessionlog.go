@@ -102,64 +102,56 @@ func NewSessionID() string {
 	return fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid())
 }
 
-// SetCwd 更新会话工作目录（cwd 在 reader 初始化后才确定）。
-func (w *Writer) SetCwd(cwd string) {
-	if w == nil {
+// setField assigns under lock; empty values are ignored unless allowEmpty.
+func (w *Writer) setField(dst *string, v string, allowEmpty bool) {
+	if w == nil || (v == "" && !allowEmpty) {
 		return
 	}
 	w.mu.Lock()
-	w.cwd = cwd
+	*dst = v
 	w.mu.Unlock()
+}
+
+// SetCwd 更新会话工作目录（cwd 在 reader 初始化后才确定）。
+func (w *Writer) SetCwd(cwd string) {
+	if w != nil {
+		w.setField(&w.cwd, cwd, true)
+	}
 }
 
 // SetSID 记录 pi 会话 id，之后的事件都会带上它。
 func (w *Writer) SetSID(id string) {
-	if w == nil || id == "" {
-		return
+	if w != nil {
+		w.setField(&w.sid, id, false)
 	}
-	w.mu.Lock()
-	w.sid = id
-	w.mu.Unlock()
 }
 
 // SetTrace 记录本次调用的 trace id，之后的事件都会带上它。
 func (w *Writer) SetTrace(id string) {
-	if w == nil || id == "" {
-		return
+	if w != nil {
+		w.setField(&w.trace, id, false)
 	}
-	w.mu.Lock()
-	w.trace = id
-	w.mu.Unlock()
 }
 
 // SetLaneID records the lane identity for subsequent events.
 func (w *Writer) SetLaneID(id string) {
-	if w == nil || id == "" {
-		return
+	if w != nil {
+		w.setField(&w.laneID, id, false)
 	}
-	w.mu.Lock()
-	w.laneID = id
-	w.mu.Unlock()
 }
 
 // SetExternalID records the codeg/ACP external id once it is known.
 func (w *Writer) SetExternalID(id string) {
-	if w == nil || id == "" {
-		return
+	if w != nil {
+		w.setField(&w.externalID, id, false)
 	}
-	w.mu.Lock()
-	w.externalID = id
-	w.mu.Unlock()
 }
 
 // SetDispatchID records the dispatch id once the prompt marker is parsed.
 func (w *Writer) SetDispatchID(id string) {
-	if w == nil || id == "" {
-		return
+	if w != nil {
+		w.setField(&w.dispatchID, id, false)
 	}
-	w.mu.Lock()
-	w.dispatchID = id
-	w.mu.Unlock()
 }
 
 // Emit 写一条事件。TS 与 MS 自动补全，ID/Cwd/SID/Trace/身份字段 自动带入。
