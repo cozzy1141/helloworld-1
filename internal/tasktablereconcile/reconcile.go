@@ -63,13 +63,15 @@ func Reconcile(truth []Row, views map[string][]Row) Diff {
 				add(name, r.ID, "orphan_in_view", "", r.State)
 				continue
 			}
-			if r.State != t.State {
-				add(name, r.ID, "state_drift", t.State, r.State)
-			}
 			// Empty owner is unprojected, not drift: only count when
 			// both sides name one.
-			if t.Owner != "" && r.Owner != "" && r.Owner != t.Owner {
-				add(name, r.ID, "owner_drift", t.Owner, r.Owner)
+			for _, f := range []struct{ kind, truth, got string }{
+				{"state_drift", t.State, r.State},
+				{"owner_drift", t.Owner, r.Owner},
+			} {
+				if f.truth != f.got && (f.kind == "state_drift" || (f.truth != "" && f.got != "")) {
+					add(name, r.ID, f.kind, f.truth, f.got)
+				}
 			}
 		}
 		for _, t := range truth {
