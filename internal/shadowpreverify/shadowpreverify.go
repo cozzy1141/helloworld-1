@@ -27,40 +27,35 @@ type Decision struct {
 	Reason  string
 }
 
-// Decide applies the gate at now for the wanted head SHA.
+type guard struct {
+	failed  bool
+	refresh bool
+	reason  string
+}
+
+// Decide applies the gate at now for the wanted head SHA. Guards are
+// ordered: identity/binding first, then freshness (stale beats red so a
+// stale record is refreshed rather than parked), then the smoke result.
 func Decide(now time.Time, wantHead string, rec *Record) Decision {
 	if rec == nil {
-		return Decision{false, true, "missing_record"}
+		return Decision{Refresh: true, Reason: "missing_record"}
 	}
-	if rec.CandidateID == "" {
-		return Decision{false, true, "missing_candidate"}
+	guards := []guard{
+		{rec.CandidateID == "", true, "missing_candidate"},
+		{wantHead == "" || rec.HeadSHA == "", true, "missing_head"},
+		{rec.HeadSHA != wantHead, true, "head_mismatch"},
+		{rec.VerifiedAt.IsZero(), true, "missing_verified_at"},
+		{rec.VerifiedAt.After(now), true, "verified_in_future"},
+		{now.Sub(rec.VerifiedAt) > RefreshAfter, true, "stale_refresh_due"},
+		{rec.Status == "red", false, "red_clone_smoke"},
+		{rec.Status != "green", true, "status_not_green"},
+		{rec.CloneSmokeRC == nil, true, "missing_clone_smoke_rc"},
+		{rec.CloneSmokeRC != nil && *rec.CloneSmokeRC != 0, false, "red_clone_smoke"},
 	}
-	if wantHead == "" || rec.HeadSHA == "" {
-		return Decision{false, true, "missing_head"}
+	for _, g := range guards {
+		if g.failed {
+			return Decision{Refresh: g.refresh, Reason: g.reason}
+		}
 	}
-	if rec.HeadSHA != wantHead {
-		return Decision{false, true, "head_mismatch"}
-	}
-	if rec.VerifiedAt.IsZero() {
-		return Decision{false, true, "missing_verified_at"}
-	}
-	if rec.VerifiedAt.After(now) {
-		return Decision{false, true, "verified_in_future"}
-	}
-	if now.Sub(rec.VerifiedAt) > RefreshAfter {
-		return Decision{false, true, "stale_refresh_due"}
-	}
-	if rec.Status == "red" {
-		return Decision{false, false, "red_clone_smoke"}
-	}
-	if rec.Status != "green" {
-		return Decision{false, true, "status_not_green"}
-	}
-	if rec.CloneSmokeRC == nil {
-		return Decision{false, true, "missing_clone_smoke_rc"}
-	}
-	if *rec.CloneSmokeRC != 0 {
-		return Decision{false, false, "red_clone_smoke"}
-	}
-	return Decision{true, false, "green_fresh"}
+	return Decision{Admit: true, Reason: "green_fresh"}
 }
