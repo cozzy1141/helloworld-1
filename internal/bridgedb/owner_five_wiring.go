@@ -11,7 +11,7 @@ type OwnerFiveProbe struct {
 	Handle       string
 }
 
-// JudgeOwnerTables is the production caller of ownerfive for the five
+// JudgeOwnerTables (gate #9 caller) is the production caller of ownerfive for the five
 // pipeline tables: named owners from OwnerTables plus caller probes.
 // A table without a probe is judged missing, not zero.
 func JudgeOwnerTables(nowUnix int64, probes map[string]OwnerFiveProbe) ownerfive.Result {
