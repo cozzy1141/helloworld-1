@@ -1,4 +1,4 @@
-package sessionguard
+package session
 
 import (
 	"strings"
