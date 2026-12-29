@@ -96,9 +96,15 @@ func verifyEmbeddedOverrideArtifact() error {
 	if err != nil {
 		return err
 	}
-	for _, s := range embedded.Artifacts {
-		if s.Name == artifact.OverrideArtifactName && s.SHA256 != "" {
-			return nil
+	return verifyOverrideArtifactSpec(embedded)
+}
+
+func verifyOverrideArtifactSpec(m *artifact.Manifest) error {
+	if m != nil {
+		for _, s := range m.Artifacts {
+			if s.Name == artifact.OverrideArtifactName && s.SHA256 != "" {
+				return nil
+			}
 		}
 	}
 	return fmt.Errorf("embedded manifest missing %s spec with sha256", artifact.OverrideArtifactName)
@@ -108,18 +114,23 @@ func verifyEmbeddedOverrideArtifact() error {
 // -source-sha256 HEX [-apply] [-manifest PATH] [-json]`。本地判定，
 // 不选 backend、不联网；默认 dry-run。
 func cmdArtifactsOverrideExit(args []string) {
+	os.Exit(runOverrideExitCLI(args, os.Stdout, os.Stderr))
+}
+
+func runOverrideExitCLI(args []string, stdout, stderr io.Writer) int {
 	opts, err := parseOverrideExitArgs(args)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "用法: bridge artifacts override-exit -source-sha256 HEX [-apply] [-manifest PATH] [-json]\n%v\n", err)
-		os.Exit(2)
+		fmt.Fprintf(stderr, "用法: bridge artifacts override-exit -source-sha256 HEX [-apply] [-manifest PATH] [-json]\n%v\n", err)
+		return 2
 	}
 	v, err := runArtifactOverrideExit(opts.ManifestPath, opts.SourceSHA, opts.Apply, verifyEmbeddedOverrideArtifact)
 	out, ferr := formatOverrideExitVerdict(v, opts.Apply, opts.JSON)
 	if ferr == nil {
-		fmt.Println(out)
+		fmt.Fprintln(stdout, out)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "bridge artifacts override-exit: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "bridge artifacts override-exit: %v\n", err)
+		return 1
 	}
+	return 0
 }

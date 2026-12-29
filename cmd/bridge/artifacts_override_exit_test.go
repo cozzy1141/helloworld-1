@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -230,5 +231,57 @@ func TestFormatOverrideExitVerdict(t *testing.T) {
 func TestVerifyEmbeddedOverrideArtifact(t *testing.T) {
 	if err := verifyEmbeddedOverrideArtifact(); err != nil {
 		t.Fatalf("embedded manifest must carry %s spec: %v", artifact.OverrideArtifactName, err)
+	}
+}
+
+func TestVerifyOverrideArtifactSpec(t *testing.T) {
+	sha := strings.Repeat("c", 64)
+	if err := verifyOverrideArtifactSpec(nil); err == nil {
+		t.Fatal("nil manifest must error")
+	}
+	onlyOther := &artifact.Manifest{Artifacts: []artifact.Spec{{Name: "other", SHA256: sha}}}
+	if err := verifyOverrideArtifactSpec(onlyOther); err == nil {
+		t.Fatal("manifest without pi-acp-pkg must error even if other specs carry sha")
+	}
+	piNoSHA := &artifact.Manifest{Artifacts: []artifact.Spec{
+		{Name: artifact.OverrideArtifactName, SHA256: ""},
+		{Name: "other", SHA256: sha},
+	}}
+	if err := verifyOverrideArtifactSpec(piNoSHA); err == nil {
+		t.Fatal("pi-acp-pkg without sha must error")
+	}
+	piOK := &artifact.Manifest{Artifacts: []artifact.Spec{
+		{Name: "other", SHA256: ""},
+		{Name: artifact.OverrideArtifactName, SHA256: sha},
+	}}
+	if err := verifyOverrideArtifactSpec(piOK); err != nil {
+		t.Fatalf("pi-acp-pkg with sha must pass: %v", err)
+	}
+}
+
+func TestRunOverrideExitCLI(t *testing.T) {
+	path, embeddedSHA, _ := writeOverrideExitFixture(t)
+	var stdout, stderr bytes.Buffer
+	code := runOverrideExitCLI([]string{"-source-sha256", embeddedSHA, "-manifest", path}, &stdout, &stderr)
+	if code != 0 || !strings.Contains(stdout.String(), "ready_to_delete") || !strings.Contains(stdout.String(), "apply=false") {
+		t.Fatalf("dry-run code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("CLI dry-run must keep override: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := runOverrideExitCLI(nil, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "-source-sha256") {
+		t.Fatalf("missing source code=%d stderr=%q want 2 + usage", code, stderr.String())
+	}
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(bad, []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = runOverrideExitCLI([]string{"-source-sha256", embeddedSHA, "-manifest", bad, "-json"}, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stdout.String(), `"state": "unknown"`) || stderr.Len() == 0 {
+		t.Fatalf("invalid code=%d stdout=%q stderr=%q want 1 + unknown json", code, stdout.String(), stderr.String())
 	}
 }
