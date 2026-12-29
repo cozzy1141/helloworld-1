@@ -1,4 +1,4 @@
-package relayframe
+package relay
 
 import "testing"
 

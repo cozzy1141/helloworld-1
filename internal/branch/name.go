@@ -1,4 +1,4 @@
-// Package branchpolicy is the pure branch naming and SLA policy seat.
+// Package branch is the pure branch naming and SLA policy seat.
 //
 // Naming is a closed set: fix/feat/cleanup/docs are the canonical lane types,
 // data is scoped to okx and train-candidate to the system repo. investigate/
@@ -10,7 +10,7 @@
 // Nothing in this package talks to git, the broker, the keeper or the database;
 // callers decide what to do with a verdict. That keeps the decision testable
 // and keeps this lane shadow-only.
-package branchpolicy
+package branch
 
 import (
 	"regexp"

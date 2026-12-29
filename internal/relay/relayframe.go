@@ -1,6 +1,6 @@
-// Package relayframe is the relay-side caller of the frame protocol (reuse-4):
+// relayframe is the relay-side caller of the frame protocol (reuse-4):
 // it wraps payloads for transport and unwraps them on receipt.
-package relayframe
+package relay
 
 import "github.com/stickland1101/bridge/internal/frame"
 
