@@ -516,7 +516,17 @@ func dashDBReadResidualAllowlist() map[string]bool {
 	return out
 }
 
-var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolKaggle, OverviewPoolLocal}
+// Evidence pool caliber (2026-12-29): Kaggle is removed and never counts;
+// Colab ensure is off (cold standby) so its UNKNOWN stays visible but does
+// not block applied; a Colab diff still blocks. Local stays strict.
+var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolLocal}
+
+func evidenceResidualTolerated(r DBReadShadowResidual) bool {
+	if r.Pool == OverviewPoolKaggle {
+		return true // removed pool: not counted
+	}
+	return r.Pool == OverviewPoolColab && r.Status == DBReadShadowStatusUnknown
+}
 
 // dbReadFrameEvidence judges one shadow frame: freshness ok, every pool
 // present, every metric match or an explicitly named diff residual.
@@ -548,13 +558,14 @@ func dbReadFrameEvidence(rep *DBReadShadowReport) (bool, string) {
 	for _, p := range rep.Pools {
 		present[p.Pool] = true
 	}
-	for _, pool := range dbReadEvidencePools {
-		if !present[pool] {
-			return false, "pool_missing_" + pool
-		}
+	if !present[OverviewPoolLocal] {
+		return false, "pool_missing_" + OverviewPoolLocal
 	}
 	allow := dashDBReadResidualAllowlist()
 	for _, r := range dbReadShadowResiduals(rep) {
+		if evidenceResidualTolerated(r) {
+			continue
+		}
 		if r.Status == DBReadShadowStatusDiff && allow[r.Name] && strings.TrimSpace(r.Detail) != "" {
 			continue
 		}
@@ -588,6 +599,9 @@ func dbReadLedgerRowEvidence(row DBReadShadowLedgerRow) bool {
 		if r.Metric == "sessions" && row.Pools[r.Pool] == DBReadShadowStatusMatch {
 			continue
 		}
+		if evidenceResidualTolerated(r) {
+			continue
+		}
 		if r.Status != DBReadShadowStatusDiff || !allow[r.Name] || strings.TrimSpace(r.Detail) == "" {
 			return false
 		}
@@ -600,8 +614,12 @@ func dbReadLedgerRowEvidence(row DBReadShadowLedgerRow) bool {
 			if !named[pool] {
 				return false // diff without a recorded named residual
 			}
+		case DBReadShadowStatusUnknown, "":
+			if pool != OverviewPoolColab {
+				return false // local missing/UNKNOWN/stale blocks
+			}
 		default:
-			return false // missing/UNKNOWN/stale pool
+			return false
 		}
 	}
 	return true
@@ -714,12 +732,7 @@ func (c *Collector) applyDBReadCutoverState(rep *DBReadShadowReport) {
 			for _, p := range rep.Pools {
 				present[p.Pool] = true
 			}
-			poolsOK := true
-			for _, pool := range dbReadEvidencePools {
-				if !present[pool] {
-					poolsOK = false
-				}
-			}
+			poolsOK := present[OverviewPoolLocal]
 			if rep.Freshness.Status == "ok" && rep.Error == "" && poolsOK {
 				reason = marker.Reason
 			} else {
