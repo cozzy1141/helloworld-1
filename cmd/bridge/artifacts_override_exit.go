@@ -1,0 +1,124 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"github.com/stickland1101/bridge/internal/artifact"
+)
+
+// runArtifactOverrideExit 是 plan-df391f85 的生产 caller：把
+// internal/artifact 的 JudgeOverrideExit/RemoveOverrideIfReady 接到
+// `bridge artifacts override-exit`。默认 dry-run 只判定不碰文件；
+// apply=true 且判定 ready 时才备份删除 override 并跑 ensureVerify，
+// 验证失败由 RemoveOverrideIfReady 回滚。keep/unknown 一律不动。
+func runArtifactOverrideExit(path, sourceSHA string, apply bool, ensureVerify func() error) (artifact.OverrideExitVerdict, error) {
+	embedded, err := artifact.Default()
+	if err != nil {
+		return artifact.OverrideExitVerdict{
+			State:   artifact.OverrideUnknown,
+			Reasons: []string{"load embedded manifest: " + err.Error()},
+		}, err
+	}
+	if apply {
+		return artifact.RemoveOverrideIfReady(path, embedded, sourceSHA, ensureVerify)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return artifact.JudgeOverrideExit(embedded, nil, sourceSHA), nil
+		}
+		return artifact.OverrideExitVerdict{
+			State:   artifact.OverrideUnknown,
+			Reasons: []string{"read override: " + err.Error()},
+		}, err
+	}
+	var override artifact.Manifest
+	if err := json.Unmarshal(raw, &override); err != nil {
+		return artifact.OverrideExitVerdict{
+			State:   artifact.OverrideUnknown,
+			Reasons: []string{"parse override: " + err.Error()},
+		}, err
+	}
+	return artifact.JudgeOverrideExit(embedded, &override, sourceSHA), nil
+}
+
+type overrideExitOptions struct {
+	ManifestPath string
+	SourceSHA    string
+	Apply        bool
+	JSON         bool
+}
+
+func parseOverrideExitArgs(args []string) (overrideExitOptions, error) {
+	fs := flag.NewFlagSet("artifacts override-exit", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	manifestPath := fs.String("manifest", "", "override 清单路径（默认 DefaultManifestPath）")
+	sourceSHA := fs.String("source-sha256", "", "源仓当前发布的 pi-acp-pkg sha256（必填）")
+	apply := fs.Bool("apply", false, "判定 ready 时备份删除 override（默认 dry-run）")
+	jsonOut := fs.Bool("json", false, "机器可读输出")
+	if err := fs.Parse(args); err != nil {
+		return overrideExitOptions{}, err
+	}
+	opts := overrideExitOptions{
+		ManifestPath: *manifestPath,
+		SourceSHA:    strings.TrimSpace(*sourceSHA),
+		Apply:        *apply,
+		JSON:         *jsonOut,
+	}
+	if opts.SourceSHA == "" {
+		return opts, fmt.Errorf("-source-sha256 必填（源仓当前 pi-acp-pkg sha256，未知源永不删 override）")
+	}
+	if opts.ManifestPath == "" {
+		opts.ManifestPath = artifact.DefaultManifestPath()
+	}
+	return opts, nil
+}
+
+func formatOverrideExitVerdict(v artifact.OverrideExitVerdict, apply, jsonOut bool) (string, error) {
+	if jsonOut {
+		raw, err := json.MarshalIndent(v, "", "  ")
+		return string(raw), err
+	}
+	return fmt.Sprintf("override-exit state=%s can_delete=%v apply=%v backup=%s reasons=%s",
+		v.State, v.CanDelete, apply, v.BackupPath, strings.Join(v.Reasons, "; ")), nil
+}
+
+// verifyEmbeddedOverrideArtifact 是 apply 后的 ensureVerify：重载 embedded
+// 清单并核 pi-acp-pkg spec 存在且带 sha，证明删 override 后仍有清单可用。
+func verifyEmbeddedOverrideArtifact() error {
+	embedded, err := artifact.Default()
+	if err != nil {
+		return err
+	}
+	for _, s := range embedded.Artifacts {
+		if s.Name == artifact.OverrideArtifactName && s.SHA256 != "" {
+			return nil
+		}
+	}
+	return fmt.Errorf("embedded manifest missing %s spec with sha256", artifact.OverrideArtifactName)
+}
+
+// cmdArtifactsOverrideExit 处理 `bridge artifacts override-exit
+// -source-sha256 HEX [-apply] [-manifest PATH] [-json]`。本地判定，
+// 不选 backend、不联网；默认 dry-run。
+func cmdArtifactsOverrideExit(args []string) {
+	opts, err := parseOverrideExitArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "用法: bridge artifacts override-exit -source-sha256 HEX [-apply] [-manifest PATH] [-json]\n%v\n", err)
+		os.Exit(2)
+	}
+	v, err := runArtifactOverrideExit(opts.ManifestPath, opts.SourceSHA, opts.Apply, verifyEmbeddedOverrideArtifact)
+	out, ferr := formatOverrideExitVerdict(v, opts.Apply, opts.JSON)
+	if ferr == nil {
+		fmt.Println(out)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "bridge artifacts override-exit: %v\n", err)
+		os.Exit(1)
+	}
+}
