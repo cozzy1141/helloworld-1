@@ -30,6 +30,7 @@ import (
 	"github.com/stickland1101/bridge/internal/client"
 	"github.com/stickland1101/bridge/internal/credevents"
 	"github.com/stickland1101/bridge/internal/enroll"
+	"github.com/stickland1101/bridge/internal/httpx"
 	"github.com/stickland1101/bridge/internal/keepersnap"
 	"github.com/stickland1101/bridge/internal/laneinbox"
 	"github.com/stickland1101/bridge/internal/lanequeue"
@@ -1751,18 +1752,11 @@ func NewFallbackStore(user, pass string) *AdminStore {
 }
 
 // writeJSON 输出 JSON。
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(v)
-}
+func writeJSON(w http.ResponseWriter, v any) { httpx.WriteJSON(w, v) }
 
 // writeJSONStatus 以指定状态码输出 JSON（先写状态码再写 body）。
 func writeJSONStatus(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	httpx.WriteJSONStatus(w, code, v)
 }
 
 // requireAdmin 校验管理员门禁（含 CSRF 头），失败返回 false 并记审计。
