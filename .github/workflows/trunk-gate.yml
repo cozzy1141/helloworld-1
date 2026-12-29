@@ -498,9 +498,9 @@ jobs:
           path: verdict-trunk-gate-gate.txt
           if-no-files-found: warn
 
-  select:
-    name: select (poison剔除, gate2矩阵)
-    needs: [plan, gate, select, gate2]
+  pick:
+    name: pick (poison剔除, gate2矩阵)
+    needs: [plan, gate]
     if: ${{ !cancelled() && always() && needs.plan.outputs.ok == 'true' && needs.plan.outputs.count != '0' }}
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -556,27 +556,27 @@ jobs:
           JOB_STATUS: ${{ job.status }}
         run: |
           v=pass; [ "$JOB_STATUS" = "success" ] || v=fail
-          echo "VERDICT=$v workflow=trunk-gate job=select status=$JOB_STATUS" | tee verdict-trunk-gate-select.txt
+          echo "VERDICT=$v workflow=trunk-gate job=pick status=$JOB_STATUS" | tee verdict-trunk-gate-pick.txt
           echo "ok=$([ "$v" = pass ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
       - name: upload verdict
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: verdict-trunk-gate-select
-          path: verdict-trunk-gate-select.txt
+          name: verdict-trunk-gate-pick
+          path: verdict-trunk-gate-pick.txt
           if-no-files-found: warn
 
   gate2:
     name: "gate2 P${{ matrix.k }} (${{ matrix.id }})"
-    needs: [plan, select]
-    if: needs.select.outputs.ok == 'true' && needs.select.outputs.count2 != '0'
+    needs: [plan, pick]
+    if: needs.pick.outputs.ok == 'true' && needs.pick.outputs.count2 != '0'
     runs-on: ubuntu-latest
     continue-on-error: true  # 静默CI: 成败看VERDICT
     timeout-minutes: 30
     strategy:
       fail-fast: false
       max-parallel: 12
-      matrix: ${{ fromJSON(needs.select.outputs.matrix2) }}
+      matrix: ${{ fromJSON(needs.pick.outputs.matrix2) }}
     steps:
       - name: Checkout base main (pinned sha)
         uses: actions/checkout@v4
@@ -768,7 +768,7 @@ jobs:
 
   land:
     name: land (FF main + dispatch docker)
-    needs: [plan, gate, select, gate2]
+    needs: [plan, gate, pick, gate2]
     # gate 红也要收 verdict 做踢出判定; plan 红则无从 land.
     # !cancelled(): always() 在 run 被取消时仍执行, 取消本意停班绝不能 land.
     if: ${{ !cancelled() && always() && needs.plan.outputs.ok == 'true' && needs.plan.outputs.count != '0' }}
