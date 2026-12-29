@@ -58,13 +58,16 @@ func classifyArtifactFailure(err error) artifactFailureInfo {
 	// classifying it global would fatal-cancel the spawn with no candidate
 	// switch, breaker, or backoff (plan-adaa14a9). Text needles therefore
 	// only apply when no exit code was reported (local config load).
+	// No bare "manifest" needle: local config errors are always wrapped
+	// "artifact config invalid" by ensureArtifacts (or exit 2 from the
+	// ensure script), while an exit=0 transport error mentioning a
+	// manifest fetch must fail over/back off, never fatal (plan-adaa14a9).
 	if info.Exit == 2 || (info.Exit == 0 && has(
 		"artifact config invalid",
 		"没有提供",
 		"未声明",
 		"清单中没有工件",
 		"清单里没有",
-		"manifest",
 	)) {
 		info.Class = "config"
 		info.Global = true
