@@ -1131,19 +1131,11 @@ class App:
         不需要重启进程。手动 ensure 入口不受此门控影响。
         """
         try:
-            raw = self._rotation_config_path().read_text()
+            doc = json.loads(self._rotation_config_path().read_text())
         except (OSError, ValueError):
             return False
-        try:
-            doc = json.loads(raw)
-        except ValueError:
-            return False
-        if not isinstance(doc, dict):
-            return False
-        if "enabled" not in doc:
-            return False
-        enabled = doc["enabled"]
-        return enabled if isinstance(enabled, bool) else False
+        enabled = doc.get("enabled") if isinstance(doc, dict) else None
+        return enabled is True
 
     def _note_ensure_suppressed(self) -> None:
         """enabled=false 的一轮：累加抑制计数；进入暂停时只记一条日志。"""
