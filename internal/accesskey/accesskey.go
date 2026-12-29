@@ -22,11 +22,22 @@ func GenerateKey(prefix string) (string, error) {
 	return prefix + base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+const (
+	maskKeep      = 4
+	maskThreshold = 3 * maskKeep
+)
+
 func maskToken(s string) string {
-	if len(s) <= 12 {
+	if len(s) <= maskThreshold {
 		return s
 	}
-	return s[:4] + "***" + s[len(s)-4:]
+	return s[:maskKeep] + "***" + s[len(s)-maskKeep:]
+}
+
+func maskAll(vs []string) {
+	for i, v := range vs {
+		vs[i] = maskToken(v)
+	}
 }
 
 // MaskLink masks long key-like query values and path segments, keeping at
@@ -37,15 +48,11 @@ func MaskLink(raw string) string {
 		return "***"
 	}
 	parts := strings.Split(u.Path, "/")
-	for i, p := range parts {
-		parts[i] = maskToken(p)
-	}
+	maskAll(parts)
 	u.Path = strings.Join(parts, "/")
 	q := u.Query()
 	for k, vs := range q {
-		for i, v := range vs {
-			vs[i] = maskToken(v)
-		}
+		maskAll(vs)
 		q[k] = vs
 	}
 	u.RawQuery = q.Encode()
