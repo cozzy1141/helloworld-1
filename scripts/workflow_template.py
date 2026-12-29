@@ -13,6 +13,7 @@ CLI: workflow_template.py validate <file> | migrate <old> <new>
 from __future__ import annotations
 
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -150,16 +151,15 @@ def validate_template(tpl: WorkflowTemplate) -> list:
     if not isinstance(tpl.version, int) or tpl.version < 1:
         errors.append(f"version must be a positive integer, got {tpl.version!r}")
     names = [s.name for s in tpl.stages]
-    for n in names:
-        if n not in STAGE_ORDER:
-            errors.append(f"unknown stage: {n!r} (allowed: {list(STAGE_ORDER)})")
-    for n in STAGE_ORDER:
-        if names.count(n) == 0:
-            errors.append(f"missing stage: {n}")
-        elif names.count(n) > 1:
-            errors.append(f"duplicate stage: {n}")
-    known = [n for n in names if n in STAGE_ORDER]
-    if known != sorted(known, key=STAGE_ORDER.index):
+    counts = Counter(names)
+    errors += [f"unknown stage: {n!r} (allowed: {list(STAGE_ORDER)})"
+               for n in counts if n not in STAGE_ORDER]
+    errors += [f"missing stage: {n}" for n in STAGE_ORDER if not counts[n]]
+    errors += [f"duplicate stage: {n}" for n in STAGE_ORDER if counts[n] > 1]
+    if names != list(STAGE_ORDER) and not errors:
+        errors.append(f"stage order must be red->green->blue, got {names}")
+    elif [n for n in names if n in STAGE_ORDER] != sorted(
+            (n for n in names if n in STAGE_ORDER), key=STAGE_ORDER.index):
         errors.append(f"stage order must be red->green->blue, got {names}")
     return errors
 
