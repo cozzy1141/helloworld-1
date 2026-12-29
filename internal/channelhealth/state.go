@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/fslock"
@@ -85,3 +86,63 @@ func SaveState(path string, st *StateFile) error {
 	data = append(data, '\n')
 	return fsutil.WriteFileAtomic(path, data, 0o600)
 }
+
+// withStateLock takes an exclusive flock next to the state file and invokes fn.
+func withStateLock(path string, fn func() error) error {
+	if path == "" {
+		return fmt.Errorf("channel-health state path empty")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	lockPath := path + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := fslock.Lock(f, true); err != nil {
+		return err
+	}
+	defer fslock.Unlock(f)
+	return fn()
+}
+
+func nowMS(t time.Time) int64     { return t.UTC().UnixMilli() }
+func msToTime(ms int64) time.Time { return time.UnixMilli(ms).UTC() }
+func msToISO(ms int64) string {
+	if ms <= 0 {
+		return ""
+	}
+	return msToTime(ms).Format(time.RFC3339Nano)
+}
+
+// shortCooldown computes base*2^(failures-1), capped at max.
+func shortCooldown(base, max time.Duration, failures int) time.Duration {
+	if failures < 1 {
+		failures = 1
+	}
+	if base <= 0 {
+		base = DefaultShortCooldown
+	}
+	if max <= 0 {
+		max = DefaultMaxCooldown
+	}
+	if max < base {
+		max = base
+	}
+	d := base
+	for i := 1; i < failures; i++ {
+		if d >= max/2 {
+			return max
+		}
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	return d
+}
+
+var _ = errors.Is
