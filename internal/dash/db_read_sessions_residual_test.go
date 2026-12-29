@@ -80,8 +80,13 @@ func TestLedgerRowSessionsResidualWithMatchPoolCounts(t *testing.T) {
 	if !dbReadLedgerRowEvidence(row) {
 		t.Fatal("match-pool row with only sessions UNKNOWN residuals should count")
 	}
+	// Pool caliber 2026-12-29: colab ensure-off UNKNOWN counts, local UNKNOWN does not.
 	row.Pools[OverviewPoolColab] = DBReadShadowStatusUnknown
+	if !dbReadLedgerRowEvidence(row) {
+		t.Fatal("colab UNKNOWN (ensure off) row should count")
+	}
+	row.Pools[OverviewPoolLocal] = DBReadShadowStatusUnknown
 	if dbReadLedgerRowEvidence(row) {
-		t.Fatal("UNKNOWN pool row must not count")
+		t.Fatal("local UNKNOWN pool row must not count")
 	}
 }
