@@ -98,8 +98,8 @@ type DBReadShadowReport struct {
 func dbReadShadowExitCriteria() []string {
 	return []string{
 		"连续证据窗：shadow ledger 最近 >=30 帧且覆盖 >=30min、帧间隙 <=5min，期间 applied 恒为 false，仅日志不切流",
-		"colab/kaggle/常驻(local) 三池同输入对照连续全量 match，且 components/sessions/leases/events 新鲜度均 ok（<=300s）",
-		"不得存在因缺失数据导致的 UNKNOWN 被当作 0 或 PASS；任一 UNKNOWN/diff 必须归因清零",
+		"常驻(local) 池同输入对照连续全量 match；kaggle 已移除不计，colab ensure 关时 UNKNOWN 只显不阻断（diff 仍阻断）；components/sessions/leases/events 新鲜度均 ok（<=300s）",
+		"不得存在因缺失数据导致的 UNKNOWN 被当作 0 或 PASS；local UNKNOWN 与任一 diff 必须归因清零，colab ensure 关的 UNKNOWN 显式保留",
 		"满足后另起变更显式审批并接线读开关才允许切流；无硬日期门，证据窗不齐永不切流",
 		"切流后观察无回归，legacy JSON+探活概览读取路径拆旧日期不晚于 2027-01-04",
 	}
