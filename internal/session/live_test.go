@@ -1,4 +1,4 @@
-package sessionlog
+package session
 
 import (
 	"testing"

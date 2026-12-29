@@ -1,4 +1,4 @@
-// Package sessionlog 记录 shim 侧的会话生命周期事件，落盘为 JSONL。
+// sessionlog 记录 shim 侧的会话生命周期事件，落盘为 JSONL。
 //
 // 它同时是 UI 两个视图的数据源：
 //   - 失败事件列表：筛出 fail / FALLBACK / DISCONNECT 的事件；
@@ -6,7 +6,7 @@
 //
 // 多 shim 进程并发写同一文件，Writer 每次写入用 flock 保证行不交错；
 // 文件超过上限时自动裁剪，避免无限增长。
-package sessionlog
+package session
 
 import (
 	"bytes"
