@@ -18,8 +18,10 @@ type Candidate struct {
 	DiskOK    bool
 }
 
+const digestPrefix = "sha256:"
+
 func validDigest(d string) bool {
-	return strings.HasPrefix(d, "sha256:") && len(d) > len("sha256:")
+	return strings.HasPrefix(d, digestPrefix) && len(d) > len(digestPrefix)
 }
 
 // NextTrain alternates manual trains A<->B; unknown starts at A.
