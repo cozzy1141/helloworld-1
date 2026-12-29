@@ -19,3 +19,10 @@ func firstFrameState(relay *RelayState) *FirstFrameState {
 	}
 	return &FirstFrameState{Status: "observed", Updated: relay.Updated, Agents: agents}
 }
+
+// applySnapshotFields 是 creds_on/first_frame 的唯一赋值点，
+// Snapshot() 读路径与 Refresh() 采集路径共用，防两处口径漂移。
+func (c *Collector) applySnapshotFields(out *Snapshot, relay *RelayState) {
+	out.CredsOn = c.credsEnabled()
+	out.FirstFrame = firstFrameState(relay)
+}
