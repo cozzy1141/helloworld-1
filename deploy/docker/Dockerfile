@@ -102,6 +102,14 @@ RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
     CGO_ENABLED=0 GOOS=linux go build \
         -trimpath -ldflags "-s -w" \
         -o /out/audit-redact ./cmd/audit-redact
+# deploy-manifest (trunk-gate-3): cmd/deploy-manifest canary-decide caller
+# merged in PR#312 but never shipped, so control had no canary-decide binary.
+# Build here, ship in control only; no main.Version symbol (same as above).
+RUN --mount=type=cache,target=/root/.cache/go-build,id=bridge-go-build \
+    --mount=type=cache,target=/go/pkg/mod,id=bridge-go-mod \
+    CGO_ENABLED=0 GOOS=linux go build \
+        -trimpath -ldflags "-s -w" \
+        -o /out/deploy-manifest ./cmd/deploy-manifest
 
 # ---------- artifact 复用 (2026-12-27) ----------
 # CI compile 单 job: target=bin-export type=local 导出 /out, upload-artifact;
@@ -395,6 +403,8 @@ COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
 # audit-redact: retroactive audit-log credential scrubber (dry-run default,
 # -write atomic 0600, value-free report), same control-only operator class.
 COPY --from=build /out/audit-redact /usr/local/bin/audit-redact
+# deploy-manifest: canary-decide two-gate caller (rc 0 keep/1 rollback/2 hold).
+COPY --from=build /out/deploy-manifest /usr/local/bin/deploy-manifest
 # ACP-REMOTE-CONTROL-IMAGE (2026-12-14)：acp-remote 与上面三个 cred-* 同层
 # 装进控制面镜像，成为分发端唯一的可信来源。镜像只是「带上可执行文件」，
 # 不 ENV 任何 BRIDGE_CRED_*、不写 git config、不挂分发目录——发布 tarball 与
@@ -454,7 +464,7 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
         /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp /usr/local/bin/healthcheck-laneq \
         /usr/local/bin/healthcheck-reconciler-owner \
         /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease \
-        /usr/local/bin/acp-remote /usr/local/bin/audit-redact \
+        /usr/local/bin/acp-remote /usr/local/bin/audit-redact /usr/local/bin/deploy-manifest \
     && chmod -R a+rX /opt/bridge/acp-bun \
     && test -x /opt/bridge/acp-bun/claude-agent-acp \
     && test -x /opt/bridge/acp-bun/claude \
@@ -468,6 +478,7 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
     && test -x /usr/local/bin/cred-lease \
     && test -x /usr/local/bin/acp-remote \
     && test -x /usr/local/bin/audit-redact \
+    && test -x /usr/local/bin/deploy-manifest \
     && /usr/local/bin/cred-key --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-broker --help >/dev/null 2>&1 \
     && /usr/local/bin/cred-lease --help >/dev/null 2>&1 \
