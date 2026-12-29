@@ -9,16 +9,20 @@ type TableOwner struct {
 	Owner string
 }
 
-// OwnerTables returns the five gate-9 tables with their named owners.
-// changes/trains/train_changes/pipeline_events are written by the
-// reconciler-owner (PipelineSourceOwner); gate_runs by the trunk
-// combination gate.
+// gateRunsOwner is the trunk combination gate, writer of gate_runs.
+const gateRunsOwner = "trunk-gate"
+
+var ownerTables = []TableOwner{
+	{Table: "changes", Owner: PipelineSourceOwner},
+	{Table: "trains", Owner: PipelineSourceOwner},
+	{Table: "train_changes", Owner: PipelineSourceOwner},
+	{Table: "gate_runs", Owner: gateRunsOwner},
+	{Table: "pipeline_events", Owner: PipelineSourceOwner},
+}
+
+// OwnerTables returns a copy of the five gate-9 tables with named owners.
 func OwnerTables() []TableOwner {
-	return []TableOwner{
-		{Table: "changes", Owner: PipelineSourceOwner},
-		{Table: "trains", Owner: PipelineSourceOwner},
-		{Table: "train_changes", Owner: PipelineSourceOwner},
-		{Table: "gate_runs", Owner: "trunk-gate"},
-		{Table: "pipeline_events", Owner: PipelineSourceOwner},
-	}
+	out := make([]TableOwner, len(ownerTables))
+	copy(out, ownerTables)
+	return out
 }
