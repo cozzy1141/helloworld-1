@@ -5,13 +5,23 @@ import (
 	"testing"
 )
 
-// Scenario table (frozen Then; change_kind=infra, required
-// integration/acceptance/regression):
-// Given complete Windows relay evidence, When Evaluate runs, Then G0-G6 all
-// pass but enabling stays off without an explicit user authorization.
-// Given any single gate evidence is missing/wrong, Then exactly that gate
-// fails and AllPass is false. Given user authorization plus all gates pass,
-// Then EnableAllowed is true, yet the validator itself never enables.
+// Scenario table (frozen Then, then_hash 85c2f619; change_kind=infra,
+// required integration/acceptance/regression; authoritative gates from
+// docs/unicom-g1g6-acceptance-checklist-20261224.md):
+// S1 artifact set evidence complete (exe+sha256 match+version match+
+//    install dry-run no-write) -> ArtifactPass.
+// S2 any artifact evidence missing/wrong -> ArtifactPass=false, NO_GO.
+// S3 artifact+G1+G2+G6 pass, G0 absent -> READY_FOR_G0, supply=false,
+//    enabled=false (unicom stays disabled, never counted as supply).
+// S4 any pre gate (G1/G2/G6) UNKNOWN/missing -> NO_GO_DISABLED naming it;
+//    UNKNOWN is never treated as pass or zero.
+// S5 any G1-G6 FAIL -> NO_GO even when G0 user order is present.
+// S6 pre gates pass + G0, G3/G4/G5 not yet pass -> CANARY, supply=false.
+// S7 artifact+G1-G6 pass + G0 + backends readback enabled ->
+//    FULL_PASS and only then CountsAsSupply=true; judge never enables.
+// S8 backends already enabled but gates incomplete -> NO_GO + violation,
+//    supply=false.
+// S9 status strings normalize case/space; invalid status -> UNKNOWN.
 
 func goodEvidence() Evidence {
 	return Evidence{
@@ -19,96 +29,142 @@ func goodEvidence() Evidence {
 		ArtifactSizeBytes:    12345678,
 		ExpectedSHA256:       strings.Repeat("a", 64),
 		ActualSHA256:         strings.Repeat("A", 64),
-		ExpectedVersion:      "23946cb",
-		ReportedVersion:      "23946cb",
+		ExpectedVersion:      "bdb10c2",
+		ReportedVersion:      "bdb10c2",
 		InstallDryRunOK:      true,
 		InstallDryRunNoWrite: true,
-		ServiceRegistered:    true,
-		ServiceName:          "bridge-serve",
-		HealthOK:             true,
-		HealthStatus:         "ok",
-		RollbackReady:        true,
-		RollbackArtifact:     "bridge-windows-amd64.exe.bak",
+		G1CapabilityStatus:   "pass",
+		G2WrapperStatus:      "pass",
+		G3TrueSessionStatus:  "pass",
+		G4GitPushStatus:      "pass",
+		G5McpTunnelStatus:    "pass",
+		G6RollbackStatus:     "pass",
 	}
 }
 
-func TestEvaluateAllGatesPassEnableDefaultOff(t *testing.T) {
-	r := Evaluate(goodEvidence())
-	if len(r.Gates) != 7 {
-		t.Fatalf("gates=%d want 7", len(r.Gates))
-	}
-	for i, g := range r.Gates {
-		want := "G" + string(rune('0'+i))
-		if g.ID != want || !g.Pass {
-			t.Fatalf("gate %d = %+v want %s pass", i, g, want)
+func gateByID(t *testing.T, r Report, id string) Gate {
+	t.Helper()
+	for _, g := range r.Gates {
+		if g.ID == id {
+			return g
 		}
 	}
-	if !r.AllPass {
-		t.Fatal("AllPass=false want true")
-	}
-	if r.EnableAllowed || r.Enabled {
-		t.Fatalf("enable must default off: %+v", r)
-	}
+	t.Fatalf("gate %s missing in %+v", id, r.Gates)
+	return Gate{}
 }
 
-func TestEvaluateEnableRequiresUserAuthorization(t *testing.T) {
+func TestFullPassRequiresG0AndBackendsReadbackForSupply(t *testing.T) {
+	r := Evaluate(goodEvidence())
+	if len(r.Gates) != 7 || gateByID(t, r, "G0").Name != "user-order" {
+		t.Fatalf("gates must be G0=user-order..G6: %+v", r.Gates)
+	}
+	if !r.ArtifactPass || !r.AllPass {
+		t.Fatalf("artifact/all must pass: %+v", r)
+	}
+	if r.State != StateReadyForG0 || r.EnableAllowed || r.Enabled || r.CountsAsSupply {
+		t.Fatalf("without G0 must wait, disabled, not supply: %+v", r)
+	}
+	if gateByID(t, r, "G0").Status != StatusUnknown {
+		t.Fatalf("G0 absent = unknown awaiting order: %+v", gateByID(t, r, "G0"))
+	}
+
 	ev := goodEvidence()
 	ev.UserAuthorizedEnable = true
-	r := Evaluate(ev)
-	if !r.EnableAllowed {
-		t.Fatal("EnableAllowed=false want true with authorization + all gates")
+	r = Evaluate(ev)
+	if r.State != StateFullPass || !r.EnableAllowed || r.Enabled {
+		t.Fatalf("G0+all pass: FULL_PASS, allowed, judge never enables: %+v", r)
 	}
-	if r.Enabled {
-		t.Fatal("validator must never enable by itself")
+	if r.CountsAsSupply {
+		t.Fatal("supply only after backends readback enabled")
 	}
-	ev.HealthOK = false
-	if r := Evaluate(ev); r.EnableAllowed {
-		t.Fatal("EnableAllowed=true despite failing gate")
+	ev.BackendsEnabled = true
+	if r = Evaluate(ev); !r.CountsAsSupply || r.Enabled {
+		t.Fatalf("readback enabled + all gates = supply, still not judge-enabled: %+v", r)
 	}
 }
 
-func TestEvaluateEachGateFailsIndependently(t *testing.T) {
+func TestReadyForG0AndCanaryStages(t *testing.T) {
+	ev := goodEvidence()
+	ev.G3TrueSessionStatus = "unknown"
+	ev.G4GitPushStatus = ""
+	ev.G5McpTunnelStatus = "UNKNOWN"
+	if r := Evaluate(ev); r.State != StateReadyForG0 || r.AllPass || r.CountsAsSupply {
+		t.Fatalf("pre pass, canary gates unknown, no G0 = READY_FOR_G0: %+v", r)
+	}
+	ev.UserAuthorizedEnable = true
+	if r := Evaluate(ev); r.State != StateCanary || r.EnableAllowed || r.CountsAsSupply {
+		t.Fatalf("pre pass + G0, canary incomplete = CANARY not supply: %+v", r)
+	}
+}
+
+func TestNoGoOnUnknownPreGateFailAndArtifact(t *testing.T) {
 	cases := []struct {
-		gate   string
+		name   string
 		mutate func(*Evidence)
+		gate   string
+		status string
 	}{
-		{"G0", func(e *Evidence) { e.ArtifactSizeBytes = 0 }},
-		{"G0", func(e *Evidence) { e.ArtifactName = "bridge-windows-amd64" }},
-		{"G1", func(e *Evidence) { e.ActualSHA256 = strings.Repeat("b", 64) }},
-		{"G1", func(e *Evidence) { e.ExpectedSHA256 = "abc" }},
-		{"G2", func(e *Evidence) { e.ReportedVersion = "deadbee" }},
-		{"G2", func(e *Evidence) { e.ExpectedVersion = "" }},
-		{"G3", func(e *Evidence) { e.InstallDryRunOK = false }},
-		{"G3", func(e *Evidence) { e.InstallDryRunNoWrite = false }},
-		{"G4", func(e *Evidence) { e.ServiceRegistered = false }},
-		{"G4", func(e *Evidence) { e.ServiceName = " " }},
-		{"G5", func(e *Evidence) { e.HealthOK = false }},
-		{"G5", func(e *Evidence) { e.HealthStatus = "degraded" }},
-		{"G6", func(e *Evidence) { e.RollbackReady = false }},
-		{"G6", func(e *Evidence) { e.RollbackArtifact = "" }},
+		{"g1 unknown", func(e *Evidence) { e.G1CapabilityStatus = "" }, "G1", StatusUnknown},
+		{"g2 invalid", func(e *Evidence) { e.G2WrapperStatus = "maybe" }, "G2", StatusUnknown},
+		{"g6 unknown", func(e *Evidence) { e.G6RollbackStatus = "unknown" }, "G6", StatusUnknown},
+		{"g3 fail", func(e *Evidence) { e.G3TrueSessionStatus = "FAIL" }, "G3", StatusFail},
+		{"g5 fail", func(e *Evidence) { e.G5McpTunnelStatus = " fail " }, "G5", StatusFail},
 	}
 	for _, tc := range cases {
 		ev := goodEvidence()
+		ev.UserAuthorizedEnable = true // G0 alone never overrides a gate
 		tc.mutate(&ev)
 		r := Evaluate(ev)
-		if r.AllPass || r.EnableAllowed {
-			t.Fatalf("%s mutation: AllPass/EnableAllowed true: %+v", tc.gate, r)
+		if r.State != StateNoGo || r.EnableAllowed || r.CountsAsSupply {
+			t.Fatalf("%s: want NO_GO disabled not supply: %+v", tc.name, r)
 		}
-		for _, g := range r.Gates {
-			if g.ID == tc.gate && g.Pass {
-				t.Fatalf("%s should fail: %+v", tc.gate, g)
-			}
-			if g.ID != tc.gate && !g.Pass {
-				t.Fatalf("%s mutation also failed %s: %+v", tc.gate, g.ID, g)
-			}
+		if g := gateByID(t, r, tc.gate); g.Status != tc.status || g.Pass {
+			t.Fatalf("%s: gate = %+v want status %s", tc.name, g, tc.status)
 		}
+	}
+
+	artifactCases := []func(*Evidence){
+		func(e *Evidence) { e.ArtifactSizeBytes = 0 },
+		func(e *Evidence) { e.ArtifactName = "bridge-windows-amd64" },
+		func(e *Evidence) { e.ActualSHA256 = strings.Repeat("b", 64) },
+		func(e *Evidence) { e.ExpectedSHA256 = "abc" },
+		func(e *Evidence) { e.ReportedVersion = "deadbee" },
+		func(e *Evidence) { e.ExpectedVersion = "" },
+		func(e *Evidence) { e.InstallDryRunOK = false },
+		func(e *Evidence) { e.InstallDryRunNoWrite = false },
+	}
+	for i, mutate := range artifactCases {
+		ev := goodEvidence()
+		ev.UserAuthorizedEnable = true
+		mutate(&ev)
+		if r := Evaluate(ev); r.ArtifactPass || r.State != StateNoGo || r.EnableAllowed {
+			t.Fatalf("artifact case %d: want artifact fail + NO_GO: %+v", i, r)
+		}
+	}
+}
+
+func TestEnabledWithoutGatesIsViolation(t *testing.T) {
+	ev := goodEvidence()
+	ev.BackendsEnabled = true // flipped without G0
+	r := Evaluate(ev)
+	if r.State != StateNoGo || r.CountsAsSupply || r.Violation == "" {
+		t.Fatalf("enabled without G0 = NO_GO + violation + not supply: %+v", r)
+	}
+}
+
+func TestStatusNormalization(t *testing.T) {
+	ev := goodEvidence()
+	ev.G1CapabilityStatus = " Pass "
+	ev.G2WrapperStatus = "PASS"
+	if r := Evaluate(ev); !r.AllPass {
+		t.Fatalf("case/space must normalize: %+v", r)
 	}
 }
 
 func TestDecodeEvidenceStrict(t *testing.T) {
 	ev, err := DecodeEvidence(strings.NewReader(
-		`{"artifact_name":"bridge.exe","artifact_size_bytes":1}`))
-	if err != nil || ev.ArtifactName != "bridge.exe" {
+		`{"artifact_name":"bridge-windows-amd64.exe","g1_capability_status":"pass"}`))
+	if err != nil || ev.G1CapabilityStatus != "pass" {
 		t.Fatalf("decode: %+v err=%v", ev, err)
 	}
 	if _, err := DecodeEvidence(strings.NewReader(`{"bogus":1}`)); err == nil {
