@@ -41,43 +41,40 @@ type CanaryDecision struct {
 	Rollback   *DeclarativeSpec `json:"rollback,omitempty"`
 }
 
-func healthReasons(s DeclarativeSpec, h HealthGate) []string {
+type reasonCheck struct {
+	bad    bool
+	reason string
+}
+
+func collect(checks ...reasonCheck) []string {
 	var r []string
-	if !h.Healthy {
-		r = append(r, "unhealthy")
-	}
-	if h.FatalCount > 0 {
-		r = append(r, "fatal_count>0")
-	}
-	if h.ObservedImage != s.Image {
-		r = append(r, "observed_image_mismatch")
-	}
-	if strings.TrimSpace(h.FlagReadback) == "" {
-		r = append(r, "flag_readback_missing")
-	}
-	if h.TrueRowsDelta <= 0 {
-		r = append(r, "true_rows_delta<=0")
+	for _, c := range checks {
+		if c.bad {
+			r = append(r, c.reason)
+		}
 	}
 	return r
 }
 
+func healthReasons(s DeclarativeSpec, h HealthGate) []string {
+	return collect(
+		reasonCheck{!h.Healthy, "unhealthy"},
+		reasonCheck{h.FatalCount > 0, "fatal_count>0"},
+		reasonCheck{h.ObservedImage != s.Image, "observed_image_mismatch"},
+		reasonCheck{strings.TrimSpace(h.FlagReadback) == "", "flag_readback_missing"},
+		reasonCheck{h.TrueRowsDelta <= 0, "true_rows_delta<=0"},
+	)
+}
+
 func effectReasons(e EffectGate) []string {
-	var r []string
-	if !strings.HasPrefix(e.External, "acp-") || len(e.External) < 12 {
-		r = append(r, "external_not_acp_id")
-	}
-	if e.FirstFrameSec == nil {
-		r = append(r, "first_frame_missing")
-	} else if *e.FirstFrameSec <= 0 || *e.FirstFrameSec > MaxFirstFrameSec {
-		r = append(r, "first_frame_out_of_window")
-	}
-	if e.FramesDelta <= 0 {
-		r = append(r, "frames_delta<=0")
-	}
-	if !e.Gate0Pass {
-		r = append(r, "gate0_fail")
-	}
-	return r
+	frameBad := e.FirstFrameSec != nil && (*e.FirstFrameSec <= 0 || *e.FirstFrameSec > MaxFirstFrameSec)
+	return collect(
+		reasonCheck{!strings.HasPrefix(e.External, "acp-") || len(e.External) < 12, "external_not_acp_id"},
+		reasonCheck{e.FirstFrameSec == nil, "first_frame_missing"},
+		reasonCheck{frameBad, "first_frame_out_of_window"},
+		reasonCheck{e.FramesDelta <= 0, "frames_delta<=0"},
+		reasonCheck{!e.Gate0Pass, "gate0_fail"},
+	)
 }
 
 // DecideCanary is the gate-3 judge. Invalid spec is UNKNOWN with no
