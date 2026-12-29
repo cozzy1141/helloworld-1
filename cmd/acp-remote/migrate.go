@@ -43,7 +43,7 @@ import (
 	"github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/sessionclient"
 	"github.com/stickland1101/bridge/internal/sessionfile"
-	"github.com/stickland1101/bridge/internal/sessionlog"
+	sessionlog "github.com/stickland1101/bridge/internal/session"
 )
 
 // migrationConfig 是迁移的预算参数（env 可覆盖，便于灰度/回滚）。

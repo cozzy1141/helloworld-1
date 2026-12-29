@@ -96,8 +96,10 @@ def run(cmd, cwd=".", timeout=None, stage=None):
             "out": full[-200000:], "fail_lines": fl}
 
 def vet_findings(out):
-    return sorted({re.sub(r":\d+:\d+:", ":", l.strip()) for l in out.splitlines()
-                   if re.match(r"^\S+\.go:\d+:\d+:", l.strip())})
+    # go vet编译错行带"vet: "前缀(run52501232684红测假绿根因), 剥前缀再匹配
+    lines = [re.sub(r"^vet:\s*", "", l.strip()) for l in out.splitlines()]
+    return sorted({re.sub(r":\d+:\d+:", ":", l) for l in lines
+                   if re.match(r"^\S+\.go:\d+:\d+:", l)})
 
 def test_fails(out):
     return sorted({l.split()[1] for l in out.splitlines()
