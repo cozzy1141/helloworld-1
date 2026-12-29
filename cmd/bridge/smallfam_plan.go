@@ -47,81 +47,100 @@ func scanSmallfamPkgs(root string) ([]smallfam.Pkg, error) {
 		if !e.IsDir() {
 			continue
 		}
-		dir := filepath.Join(internal, e.Name())
-		files, err := os.ReadDir(dir)
+		pkg, seen, err := scanSmallfamDir(internal, e.Name())
 		if err != nil {
 			return nil, err
 		}
-		pkg := smallfam.Pkg{Path: "internal/" + e.Name(), Testdata: e.Name() == "testdata"}
-		seen := false
-		for _, f := range files {
-			name := f.Name()
-			if f.IsDir() || !strings.HasSuffix(name, ".go") ||
-				strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			seen = true
-			raw, err := os.ReadFile(filepath.Join(dir, name))
-			if err != nil {
-				return nil, err
-			}
-			if strings.Contains(string(raw), "go:embed") {
-				pkg.Embed = true
-			}
-			parsed, err := parser.ParseFile(token.NewFileSet(),
-				filepath.Join(dir, name), raw, parser.SkipObjectResolution)
-			if err != nil {
-				return nil, err
-			}
-			if parsed.Name.Name == "main" {
-				pkg.Main = true
-			}
-			for _, imp := range parsed.Imports {
-				p := strings.Trim(imp.Path.Value, `"`)
-				if rel, ok := strings.CutPrefix(p, bridgeModule+"/"); ok {
-					pkg.Imports = append(pkg.Imports, rel)
-				}
-			}
-			for _, decl := range parsed.Decls {
-				switch d := decl.(type) {
-				case *ast.FuncDecl:
-					if d.Recv == nil && d.Name.Name == "init" {
-						pkg.Init = true
-					}
-					if d.Recv == nil && ast.IsExported(d.Name.Name) {
-						pkg.Exports = append(pkg.Exports, d.Name.Name)
-					}
-				case *ast.GenDecl:
-					for _, spec := range d.Specs {
-						switch s := spec.(type) {
-						case *ast.TypeSpec:
-							if ast.IsExported(s.Name.Name) {
-								pkg.Exports = append(pkg.Exports, s.Name.Name)
-							}
-						case *ast.ValueSpec:
-							for _, n := range s.Names {
-								if ast.IsExported(n.Name) {
-									pkg.Exports = append(pkg.Exports, n.Name)
-								}
-							}
-						}
-					}
-				}
-			}
+		if seen {
+			pkgs = append(pkgs, pkg)
 		}
-		if !seen {
-			continue
-		}
-		slices.Sort(pkg.Exports)
-		pkg.Exports = slices.Compact(pkg.Exports)
-		slices.Sort(pkg.Imports)
-		pkg.Imports = slices.Compact(pkg.Imports)
-		pkgs = append(pkgs, pkg)
 	}
 	slices.SortFunc(pkgs, func(a, b smallfam.Pkg) int {
 		return strings.Compare(a.Path, b.Path)
 	})
 	return pkgs, nil
+}
+
+func scanSmallfamDir(internal, name string) (smallfam.Pkg, bool, error) {
+	dir := filepath.Join(internal, name)
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		return smallfam.Pkg{}, false, err
+	}
+	pkg := smallfam.Pkg{Path: "internal/" + name, Testdata: name == "testdata"}
+	seen := false
+	for _, f := range files {
+		if f.IsDir() || !strings.HasSuffix(f.Name(), ".go") ||
+			strings.HasSuffix(f.Name(), "_test.go") {
+			continue
+		}
+		seen = true
+		if err := scanSmallfamFile(&pkg, filepath.Join(dir, f.Name())); err != nil {
+			return pkg, seen, err
+		}
+	}
+	pkg.Exports = sortedCompact(pkg.Exports)
+	pkg.Imports = sortedCompact(pkg.Imports)
+	return pkg, seen, nil
+}
+
+func sortedCompact(in []string) []string {
+	slices.Sort(in)
+	return slices.Compact(in)
+}
+
+func scanSmallfamFile(pkg *smallfam.Pkg, path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(string(raw), "go:embed") {
+		pkg.Embed = true
+	}
+	parsed, err := parser.ParseFile(token.NewFileSet(), path, raw,
+		parser.SkipObjectResolution)
+	if err != nil {
+		return err
+	}
+	if parsed.Name.Name == "main" {
+		pkg.Main = true
+	}
+	for _, imp := range parsed.Imports {
+		p := strings.Trim(imp.Path.Value, `"`)
+		if rel, ok := strings.CutPrefix(p, bridgeModule+"/"); ok {
+			pkg.Imports = append(pkg.Imports, rel)
+		}
+	}
+	for _, decl := range parsed.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Recv != nil {
+				continue
+			}
+			if d.Name.Name == "init" {
+				pkg.Init = true
+			}
+			if ast.IsExported(d.Name.Name) {
+				pkg.Exports = append(pkg.Exports, d.Name.Name)
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					if ast.IsExported(s.Name.Name) {
+						pkg.Exports = append(pkg.Exports, s.Name.Name)
+					}
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						if ast.IsExported(n.Name) {
+							pkg.Exports = append(pkg.Exports, n.Name)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func cmdSmallfamPlan(args []string) {
