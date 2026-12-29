@@ -68,6 +68,12 @@ func isForbidden(host string) bool {
 	return false
 }
 
+// allowedOrigin: target itself, or loopback when cloudflared runs on the
+// new server and ingress points at a local service (server id still binds).
+func allowedOrigin(host string) bool {
+	return host == TargetIP || host == "localhost" || host == "127.0.0.1"
+}
+
 func checkSnapshot(s Snapshot, expectedServerID string, fail func(string)) {
 	d := s.Domain
 	answers := make([]string, 0, len(s.DNSAnswers))
@@ -93,7 +99,7 @@ func checkSnapshot(s Snapshot, expectedServerID string, fail func(string)) {
 		fail("unknown:origin:" + d)
 	case isForbidden(host):
 		fail("forbidden_origin:" + d)
-	case host != TargetIP && host != "localhost" && host != "127.0.0.1":
+	case !allowedOrigin(host):
 		fail("origin_not_target:" + d)
 	}
 	switch {
@@ -128,7 +134,7 @@ func indexSnapshots(snaps []Snapshot, fail func(string)) map[string]Snapshot {
 			fail("unknown:domain")
 		case !known[s.Domain]:
 			fail("extra_domain:" + s.Domain)
-		case func() bool { _, dup := out[s.Domain]; return dup }():
+		case out[s.Domain].Domain != "":
 			fail("duplicate_domain:" + s.Domain)
 		default:
 			out[s.Domain] = s
