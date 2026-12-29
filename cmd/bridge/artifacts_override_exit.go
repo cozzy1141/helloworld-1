@@ -17,7 +17,7 @@ import (
 // apply=true 且判定 ready 时才备份删除 override 并跑 ensureVerify，
 // 验证失败由 RemoveOverrideIfReady 回滚。keep/unknown 一律不动。
 func runArtifactOverrideExit(path, sourceSHA string, apply bool, ensureVerify func() error) (artifact.OverrideExitVerdict, error) {
-	embedded, err := artifact.Default()
+	embedded, err := artifact.DefaultAgents()
 	if err != nil {
 		return unknownOverrideExitVerdict("load embedded manifest: " + err.Error()), err
 	}
@@ -89,9 +89,10 @@ func formatOverrideExitVerdict(v artifact.OverrideExitVerdict, apply, jsonOut bo
 }
 
 // verifyEmbeddedOverrideArtifact 是 apply 后的 ensureVerify：重载 embedded
-// 清单并核 pi-acp-pkg spec 存在且带 sha，证明删 override 后仍有清单可用。
+// agents 清单（pi-acp-pkg 在 agents.json，colab.json 无此 spec）并核
+// pi-acp-pkg spec 存在且带 sha，证明删 override 后仍有清单可用。
 func verifyEmbeddedOverrideArtifact() error {
-	embedded, err := artifact.Default()
+	embedded, err := artifact.DefaultAgents()
 	if err != nil {
 		return err
 	}

@@ -22,7 +22,7 @@ import (
 
 func writeOverrideExitFixture(t *testing.T) (path, embeddedSHA, oldSHA string) {
 	t.Helper()
-	emb, err := artifact.Default()
+	emb, err := artifact.DefaultAgents()
 	if err != nil {
 		t.Fatalf("embedded manifest: %v", err)
 	}
