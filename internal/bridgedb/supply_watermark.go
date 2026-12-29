@@ -138,6 +138,9 @@ type PoolSignal struct {
 	CooldownUntilMax int64  `json:"cooldown_until_max,omitempty"`
 	SuccessorState   string `json:"successor_state,omitempty"`
 	SuccessorKnown   bool   `json:"successor_known,omitempty"`
+	// Accounts is the truthsource projection (vault credential count).
+	// Nil means UNKNOWN: stored as SQL NULL, never rendered as zero.
+	Accounts *int `json:"accounts,omitempty"`
 }
 
 // SupplyWatermarkInput is the typed collect -> owner payload. Relay/provider
@@ -176,6 +179,8 @@ type SupplyPoolSummary struct {
 	ActiveMinusAgents int    `json:"active_minus_agents"`
 	CooldownUntilMax  int64  `json:"cooldown_until_max"`
 	SuccessorState    string `json:"successor_state,omitempty"`
+	Accounts          *int   `json:"accounts,omitempty"`
+	AccountsStatus    string `json:"accounts_status"`
 	ObservedAtMS      int64  `json:"observed_at_ms"`
 }
 
@@ -597,20 +602,20 @@ func (s *Store) RecordSupplyWatermark(ctx context.Context, in SupplyWatermarkInp
 			activeN := active[pool]
 			if _, err := tx.ExecContext(ctx, `INSERT INTO pool_watermark
 				(observed_at_ms,pool,relay_agents,relay_observed,provider_active,provider_observed,
-				 active_minus_agents,cooldown_until_max,successor_state,telemetry_bytes,
+				 active_minus_agents,cooldown_until_max,successor_state,accounts,telemetry_bytes,
 				 telemetry_observed,df_free_bytes,df_observed)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 				ON CONFLICT(pool,observed_at_ms) DO UPDATE SET
 				 relay_agents=excluded.relay_agents, relay_observed=excluded.relay_observed,
 				 provider_active=excluded.provider_active, provider_observed=excluded.provider_observed,
 				 active_minus_agents=excluded.active_minus_agents,
 				 cooldown_until_max=excluded.cooldown_until_max,
-				 successor_state=excluded.successor_state,
+				 successor_state=excluded.successor_state, accounts=excluded.accounts,
 				 telemetry_bytes=excluded.telemetry_bytes,
 				 telemetry_observed=excluded.telemetry_observed,
 				 df_free_bytes=excluded.df_free_bytes, df_observed=excluded.df_observed`,
 				nowMS, pool, relayN, boolInt(poolRelayObserved), activeN, boolInt(providerObserved[pool]),
-				activeN-relayN, sig.CooldownUntilMax, successor, in.TelemetryBytes,
+				activeN-relayN, sig.CooldownUntilMax, successor, sig.Accounts, in.TelemetryBytes,
 				boolInt(in.TelemetryObserved), in.DFFreeBytes, boolInt(in.DFObserved)); err != nil {
 				return fmt.Errorf("bridgedb: supply watermark insert %s: %w", pool, err)
 			}
@@ -1133,7 +1138,7 @@ func (s *Store) SupplySummary(ctx context.Context) (SupplySummary, error) {
 	}
 	var out SupplySummary
 	rows, err := s.db.QueryContext(ctx, `SELECT observed_at_ms,pool,relay_agents,relay_observed,
-		provider_active,provider_observed,active_minus_agents,cooldown_until_max,successor_state
+		provider_active,provider_observed,active_minus_agents,cooldown_until_max,successor_state,accounts
 		FROM pool_watermark WHERE observed_at_ms=(SELECT MAX(observed_at_ms) FROM pool_watermark)
 		ORDER BY pool`)
 	if err != nil {
@@ -1143,9 +1148,10 @@ func (s *Store) SupplySummary(ctx context.Context) (SupplySummary, error) {
 		var p SupplyPoolSummary
 		var relayObs, providerObs int
 		var successor sql.NullString
+		var accounts sql.NullInt64
 		if err := rows.Scan(&p.ObservedAtMS, &p.Pool, &p.RelayAgents, &relayObs,
 			&p.ProviderActive, &providerObs, &p.ActiveMinusAgents,
-			&p.CooldownUntilMax, &successor); err != nil {
+			&p.CooldownUntilMax, &successor, &accounts); err != nil {
 			rows.Close()
 			return SupplySummary{}, err
 		}
@@ -1153,6 +1159,12 @@ func (s *Store) SupplySummary(ctx context.Context) (SupplySummary, error) {
 		p.ProviderObserved = providerObs != 0
 		if successor.Valid {
 			p.SuccessorState = successor.String
+		}
+		p.AccountsStatus = "UNKNOWN"
+		if accounts.Valid {
+			n := int(accounts.Int64)
+			p.Accounts = &n
+			p.AccountsStatus = "ok"
 		}
 		if p.ObservedAtMS > out.ObservedAtMS {
 			out.ObservedAtMS = p.ObservedAtMS
