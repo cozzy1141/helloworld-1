@@ -12,3 +12,13 @@ d.publish({"id":2,"topic":"task.done","prio":"P2"})
 d.publish({"id":3,"topic":"other.x","prio":"P0"})
 assert got==[1], got
 assert batched==[1,2], batched  # batch flush at 2, other.x filtered level1
+
+# S4 wiring: CLI caller smoke (red until __main__/run_cli lands)
+import io, json as _json
+from event_dispatch import run_cli
+_out=io.StringIO()
+_rc=run_cli(_json.dumps([{"id":1,"topic":"task.done","prio":"P0"},{"id":2,"topic":"task.done","prio":"P2"},{"id":3,"topic":"other.x","prio":"P0"}]), _out)
+assert _rc==0, _rc
+_line=_out.getvalue().strip()
+assert _line.startswith("event_dispatch delivered="), _line
+assert _json.loads(_line.split("=",1)[1])==[1,1,2], _line  # direct 1 + batch flush [1,2]
