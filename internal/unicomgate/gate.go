@@ -19,35 +19,22 @@ type Verdict struct {
 
 func JudgeUnicomEnable(p Probe) Verdict {
 	var b []string
-	switch strings.TrimSpace(p.OS) {
-	case "windows":
-	case "":
-		b = append(b, "os_unknown")
-	default:
-		b = append(b, "os_not_windows")
-	}
-	if p.Arch != "amd64" && p.Arch != "arm64" { b = append(b, "arch_unknown") }
-	switch strings.TrimSpace(p.Env) {
-	case "native":
-	case "":
-		b = append(b, "env_unknown")
-	default:
-		b = append(b, "env_not_native")
-	}
-	if !p.ShellOK { b = append(b, "shell_not_ok") }
-	if !p.PathsOK { b = append(b, "paths_not_ok") }
-	if !p.ProcessOK { b = append(b, "process_not_ok") }
-	if !p.ServiceOK { b = append(b, "service_not_ok") }
-	if !p.WhitelistOK { b = append(b, "whitelist_not_ok") }
-	if !p.CanaryOK { b = append(b, "canary_not_ok") }
-	if strings.TrimSpace(p.Owner) == "" { b = append(b, "owner_missing") }
-	if strings.TrimSpace(p.Handle) == "" { b = append(b, "handle_missing") }
-	if p.NowUnix == 0 { b = append(b, "now_missing") }
-	if p.DeadlineUnix == 0 {
-		b = append(b, "deadline_missing")
-	} else if p.NowUnix != 0 && p.DeadlineUnix <= p.NowUnix {
-		b = append(b, "deadline_expired")
-	}
+	add := func(cond bool, name string) { if cond { b = append(b, name) } }
+	add(strings.TrimSpace(p.OS) == "", "os_unknown")
+	add(strings.TrimSpace(p.OS) != "" && p.OS != "windows", "os_not_windows")
+	add(p.Arch != "amd64" && p.Arch != "arm64", "arch_unknown")
+	add(strings.TrimSpace(p.Env) == "", "env_unknown")
+	add(strings.TrimSpace(p.Env) != "" && p.Env != "native", "env_not_native")
+	for _, c := range []struct{ok bool; name string}{
+		{p.ShellOK, "shell_not_ok"}, {p.PathsOK, "paths_not_ok"},
+		{p.ProcessOK, "process_not_ok"}, {p.ServiceOK, "service_not_ok"},
+		{p.WhitelistOK, "whitelist_not_ok"}, {p.CanaryOK, "canary_not_ok"},
+	} { add(!c.ok, c.name) }
+	add(strings.TrimSpace(p.Owner) == "", "owner_missing")
+	add(strings.TrimSpace(p.Handle) == "", "handle_missing")
+	add(p.NowUnix == 0, "now_missing")
+	add(p.DeadlineUnix == 0, "deadline_missing")
+	add(p.DeadlineUnix != 0 && p.NowUnix != 0 && p.DeadlineUnix <= p.NowUnix, "deadline_expired")
 	return Verdict{OK: len(b) == 0, Blockers: b}
 }
 
