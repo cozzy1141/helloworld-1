@@ -165,24 +165,21 @@ def _skip_cover_cmd(script, enforce):
 
 def skip_cover_probe(out):
     """Structured true-row probe from skip_cover JSON; unparseable=UNKNOWN, never 0."""
-    data = None
-    for line in reversed((out or "").splitlines()):
-        try:
-            v = json.loads(line)
-        except Exception:
-            continue
-        if isinstance(v, dict) and "verdict" in v:
-            data = v; break
+    data = next((v for line in reversed((out or "").splitlines())
+                 for v in [ _try_json(line) ] if isinstance(v, dict) and "verdict" in v), None)
     if data is None:
         return {"verdict": "UNKNOWN", "mode": None, "skips": None, "coverage": "UNKNOWN",
                 "violations_n": None, "warnings_n": None,
                 "keyword": "skip_cover_probe verdict=UNKNOWN"}
-    verdict = data.get("verdict") or "UNKNOWN"
+    verdict, cov = data.get("verdict") or "UNKNOWN", data.get("coverage") or "UNKNOWN"
     return {"verdict": verdict, "mode": data.get("mode"), "skips": data.get("skips"),
-            "coverage": data.get("coverage") or "UNKNOWN",
-            "violations_n": len(data.get("violations") or []),
+            "coverage": cov, "violations_n": len(data.get("violations") or []),
             "warnings_n": len(data.get("warnings") or []),
-            "keyword": f"skip_cover_probe verdict={verdict} skips={data.get('skips')} coverage={data.get('coverage') or 'UNKNOWN'}"}
+            "keyword": f"skip_cover_probe verdict={verdict} skips={data.get('skips')} coverage={cov}"}
+
+def _try_json(line):
+    try: return json.loads(line)
+    except Exception: return None
 
 def skip_cover_gate(base):
     """tdd-rigor-3 caller: skip budget+diff cover on candidate diff. Shadow default; SKIP_COVER_ENFORCE=1 blocks."""
