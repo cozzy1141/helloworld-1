@@ -17,14 +17,24 @@ func spawnProbeReport() string {
 	if err != nil {
 		return "spawn-probe override_exit=unknown keep=unknown unknown=unknown ensure=embedded_spec_missing can_delete=false"
 	}
+	ready, keep, unknown := spawnProbeStates(embedded)
+	ensure := "embedded_spec_ok"
+	if err := verifyEmbeddedOverrideArtifact(); err != nil {
+		ensure = "embedded_spec_missing"
+	}
+	return fmt.Sprintf("spawn-probe override_exit=%s keep=%s unknown=%s ensure=%s can_delete=%v",
+		ready.State, keep.State, unknown.State, ensure, ready.CanDelete)
+}
+
+func spawnProbeStates(embedded *artifact.Manifest) (ready, keep, unknown artifact.OverrideExitVerdict) {
 	var embSHA string
+	override := *embedded
+	override.Artifacts = append([]artifact.Spec(nil), embedded.Artifacts...)
 	for _, s := range embedded.Artifacts {
 		if s.Name == artifact.OverrideArtifactName {
 			embSHA = s.SHA256
 		}
 	}
-	override := *embedded
-	override.Artifacts = append([]artifact.Spec(nil), embedded.Artifacts...)
 	oldSHA := strings.Repeat("0", 64)
 	if oldSHA == embSHA {
 		oldSHA = strings.Repeat("1", 64)
@@ -34,13 +44,7 @@ func spawnProbeReport() string {
 			override.Artifacts[i].SHA256 = oldSHA
 		}
 	}
-	ready := artifact.JudgeOverrideExit(embedded, &override, embSHA)
-	keep := artifact.JudgeOverrideExit(embedded, &override, oldSHA)
-	unknown := artifact.JudgeOverrideExit(embedded, &override, "invalid")
-	ensure := "embedded_spec_ok"
-	if err := verifyEmbeddedOverrideArtifact(); err != nil {
-		ensure = "embedded_spec_missing"
-	}
-	return fmt.Sprintf("spawn-probe override_exit=%s keep=%s unknown=%s ensure=%s can_delete=%v",
-		ready.State, keep.State, unknown.State, ensure, ready.CanDelete)
+	return artifact.JudgeOverrideExit(embedded, &override, embSHA),
+		artifact.JudgeOverrideExit(embedded, &override, oldSHA),
+		artifact.JudgeOverrideExit(embedded, &override, "invalid")
 }
