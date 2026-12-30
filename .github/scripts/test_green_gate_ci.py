@@ -105,6 +105,20 @@ class ChangedPyTests(unittest.TestCase):
                 [".github/scripts/test_green_gate_ci.py"])
         finally:
             gg.run=orig
+
+class BaseDiff(unittest.TestCase):
+    def test_base_run_reachable(self):
+        # run52806614640: base差分块在return后不可达, flake恒new_fail
+        src=Path(__file__).with_name("green_gate_ci.py").read_text()
+        self.assertNotIn("return 1\n        with ThreadPoolExecutor",src)
+        self.assertIn("base_vet, base_test =",src)
+
+class SerialTestStage(unittest.TestCase):
+    def test_cand_test_not_parallel_with_vet_property(self):
+        # acp-remote timing测在vet+test+property三路并行负载下flake
+        src=Path(__file__).with_name("green_gate_ci.py").read_text()
+        self.assertNotIn('"cand_test": ("go test ./..."',src)
+        self.assertIn('cand_test = run("go test ./..."',src)
 if __name__ == "__main__":
     unittest.main()
 
