@@ -45,28 +45,9 @@ func ndjsonFrames(t *testing.T, raw string) []map[string]any {
 	return out
 }
 
-// waitCompleteFrame 等输出缓冲里出现以 '\n' 结尾的完整帧并返回快照。
-// writeUpstream 在锁内一次性写入「整帧+\n」（见 deferred.go），故尾随换行
-// 即整帧已落盘的确定信号；超时则返回当时快照，由调用方断言打出全量输出
-// （失败可观测）。不用固定 sleep 赌帧已写完——那是时序 flake 的来源。
-func waitCompleteFrame(t *testing.T, s *streamSink, timeout time.Duration) string {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for {
-		raw := s.String()
-		if strings.HasSuffix(raw, "\n") {
-			return raw
-		}
-		if time.Now().After(deadline) {
-			return raw
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 // waitForRespFrame 轮询输出直到出现 id 匹配的完整应答帧 (事件等待,
 // 不赌固定 sleep/任意换行结尾: 终局 notice 帧也以换行结尾且含
-// sessionId 子串, 旧 waitCompleteFrame 会把 notice 当应答快照)。
+// sessionId 子串, 任意换行结尾会把 notice 当应答快照)。
 func waitForRespFrame(t *testing.T, s *streamSink, id float64, timeout time.Duration) string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
