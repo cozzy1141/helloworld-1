@@ -49,3 +49,29 @@ func TestRecordLaneQueueBackpressureSkipsMissing(t *testing.T) {
 		t.Fatalf("clamped sample = %+v", got)
 	}
 }
+
+func TestRecordLaneQueueBackpressureBoundaries(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bp.db")
+	now := time.UnixMilli(1_700_000_000_000)
+	// Fallback path: BridgeDBPath used when BackpressureDBPath empty.
+	c := &Collector{cfg: Config{BridgeDBPath: path}}
+	// Oldest exactly now: age 0 boundary.
+	c.recordLaneQueueBackpressure(&lanequeue.View{Stats: lanequeue.Stats{
+		Queued: 2, OldestQueuedMS: now.UnixMilli(),
+	}}, now)
+	got := readBackpressure(path)
+	if len(got) != 1 || got[0].OldestAgeMS != 0 || got[0].Queued != 2 {
+		t.Fatalf("boundary sample = %+v", got)
+	}
+	// No oldest (0): age stays 0.
+	c.recordLaneQueueBackpressure(&lanequeue.View{Stats: lanequeue.Stats{Queued: 1}}, now)
+	got = readBackpressure(path)
+	if len(got) != 1 || got[0].OldestAgeMS != 0 {
+		t.Fatalf("no-oldest sample = %+v", got)
+	}
+	// Nil collector: no panic, no write.
+	var nilC *Collector
+	nilC.recordLaneQueueBackpressure(&lanequeue.View{}, now)
+	// No write path configured: silent.
+	(&Collector{}).recordLaneQueueBackpressure(&lanequeue.View{Stats: lanequeue.Stats{Queued: 9}}, now)
+}
