@@ -105,6 +105,13 @@ class ChangedPyTests(unittest.TestCase):
                 [".github/scripts/test_green_gate_ci.py"])
         finally:
             gg.run=orig
+
+class BaseDiff(unittest.TestCase):
+    def test_base_run_reachable(self):
+        # run52806614640: base差分块在return后不可达, flake恒new_fail
+        src=Path(__file__).with_name("green_gate_ci.py").read_text()
+        self.assertNotIn("return 1\n        with ThreadPoolExecutor",src)
+        self.assertIn("base_vet, base_test = fv.result(), ft.result()",src)
 if __name__ == "__main__":
     unittest.main()
 
