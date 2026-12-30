@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/executor"
+	"github.com/stickland1101/bridge/internal/fsutil"
 )
 
 const (
@@ -415,27 +416,12 @@ func (s *Store) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	dir := filepath.Dir(s.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	f := storeFile{Codes: make([]Code, 0, len(s.codes))}
 	for _, c := range s.codes {
 		f.Codes = append(f.Codes, c)
 	}
 	sort.Slice(f.Codes, func(i, j int) bool { return f.Codes[i].CreatedAt < f.Codes[j].CreatedAt })
-	raw, err := json.MarshalIndent(f, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, s.path)
+	return fsutil.WriteJSONAtomic(s.path, f, 0o600)
 }
 
 // FileMode 供测试断言磁盘权限。
