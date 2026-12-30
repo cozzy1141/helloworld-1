@@ -11,8 +11,14 @@ import (
 
 // unicomEnableVerdict is the production caller for the unicom enable gate;
 // audit line carries the true-row keyword unicom_enable_ok.
+func unicomGateJudge(p unicomgate.Probe) (string, bool) {
+	v := unicomgate.JudgeUnicomEnable(p)
+	return unicomgate.AuditLine(v), v.OK
+}
+
 func unicomEnableVerdict(p unicomgate.Probe) string {
-	return unicomgate.AuditLine(unicomgate.JudgeUnicomEnable(p))
+	line, _ := unicomGateJudge(p)
+	return line
 }
 
 type unicomGateInput struct {
@@ -67,9 +73,9 @@ func runUnicomGate(args []string, out io.Writer) int {
 		fmt.Fprintln(os.Stderr, "usage: bridge unicom-gate [--input FILE]")
 		return 2
 	}
-	line := unicomEnableVerdict(probe)
+	line, ok := unicomGateJudge(probe)
 	fmt.Fprintln(out, line)
-	if line == "unicom_enable_ok=true" {
+	if ok {
 		return 0
 	}
 	return 1
