@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stickland1101/bridge/internal/bridgedb"
+	"github.com/stickland1101/bridge/internal/lanequeue"
 )
 
 // recordQueueBackpressure 是 trunk-gate-12 的生产写入者:每轮 Refresh 把
@@ -29,18 +30,56 @@ func (c *Collector) recordQueueBackpressure(q QueueState, now time.Time) {
 	if c == nil || !q.Available {
 		return
 	}
+	var oldestMS int64
+	for _, item := range q.Queued {
+		if ms := item.ElapsedS * 1000; ms > oldestMS {
+			oldestMS = ms
+		}
+	}
+	c.writeBackpressureSample(bridgedb.BackpressureSample{
+		ObservedAtMS: now.UnixMilli(),
+		Subject:      "heavy-queue",
+		Queued:       int64(q.QueuedN),
+		Running:      int64(q.RunningN),
+		OldestAgeMS:  oldestMS,
+		Snoozed:      0,
+	})
+}
+
+// recordLaneQueueBackpressure feeds the same sample table from the real
+// lane dispatch queue (trunk-gate-12 successor): heavy-queue/memmon is not
+// deployed on the new server, but lanequeue Stats are observed every
+// Refresh. Missing view => no write (UNKNOWN, never fake zero). Running =
+// granted+dispatched; OldestAgeMS derives from OldestQueuedMS (enqueue
+// timestamp), clamped at 0. Snoozed stays 0: lanequeue has no per-ticket
+// snooze state.
+func (c *Collector) recordLaneQueueBackpressure(v *lanequeue.View, now time.Time) {
+	if c == nil || v == nil || v.Missing {
+		return
+	}
+	var oldestMS int64
+	if v.Stats.OldestQueuedMS > 0 {
+		if age := now.UnixMilli() - v.Stats.OldestQueuedMS; age > 0 {
+			oldestMS = age
+		}
+	}
+	c.writeBackpressureSample(bridgedb.BackpressureSample{
+		ObservedAtMS: now.UnixMilli(),
+		Subject:      "lane-queue",
+		Queued:       int64(v.Stats.Queued),
+		Running:      int64(v.Stats.Granted + v.Stats.Dispatched),
+		OldestAgeMS:  oldestMS,
+		Snoozed:      0,
+	})
+}
+
+func (c *Collector) writeBackpressureSample(sample bridgedb.BackpressureSample) {
 	path := strings.TrimSpace(c.cfg.BackpressureDBPath)
 	if path == "" {
 		path = strings.TrimSpace(c.cfg.BridgeDBPath)
 	}
 	if path == "" {
 		return
-	}
-	var oldestMS int64
-	for _, item := range q.Queued {
-		if ms := item.ElapsedS * 1000; ms > oldestMS {
-			oldestMS = ms
-		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -52,12 +91,5 @@ func (c *Collector) recordQueueBackpressure(q QueueState, now time.Time) {
 		return
 	}
 	defer st.Close()
-	_ = st.RecordBackpressure(ctx, bridgedb.BackpressureSample{
-		ObservedAtMS: now.UnixMilli(),
-		Subject:      "heavy-queue",
-		Queued:       int64(q.QueuedN),
-		Running:      int64(q.RunningN),
-		OldestAgeMS:  oldestMS,
-		Snoozed:      0,
-	})
+	_ = st.RecordBackpressure(ctx, sample)
 }
