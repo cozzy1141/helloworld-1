@@ -251,11 +251,6 @@ func TaskStateFromLane(laneState string) string {
 	}
 }
 
-const taskSelectCols = `task_id, trace_id, source, lane_id, session_id, instance_id, state,
-claim_token_hash, claim_owner, claim_expires_at, epoch, sla_deadline_at,
-executor_role, executor_demoted_to, title, repo, branch, marker, head_sha,
-started_at, ended_at, updated_at, created_at, exit_code, error, prompt_ref, prompt_sha256, metadata_json, gate_executor_capability, parent_task_id`
-
 const taskSelectExpr = `COALESCE(task_id,''), COALESCE(trace_id,''), COALESCE(source,''), COALESCE(lane_id,''),
 COALESCE(session_id,''), COALESCE(instance_id,''), COALESCE(state,''),
 COALESCE(claim_token_hash,''), COALESCE(claim_owner,''), COALESCE(claim_expires_at,0), COALESCE(epoch,0), COALESCE(sla_deadline_at,0),
