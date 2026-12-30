@@ -151,7 +151,9 @@ def mutation_status(rc):
 
 def changed_py_tests(base):
     r = run(f"git diff --name-only {base}...HEAD -- ':(glob)**/test_*.py' ':(glob)**/*_test.py'")
-    return [f for f in r["out"].splitlines() if f.endswith(".py")]
+    # diff含已删文件(run52799933838 scripts/trunk五测rc2): 只跑仍存在者
+    return [f for f in r["out"].splitlines()
+            if f.endswith(".py") and Path(f).exists()]
 
 def _gate(status, r):
     return {"status": status, "rc": r["rc"], "out": r["out"][-2000:]}
