@@ -20,6 +20,12 @@ func cmdCanaryResult(args []string) {
 	os.Exit(runCanaryResult(args, os.Stdout))
 }
 
+// canaryReject is the single rejection path: keyword line + rc 2.
+func canaryReject(stdout io.Writer, err error) int {
+	fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
+	return 2
+}
+
 func runCanaryResult(args []string, stdout io.Writer) int {
 	fs := flag.NewFlagSet("canary-result", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -30,37 +36,30 @@ func runCanaryResult(args []string, stdout io.Writer) int {
 	external := fs.String("external", "", "acp external id")
 	out := fs.String("out", "", "result JSON output path (optional)")
 	if err := fs.Parse(args); err != nil {
-		fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
-		return 2
+		return canaryReject(stdout, err)
 	}
 	if *beforePath == "" || *transcript == "" || *relayStatus == "" || *external == "" {
-		fmt.Fprintln(stdout, `canary_result ok=false error="missing -before/-transcript/-relay-status/-external"`)
-		return 2
+		return canaryReject(stdout, fmt.Errorf("missing -before/-transcript/-relay-status/-external"))
 	}
 	raw, err := os.ReadFile(*beforePath)
 	if err != nil {
-		fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
-		return 2
+		return canaryReject(stdout, err)
 	}
 	var before canaryresult.Before
 	if err := json.Unmarshal(raw, &before); err != nil {
-		fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
-		return 2
+		return canaryReject(stdout, err)
 	}
 	res, err := canaryresult.Finalize(before, *transcript, *relayStatus, *group, *external)
 	if err != nil {
-		fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
-		return 2
+		return canaryReject(stdout, err)
 	}
 	if *out != "" {
 		data, err := json.MarshalIndent(res, "", " ")
-		if err != nil {
-			fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
-			return 2
+		if err == nil {
+			err = os.WriteFile(*out, append(data, '\n'), 0o644)
 		}
-		if err := os.WriteFile(*out, append(data, '\n'), 0o644); err != nil {
-			fmt.Fprintf(stdout, "canary_result ok=false error=%q\n", err.Error())
-			return 2
+		if err != nil {
+			return canaryReject(stdout, err)
 		}
 	}
 	ff := "UNKNOWN"
