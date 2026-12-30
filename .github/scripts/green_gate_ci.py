@@ -93,7 +93,8 @@ def run(cmd, cwd=".", timeout=None, stage=None):
     fl = [l.strip() for l in full.splitlines() if l.strip().startswith("--- FAIL")][:40]
     if fl: print(f"[green-gate] stage={stage} fail_lines={fl} fail_context={fail_context(full)}", flush=True)
     return {"cmd": cmd, "rc": rc, "dur_s": round(time.time()-t0, 2),
-            "out": full[-200000:], "fail_lines": fl}
+            "out": full[-200000:], "fail_lines": fl,
+            "fail_context": fail_context(full)}
 
 def vet_findings(out):
     # go vet编译错行带"vet: "前缀(run52501232684红测假绿根因), 剥前缀再匹配
@@ -119,7 +120,7 @@ def fail_context(out):
     for i, l in enumerate(lines):
         if not l.strip().startswith("--- FAIL"):
             continue
-        for prev in lines[max(0, i - 6):i]:
+        for prev in lines[max(0, i - 300):i]:
             ps = prev.strip()
             if "_test.go:" in ps and ps not in ctx:
                 ctx.append(ps[:500])
@@ -299,7 +300,7 @@ def main_inner():
                          "cand_n": len(vet_findings(cand_vet["out"])), "new": vet_new},
            "test_delta": {"base_fail": test_fails(base_test["out"]),
                           "cand_fail": test_fails(cand_test["out"]), "new_fail": test_new,
-                          "fail_context": fail_context(cand_test["out"])},
+                          "fail_context": cand_test.get("fail_context") or fail_context(cand_test["out"])},
            "property": {"status": prop_status, "rc": prop["rc"]},
            "mutation": mut, "python_tests": py, "skip_cover": sc,
            "trunk_gate_11": td, "wiring": _wiring(),
