@@ -120,7 +120,7 @@ def fail_context(out):
     for i, l in enumerate(lines):
         if not l.strip().startswith("--- FAIL"):
             continue
-        for prev in lines[max(0, i - 300):i]:
+        for prev in lines[i + 1:i + 40]:  # go test断言行在--- FAIL之后
             ps = prev.strip()
             if "_test.go:" in ps and ps not in ctx:
                 ctx.append(ps[:500])
