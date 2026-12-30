@@ -118,6 +118,8 @@ func main() {
 		cmdFlagAudit(os.Args[2:])
 	case "smallfam-plan":
 		cmdSmallfamPlan(os.Args[2:])
+	case "canary-result":
+		cmdCanaryResult(os.Args[2:])
 	case "tasks":
 		cmdTasks(os.Args[2:])
 	case "task":
@@ -132,6 +134,8 @@ func main() {
 		cmdSandboxgate(os.Args[2:])
 	case "ssh-window":
 		cmdSSHWindow(os.Args[2:])
+	case "windows441d":
+		cmdWindows441d(os.Args[2:])
 	case "queue":
 		cmdQueue(os.Args[2:])
 	case "laneq":

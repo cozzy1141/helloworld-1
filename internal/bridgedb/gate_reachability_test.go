@@ -22,11 +22,11 @@ func TestGateReachabilityUnreachableToException(t *testing.T) {
 			t.Fatalf("create %s: %v", id, err)
 		}
 	}
-	mk("gate-dead", "nonexistent-cap")
+	mk("gate-dead", "colab")
 	mk("gate-empty", "")
-	mk("gate-live", "ssh")
+	mk("gate-live", "actions")
 
-	res, err := st.ApplyGateReachability(ctx, map[string]bool{"ssh": true})
+	res, err := st.ApplyGateReachability(ctx, map[string]bool{"actions": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestGateReachabilityUnreachableToException(t *testing.T) {
 		}
 	}
 	// rerun dedup: no new exception/decision
-	res2, err := st.ApplyGateReachability(ctx, map[string]bool{"ssh": true})
+	res2, err := st.ApplyGateReachability(ctx, map[string]bool{"actions": true})
 	if err != nil || res2.Exceptioned != 0 || len(res2.DecisionTaskIDs) != 0 {
 		t.Fatalf("rerun res=%+v err=%v want zero", res2, err)
 	}
