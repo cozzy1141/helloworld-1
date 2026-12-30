@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/flakyledger"
@@ -17,15 +18,24 @@ func flakyProbeReport() string {
 		"registered": {Name: "registered", ExpiresAt: now.Add(24 * time.Hour)},
 		"expired":    {Name: "expired", ExpiresAt: now.Add(-time.Hour)},
 	}}
-	word := func(ok bool) string {
-		if ok {
-			return "pass"
-		}
-		return "red"
+	cases := []struct {
+		label              string
+		name               string
+		firstPass, retryOK bool
+	}{
+		{"registered_retry", "registered", false, true},
+		{"unregistered_retry", "unregistered", false, true},
+		{"expired_retry", "expired", false, true},
+		{"first_pass", "unregistered", true, false},
 	}
-	return fmt.Sprintf("flaky-probe registered_retry=%s unregistered_retry=%s expired_retry=%s first_pass=%s ledger=flakyledger",
-		word(led.Verdict("registered", false, true, now)),
-		word(led.Verdict("unregistered", false, true, now)),
-		word(led.Verdict("expired", false, true, now)),
-		word(led.Verdict("unregistered", true, false, now)))
+	parts := make([]string, 0, len(cases)+2)
+	parts = append(parts, "flaky-probe")
+	for _, c := range cases {
+		word := "red"
+		if led.Verdict(c.name, c.firstPass, c.retryOK, now) {
+			word = "pass"
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", c.label, word))
+	}
+	return strings.Join(append(parts, "ledger=flakyledger"), " ")
 }
