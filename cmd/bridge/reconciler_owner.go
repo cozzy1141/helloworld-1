@@ -320,33 +320,7 @@ func runReconcilerOwnerTick(ctx context.Context, f reconcilerOwnerFlags) (ownerT
 	sum.TickID = dec.TickID
 	sum.Desired = dec.Desired
 	sum.Clamped = dec.Clamped
-	// plan-67a69318: blocked tasks whose gate capability is empty or not
-	// reachable must not sit silently. Default reachable set is the
-	// declared capability vocabulary (only empty-capability blocked tasks
-	// exception; no mass mis-kill without a liveness signal).
-	// BRIDGE_GATE_REACHABLE_CAPS=actions,colab narrows it explicitly,
-	// =none declares nothing reachable.
-	reachable := map[string]bool{}
-	if raw, ok := os.LookupEnv("BRIDGE_GATE_REACHABLE_CAPS"); ok {
-		for _, c := range strings.Split(raw, ",") {
-			if c = strings.TrimSpace(c); c != "" && c != "none" {
-				reachable[c] = true
-			}
-		}
-	} else {
-		for c := range bridgedb.GateExecutorCapabilities {
-			reachable[c] = true
-		}
-	}
-	gate, gerr := db.ApplyGateReachability(ctx, reachable)
-	if gerr != nil {
-		fmt.Fprintf(os.Stderr, "gate_reachability error: %v\n", gerr)
-	} else {
-		sum.GateChecked = gate.Checked
-		sum.GateExceptioned = gate.Exceptioned
-		fmt.Printf("gate_reachability checked=%d exceptioned=%d decisions=%v\n",
-			gate.Checked, gate.Exceptioned, gate.DecisionTaskIDs)
-	}
+	runGateReachabilityTick(ctx, db, &sum)
 	for table, dst := range map[string]*int{
 		"lane_events": &sum.LaneEvents, "changes": &sum.Changes,
 		"trains": &sum.Trains, "train_changes": &sum.TrainChanges,
