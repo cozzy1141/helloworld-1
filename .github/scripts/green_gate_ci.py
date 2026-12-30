@@ -285,8 +285,9 @@ def main_inner():
         if w["rc"] != 0 or not os.path.isdir("/tmp/base-wt"):
             print(f"[green-gate] base worktree failed rc={w['rc']} out={w['out'][-500:]}", flush=True)
             return emit("error", [f"base worktree rc={w['rc']}"])
-        base_vet = run("go vet ./...", "/tmp/base-wt", 600, "vet-base")
-        base_test = run("go test ./...", "/tmp/base-wt", 600, "test-base")
+        fv = run("go vet ./...", "/tmp/base-wt", 600, "vet-base")
+        ft = run("go test ./...", "/tmp/base-wt", 600, "test-base")
+        base_vet, base_test = fv, ft
     for _n,_c in (("cand_test",cand_test),("base_test",base_test),("property",prop)):
         _fl=fail_lines(_c["out"])
         if _fl: print(f"[green-gate] {_n} fail_lines={_fl}", flush=True)
