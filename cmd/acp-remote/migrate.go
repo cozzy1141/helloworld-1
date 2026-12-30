@@ -1392,8 +1392,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 			isoRes, isoErr = restoreGitSnapshotIsolation(r.ctx, c, snap, r.cfg.trace, snapPath)
 		} else if isoHarvest.Unreachable {
 			isoRes, isoErr = r.restoreCheckpointOnRecovery(r.ctx, c)
-			r.logf("MIGRATE-PRESERVE-CHECKPOINT trace=%s to=%s restored=%d err=%v",
-				r.cfg.trace, tgtName, len(isoRes.Restored), isoErr)
+			r.logf("MIGRATE-PRESERVE-CHECKPOINT trace=%s to=%s restored=%d err=%v warnings=%s",
+				r.cfg.trace, tgtName, len(isoRes.Restored), isoErr, strings.Join(isoRes.Warnings, ";"))
 		} else {
 			isoRes, isoErr = restoreIsolationWork(r.ctx, c, isoHarvest, r.cfg.trace)
 			isoRes = applyCheckpointFallback(isoRes, snap, isoHarvest,
@@ -1401,8 +1401,8 @@ func (r *acpRunner) migrateSessionRound(src *client.Client, res sessionclient.Re
 					return r.restoreCheckpointOnRecovery(r.ctx, c)
 				},
 				func(ckRes isoRestoreResult, ckErr error) {
-					r.logf("MIGRATE-PRESERVE-CHECKPOINT trace=%s to=%s restored=%d err=%v",
-						r.cfg.trace, tgtName, len(ckRes.Restored), ckErr)
+					r.logf("MIGRATE-PRESERVE-CHECKPOINT trace=%s to=%s restored=%d err=%v warnings=%s",
+						r.cfg.trace, tgtName, len(ckRes.Restored), ckErr, strings.Join(ckRes.Warnings, ";"))
 				})
 		}
 		if isoErr != nil {
