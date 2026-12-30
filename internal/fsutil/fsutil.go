@@ -26,7 +26,7 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Chmod(path, perm)
+	return nil // tmp already chmodded to perm before rename
 }
 
 func writeTmp(dir string, data []byte, perm os.FileMode) (string, error) {
