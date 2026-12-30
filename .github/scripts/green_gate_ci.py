@@ -276,7 +276,8 @@ def main_inner():
         cand_vet, cand_test, prop = f["cand_vet"].result(), f["cand_test"].result(), f["prop"].result()
     empty = {"out": "", "rc": 0, "cmd": "skipped-cand-clean", "dur_s": 0}
     base_vet = base_test = empty
-    if needs_base(vet_findings(cand_vet["out"])) or needs_base(test_fails(cand_test["out"])):
+    want_base = needs_base(vet_findings(cand_vet["out"])) or needs_base(test_fails(cand_test["out"]))
+    if want_base:
         run(f"git fetch -q origin {base} || true", timeout=300, stage="base-fetch")
         run("git worktree remove --force /tmp/base-wt || true", timeout=120, stage="base-wt-clean")
         w = run(f"git worktree add -f /tmp/base-wt {base}", timeout=300, stage="base-worktree")
