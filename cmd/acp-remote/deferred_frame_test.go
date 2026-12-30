@@ -186,7 +186,7 @@ func TestDeferredSessionNewFrameIsSingleLineNDJSON(t *testing.T) {
 
 	fx.write(t, `{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"`+fx.remote+`","mcpServers":[]}}`)
 	if !fx.out.waitFor(t, `"sessionId"`, 5*time.Second) {
-	t.Fatalf("排队期 session/new 应立即应答: %s", fx.out.String())
+	t.Fatalf("排队期 session/new 应立即应答: %s | %v", fx.out.String(), fx.lg.lines)
 	}
 	raw := waitForRespFrame(t, fx.out, 2, 5*time.Second)
 	frames := ndjsonFrames(t, raw)
@@ -197,7 +197,7 @@ func TestDeferredSessionNewFrameIsSingleLineNDJSON(t *testing.T) {
 	res, _ := resp["result"].(map[string]any)
 	sid, _ := res["sessionId"].(string)
 	if !strings.HasPrefix(sid, "acp-") {
-	t.Fatalf("sessionId 应是延迟生成的 acp- sid: %+v", resp)
+	t.Fatalf("sessionId 应是延迟生成的 acp- sid: %+v | %v", resp, fx.lg.lines)
 	}
 }
 
