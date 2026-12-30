@@ -26,11 +26,11 @@ def run_cli(payload, out):
     """Production caller: JSON event list -> delivered ids line."""
     import json as _json
     delivered=[]
+    sink=lambda evs: delivered.extend(e["id"] for e in evs)
     d=Dispatcher(batch_size=2)
-    d.subscribe("task.", lambda e:e.get("prio")=="P0", lambda evs: delivered.extend(e["id"] for e in evs), direct=True)
-    d.subscribe("task.", None, lambda evs: delivered.extend(e["id"] for e in evs))
-    for event in _json.loads(payload):
-        d.publish(event)
+    d.subscribe("task.", lambda e:e.get("prio")=="P0", sink, direct=True)
+    d.subscribe("task.", None, sink)
+    for event in _json.loads(payload): d.publish(event)
     d.flush()
     out.write("event_dispatch delivered="+_json.dumps(delivered)+"\n")
     return 0
