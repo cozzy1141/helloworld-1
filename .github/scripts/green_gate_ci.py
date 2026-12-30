@@ -130,7 +130,7 @@ def fail_context(out):
     return ctx[:80]
 
 def changed_pkgs(base):
-    r = run(f"git diff --name-only {base}...HEAD -- '*.go'", timeout=120, stage="changed-pkgs")
+    r = run(f"git diff --name-only --diff-filter=d {base}...HEAD -- '*.go'", timeout=120, stage="changed-pkgs")
     pkgs = sorted({"./" + str(Path(f).parent) for f in r["out"].splitlines() if f.endswith(".go")})
     return [p for p in pkgs if p != "./." and Path(p[2:]).is_dir()]  # 已删包目录不存在, gremlins 会 setup fail
 
@@ -150,8 +150,10 @@ def mutation_status(rc):
     return {0: "pass", 20: "skipped", 124: "timeout"}.get(rc, "fail")
 
 def changed_py_tests(base):
-    r = run(f"git diff --name-only {base}...HEAD -- ':(glob)**/test_*.py' ':(glob)**/*_test.py'")
-    return [f for f in r["out"].splitlines() if f.endswith(".py")]
+    r = run(f"git diff --name-only --diff-filter=d {base}...HEAD -- ':(glob)**/test_*.py' ':(glob)**/*_test.py'")
+    # diff含已删文件(run52799933838 scripts/trunk五测rc2): 只跑仍存在者
+    return [f for f in r["out"].splitlines()
+            if f.endswith(".py") and Path(f).exists()]
 
 def _gate(status, r):
     return {"status": status, "rc": r["rc"], "out": r["out"][-2000:]}
