@@ -57,20 +57,23 @@ func (c *Collector) recordLaneQueueBackpressure(v *lanequeue.View, now time.Time
 	if c == nil || v == nil || v.Missing {
 		return
 	}
+	c.writeBackpressureSample(laneQueueSample(v.Stats, now))
+}
+
+func laneQueueSample(st lanequeue.Stats, now time.Time) bridgedb.BackpressureSample {
 	var oldestMS int64
-	if v.Stats.OldestQueuedMS > 0 {
-		if age := now.UnixMilli() - v.Stats.OldestQueuedMS; age > 0 {
+	if st.OldestQueuedMS > 0 {
+		if age := now.UnixMilli() - st.OldestQueuedMS; age > 0 {
 			oldestMS = age
 		}
 	}
-	c.writeBackpressureSample(bridgedb.BackpressureSample{
+	return bridgedb.BackpressureSample{
 		ObservedAtMS: now.UnixMilli(),
 		Subject:      "lane-queue",
-		Queued:       int64(v.Stats.Queued),
-		Running:      int64(v.Stats.Granted + v.Stats.Dispatched),
+		Queued:       int64(st.Queued),
+		Running:      int64(st.Granted + st.Dispatched),
 		OldestAgeMS:  oldestMS,
-		Snoozed:      0,
-	})
+	}
 }
 
 func (c *Collector) writeBackpressureSample(sample bridgedb.BackpressureSample) {
