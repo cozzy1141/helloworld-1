@@ -87,10 +87,10 @@ func (t *Table) Mode(name, def string, allowed []string) (string, error) {
 // privilege: unrelated env, e.g. cred names, never enters the table).
 // Missing names are omitted; present-but-blank values are kept.
 func EnvSnapshotFrom(lookup func(string) (string, bool), names ...string) map[string]string {
-	out := map[string]string{}
 	if lookup == nil {
-		return out
+		lookup = func(string) (string, bool) { return "", false }
 	}
+	out := make(map[string]string, len(names))
 	for _, n := range names {
 		if v, ok := lookup(n); ok {
 			out[n] = v
