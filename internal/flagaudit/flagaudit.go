@@ -54,4 +54,3 @@ func (r Registry) Counts() map[Verdict]int {
 	}
 	return c
 }
-

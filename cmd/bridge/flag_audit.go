@@ -99,6 +99,9 @@ func cmdFlagAudit(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println(out)
+	if len(args) > 0 && args[0] == "verdict-probe" {
+		fmt.Println(verdictProbeReport())
+	}
 	if len(args) > 0 && args[0] == "harness-probe" {
 		used, events, err := harnessProbe("ping")
 		if err != nil {

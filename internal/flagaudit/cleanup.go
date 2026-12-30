@@ -1,9 +1,9 @@
 package flagaudit
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
-	"cmp"
 	"time"
 )
 
