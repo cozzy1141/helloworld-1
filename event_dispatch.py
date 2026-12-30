@@ -21,3 +21,20 @@ class Dispatcher:
         self.pending=[]; out=[]
         for h,evs in by.values(): h(evs); out+=[e["id"] for e in evs]
         return out
+
+def run_cli(payload, out):
+    """Production caller: JSON event list -> delivered ids line."""
+    import json as _json
+    delivered=[]
+    d=Dispatcher(batch_size=2)
+    d.subscribe("task.", lambda e:e.get("prio")=="P0", lambda evs: delivered.extend(e["id"] for e in evs), direct=True)
+    d.subscribe("task.", None, lambda evs: delivered.extend(e["id"] for e in evs))
+    for event in _json.loads(payload):
+        d.publish(event)
+    d.flush()
+    out.write("event_dispatch delivered="+_json.dumps(delivered)+"\n")
+    return 0
+
+if __name__=="__main__":
+    import sys
+    raise SystemExit(run_cli(sys.stdin.read(), sys.stdout))
