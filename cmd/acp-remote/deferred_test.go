@@ -57,6 +57,10 @@ func newDeferredFixtureWithInitial(t *testing.T, adapter string, admit func(call
 	t.Helper()
 	t.Setenv("BRIDGE_ABNORMAL_CLOSE_RETRIES", "0")
 	t.Setenv("BRIDGE_DISPATCH_RECHECK", "50ms")
+	// 隔离冷启动/快速失败计时器: 它们不是 deferred 握手的对象, 全量套件
+	// 里残留 env/协程会抢先写终局帧污染应答快照 (0.06s flake)。
+	t.Setenv("BRIDGE_COLDSTART", "0")
+	t.Setenv("BRIDGE_DISPATCH_FASTFAIL", "0")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("PI_CODING_AGENT_SESSION_DIR", filepath.Join(home, "sessions"))
