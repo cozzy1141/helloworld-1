@@ -1,0 +1,131 @@
+# Q1 seg1 — equiv suite single run on baseline tree (main colab-20261126 @0066b107)
+# cmd: node tests/test_responses_claude_equiv.mjs
+# node: v22.23.4  date: 2026-12-03T03:52:38Z
+
+
+== NQ-02 responses -> anthropic equivalence ==
+  ok  - 0.1 vendored upstream goldens are byte-identical to their git blobs
+  ok  - 0.2 upstream request golden is the Claude body for the Responses fixture
+  ok  - 1.model == upstream golden
+  ok  - 1.system.text == upstream golden
+  ok  - 1.max_tokens == upstream golden
+  ok  - 1.stream == upstream golden
+  ok  - 1.temperature == upstream golden
+  ok  - 1.top_p == upstream golden
+  ok  - 1.stop_sequences == upstream golden
+  ok  - 1.messages[] == upstream golden
+  ok  - 1.tools[] == upstream golden
+  ok  - 1.tools[0].input_schema is the caller schema, verbatim
+  ok  - 1.max_tokens comes from max_output_tokens (1024, not the 4096 default)
+  ok  - 1.system is the same text (ours: string, upstream: one text block)
+  ok  - 1.DIFF image source: ours passes the URL through, upstream inlines base64
+  ok  - 1.stop_sequences: neither side maps a Responses stop field (equivalent omission)
+  ok  - 2.DIFF max_tokens default: ours 4096, upstream ErrMissingMaxTokens
+  NOT OK - 2.DIFF assistant-first input: ours keeps it, upstream prepends a user turn :: Expected values to be strictly deep-equal:
++ actual - expected
+
+  [
++   'user',
+    'assistant',
+    'user'
+  ]
+
+  ok  - 2.DIFF empty conversation: ours sends no messages, upstream sends "..."
+  ok  - 2.DIFF input_file: ours drops the part, upstream emits a document block
+  NOT OK - 2.DIFF reasoning: ours drops the effort, upstream renders claude thinking :: Expected values to be strictly equal:
++ actual - expected
+
++ {
++   budget_tokens: 3276,
++   type: 'enabled'
++ }
+- undefined
+
+  ok  - 2.DIFF trailing assistant text: ours keeps it, upstream omits it
+  NOT OK - 2.DIFF parallel_tool_calls: ours drops it, upstream sets disable_parallel_tool_use :: Expected values to be strictly equal:
++ actual - expected
+
++ {
++   disable_parallel_tool_use: true,
++   type: 'auto'
++ }
+- undefined
+
+  NOT OK - 2.DIFF empty tool parameters: ours forwards {}, upstream adds type/properties :: Expected values to be strictly deep-equal:
++ actual - expected
+
++ {
++   properties: {},
++   type: 'object'
++ }
+- {}
+
+  NOT OK - 2.DIFF top-level oneOf: ours forwards it, upstream flattens it (cf. NQ-03/G5) :: Expected values to be strictly deep-equal:
++ actual - expected
+
+  {
++   properties: {
++     a: {
++       type: 'string'
+-   oneOf: [
+-     {
+-       properties: {
+-         a: {
+-           type: 'string'
+-         }
+-       },
+-       type: 'object'
+      },
++     b: {
++       type: 'number'
+-     {
+-       properties: {
+-         b: {
+-           type: 'number'
+-         }
+-       },
+-       type: 'object'
+      }
++   },
++   type: 'object'
+-   ]
+  }
+
+  ok  - 2b.EQUIV tool_choice {type:function,name} -> {type:tool,name} on both sides
+  ok  - 2b.EQUIV tool_choice "required"/"none"/"auto" string mapping
+  ok  - 2b.EQUIV developer role becomes a system prompt on both sides
+  ok  - 3.1 output_text content matches the golden text item
+  ok  - 3.2 function_call item matches (call_id/name/arguments)
+  ok  - 3.3 output item order is message then function_call
+  ok  - 3.4 usage is identical (cache read/creation folded into prompt tokens)
+  ok  - 3.5.DIFF ids are generated here, reused from the Claude reply upstream
+  ok  - 3.6.DIFF top-level optional fields: ours omits, upstream emits zero/null
+  ok  - 3.7.DIFF parallel_tool_calls/tool_choice/tools defaults differ
+  ok  - 3.8.DIFF message/function_call items carry no upstream `quality`/`size`
+  ok  - 4.1 upstream event types are emitted in order (superset: ours adds frames)
+  ok  - 4.2 text delta and terminal status match the golden
+  ok  - 4.3.DIFF stream usage: ours keeps the message_start input tokens, upstream loses them
+  ok  - 4.4.DIFF ours emits extra lifecycle frames upstream does not
+  ok  - 5.1 Claude frame order matches the golden exactly
+  ok  - 5.2 text deltas and stop_reason match the golden
+  ok  - 5.3.DIFF message_start usage placeholder: ours 1/1, upstream 0/0
+  ok  - 5.4.DIFF message_delta usage: ours sends output_tokens only
+  ok  - 6.1 no direct responses<->anthropic converter is registered
+  ok  - 6.2 the composed route is the one src/index.js uses for /v1/responses
+
+== RESULT: 41 passed, 5 failed ==
+EXIT=1
+
+# ---- seg1 attribution probe (same tree, direct src calls; /tmp/probe5.mjs) ----
+1 assistant-first roles = ["user","assistant","user"]
+1 first content = [{"type":"text","text":"..."}]
+2 reasoning high thinking = {"type":"enabled","budget_tokens":3276}
+2 max_tokens = 4096
+2 reasoning low thinking = {"type":"enabled","budget_tokens":1024}
+3 tool_choice = {"type":"auto","disable_parallel_tool_use":true}
+3 disable_parallel_tool_use = undefined
+3 top-level keys = ["model","max_tokens","messages","tools","tool_choice"]
+4 parameters:{} input_schema = {"type":"object","properties":{}}
+4 parameters absent input_schema = {"type":"object","properties":{}}
+5 oneOf input_schema = {"type":"object","properties":{"a":{"type":"string"},"b":{"type":"number"}}}
+tool keys = ["name","description","input_schema"]

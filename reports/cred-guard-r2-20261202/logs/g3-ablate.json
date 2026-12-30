@@ -1,0 +1,458 @@
+{
+  "matrix": [
+    {
+      "id": "F1-bearer-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-bearer"
+      ],
+      "shown": "auth…54",
+      "expected": "RED"
+    },
+    {
+      "id": "F1-bearer-B",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-bearer"
+      ],
+      "shown": "Auth…65",
+      "expected": "RED"
+    },
+    {
+      "id": "F1-bearer-C",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-bearer"
+      ],
+      "shown": "Prox…75",
+      "expected": "RED"
+    },
+    {
+      "id": "F2-hex-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "toke…40",
+      "expected": "RED"
+    },
+    {
+      "id": "F2-hex-B",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "clie…82",
+      "expected": "RED"
+    },
+    {
+      "id": "F2-hex-C",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "api_…52",
+      "expected": "RED"
+    },
+    {
+      "id": "F3-b64-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-b64"
+      ],
+      "shown": "payl…62",
+      "expected": "RED"
+    },
+    {
+      "id": "F3-b64-B",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-b64"
+      ],
+      "shown": "resp…61",
+      "expected": "RED"
+    },
+    {
+      "id": "F3-b64-C",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "sess…59",
+      "expected": "RED"
+    },
+    {
+      "id": "F4-bot-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-generic"
+      ],
+      "shown": "Auth…83",
+      "expected": "RED"
+    },
+    {
+      "id": "F4-bot-B",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-generic"
+      ],
+      "shown": "auth…51",
+      "expected": "RED"
+    },
+    {
+      "id": "F4-api-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-generic"
+      ],
+      "shown": "X-Ap…51",
+      "expected": "RED"
+    },
+    {
+      "id": "F5-conn-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "conn-string-credential"
+      ],
+      "shown": "DATA…93",
+      "expected": "RED"
+    },
+    {
+      "id": "F5-conn-B",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "conn-string-credential"
+      ],
+      "shown": "mong…79",
+      "expected": "RED"
+    },
+    {
+      "id": "F5-conn-C",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "redi…55",
+      "expected": "RED"
+    },
+    {
+      "id": "F6-jwt-A",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "jwt"
+      ],
+      "shown": "tok …110",
+      "expected": "RED"
+    },
+    {
+      "id": "F6-jwt-B",
+      "red": true,
+      "real": 2,
+      "cats": [
+        "jwt",
+        "auth-header-bearer"
+      ],
+      "shown": "Auth…117",
+      "expected": "RED"
+    },
+    {
+      "id": "F6-jwt-C",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "jwt"
+      ],
+      "shown": "JWT_…104",
+      "expected": "RED"
+    }
+  ],
+  "assertions": [
+    {
+      "id": "A01",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-bearer"
+      ],
+      "shown": "auth…62",
+      "expect": "红",
+      "label": "BEARER + 40"
+    },
+    {
+      "id": "A02",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-bearer"
+      ],
+      "shown": "auth…62",
+      "expect": "红",
+      "label": "bearer 小写 + 40"
+    },
+    {
+      "id": "A03",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-generic"
+      ],
+      "shown": "AuTh…83",
+      "expect": "红",
+      "label": "混写头名 Bot + 64"
+    },
+    {
+      "id": "A04",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "Auth…38",
+      "expect": "绿",
+      "label": "Bot + 19（阈值下界）"
+    },
+    {
+      "id": "A05",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "auth-header-generic"
+      ],
+      "shown": "Auth…39",
+      "expect": "红",
+      "label": "Bot + 20（阈值上界）"
+    },
+    {
+      "id": "A06",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "k = …35",
+      "expect": "绿",
+      "label": "hex 31（阈值下界）"
+    },
+    {
+      "id": "A07",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "k = …36",
+      "expect": "红",
+      "label": "hex 32"
+    },
+    {
+      "id": "A08",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "k = …68",
+      "expect": "红",
+      "label": "hex 64"
+    },
+    {
+      "id": "A09",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "api_…52",
+      "expect": "红",
+      "label": "40-hex 小写 绑 api_key"
+    },
+    {
+      "id": "A10",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "api_…52",
+      "expect": "红",
+      "label": "40-hex 大写 绑 api_key"
+    },
+    {
+      "id": "A11",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "kv_n…77",
+      "expect": "绿",
+      "label": "32-hex KV 资源 id"
+    },
+    {
+      "id": "A12",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "toke…42",
+      "expect": "红",
+      "label": "同值改绑 token"
+    },
+    {
+      "id": "A13",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "sha2…73",
+      "expect": "绿",
+      "label": "sha256 = hex64"
+    },
+    {
+      "id": "A14",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "x = …68",
+      "expect": "红",
+      "label": "hex64 哈希词在窗口外（20 行）"
+    },
+    {
+      "id": "A15",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "conn-string-credential"
+      ],
+      "shown": "post…45",
+      "expect": "绿",
+      "label": "占位口令连接串"
+    },
+    {
+      "id": "A16",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "long-token-like"
+      ],
+      "shown": "cons…78",
+      "expect": "绿",
+      "label": "内联 image/png + 长 base64"
+    },
+    {
+      "id": "A17",
+      "red": true,
+      "real": 2,
+      "cats": [
+        "long-token-like",
+        "entropy-b64"
+      ],
+      "shown": "payl…62",
+      "expect": "红",
+      "label": "base64 带 padding 50+=="
+    },
+    {
+      "id": "A18",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "s = …50",
+      "expect": "红",
+      "label": "base64 无 padding 44"
+    },
+    {
+      "id": "A19",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "jwt"
+      ],
+      "shown": "eyJc…97",
+      "expect": "红",
+      "label": "JWT 三段"
+    },
+    {
+      "id": "A20",
+      "red": true,
+      "real": 1,
+      "cats": [
+        "conn-string-credential"
+      ],
+      "shown": "post…67",
+      "expect": "红",
+      "label": "postgres://u:p@h"
+    },
+    {
+      "id": "A21",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "redi…57",
+      "expect": "红",
+      "label": "redis://:p@h 空用户名"
+    },
+    {
+      "id": "A22",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "post…46",
+      "expect": "绿",
+      "label": "无口令连接串 postgres://u@h"
+    },
+    {
+      "id": "A23",
+      "red": false,
+      "real": 0,
+      "cats": [],
+      "shown": "redi…35",
+      "expect": "绿",
+      "label": "无口令连接串 redis://h:6379"
+    },
+    {
+      "id": "A24",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "-> e…56",
+      "expect": "绿",
+      "label": "非绑定 40-hex（git 对象 id 形态）"
+    },
+    {
+      "id": "A25",
+      "red": false,
+      "real": 0,
+      "cats": [
+        "entropy-hex"
+      ],
+      "shown": "merg…56",
+      "expect": "绿",
+      "label": "非绑定 40-hex（行内裸值）"
+    }
+  ],
+  "failuresMatrix": [
+    "F2-hex-C",
+    "F3-b64-C",
+    "F5-conn-C"
+  ],
+  "failuresAssertions": [
+    "A09",
+    "A10",
+    "A18",
+    "A21"
+  ]
+}

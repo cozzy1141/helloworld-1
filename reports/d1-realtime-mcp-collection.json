@@ -1,0 +1,78 @@
+{
+  "_format": "api-testing-mcp",
+  "exportedAt": "2026-12-05T22:40:38.954Z",
+  "count": 5,
+  "requests": [
+    {
+      "name": "d1rt-login-bad",
+      "request": {
+        "method": "POST",
+        "url": "/api/user/login",
+        "body": {
+          "username": "admin",
+          "password": "wrong-password"
+        }
+      },
+      "tags": [
+        "d1-realtime"
+      ],
+      "createdAt": "2026-12-05T22:40:04.527Z",
+      "updatedAt": "2026-12-05T22:40:38.389Z"
+    },
+    {
+      "name": "d1rt-login-ok",
+      "request": {
+        "method": "POST",
+        "url": "/api/user/login",
+        "body": {
+          "username": "admin",
+          "password": "AdminPass123!"
+        }
+      },
+      "tags": [
+        "d1-realtime"
+      ],
+      "createdAt": "2026-12-05T22:40:04.517Z",
+      "updatedAt": "2026-12-05T22:40:38.386Z"
+    },
+    {
+      "name": "d1rt-models-auth",
+      "request": {
+        "method": "GET",
+        "url": "/v1/models",
+        "headers": {
+          "Authorization": "Bearer {{API_TOKEN}}"
+        }
+      },
+      "tags": [
+        "d1-realtime"
+      ],
+      "createdAt": "2026-12-05T22:40:04.536Z",
+      "updatedAt": "2026-12-05T22:40:38.391Z"
+    },
+    {
+      "name": "d1rt-models-noauth",
+      "request": {
+        "method": "GET",
+        "url": "/v1/models"
+      },
+      "tags": [
+        "d1-realtime"
+      ],
+      "createdAt": "2026-12-05T22:40:04.543Z",
+      "updatedAt": "2026-12-05T22:40:38.394Z"
+    },
+    {
+      "name": "d1rt-status",
+      "request": {
+        "method": "GET",
+        "url": "/api/status"
+      },
+      "tags": [
+        "d1-realtime"
+      ],
+      "createdAt": "2026-12-05T22:40:04.509Z",
+      "updatedAt": "2026-12-05T22:40:38.383Z"
+    }
+  ]
+}

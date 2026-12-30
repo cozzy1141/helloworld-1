@@ -1,0 +1,20 @@
+# G5 144-segment chain, both sides (segment-by-segment, no early stop)
+collector: reports/cred-guard-mergeprep-r2-20261202/scripts/chain-runner.mjs (1964 道自写，原样复用)
+runs: main side = /tmp/cgmain (worktree @ 314bb5c, full checkout); merged side = /home/collin/newapi (merge commit 399f503 tree, full checkout)
+
+segments main=144 merged=144
+seqSha256 main=1520155d0336476a95c1ab3bb7ca21ccccdfddba31dff58e62d502904b15328e
+seqSha256 merged=1520155d0336476a95c1ab3bb7ca21ccccdfddba31dff58e62d502904b15328e
+seq equal=true
+FAIL set main=[115] merged=[115]
+rc mismatch rows=[]
+seg115 seg=node tests/test_subscription_payment.mjs main_rc=2 merged_rc=2
+seg115 tail normalized equal=true
+seg115 normalized tail:
+== target http://127.0.0.1:8787
+FATAL :: Error: dev server reachable
+    at ok (file://<ROOT>/tests/test_subscription_payment.mjs:<L:C>)
+    at file://<ROOT>/tests/test_subscription_payment.mjs:217:3
+    at process.processTicksAndRejections (node:internal/process/task_queues:<L:C>)
+seg142 (node tests/test_credential_scan_guard.mjs) main_rc=0 merged_rc=0 main_ms=3773 merged_ms=45032
+elapsed main=87829ms merged=137309ms

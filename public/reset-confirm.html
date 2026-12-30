@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n-title-zh="确认密码重置" data-i18n-title-en="Confirm Reset">确认密码重置</title>
+    <link rel="stylesheet" href="styles/shared.css">
+    <link rel="stylesheet" href="styles/reset-confirm.css">
+    <script src="js/api.js"></script>
+    <link rel="stylesheet" href="styles/upstream-theme.css">
+    <link rel="stylesheet" href="styles/theme-tokens.css">
+</head>
+<body>
+
+<div class="ui-controls">
+    <button class="ui-control" type="button" data-lang-toggle data-lang-label-zh="zn" data-lang-label-en="en" data-lang-label-system-zh="系统" data-lang-label-system-en="System">en</button>
+    <select class="ui-control ui-lang-select" data-lang-select aria-label="Language"></select>
+    <button class="ui-control" type="button" data-theme-toggle data-theme-label-light-zh="日间" data-theme-label-light-en="Light" data-theme-label-dark-zh="夜间" data-theme-label-dark-en="Dark" data-theme-label-system-zh="系统" data-theme-label-system-en="System">Dark</button>
+</div>
+
+<div class="main-wrapper">
+    <div class="logo-area">
+        <h1 data-i18n-zh="确认重置密码" data-i18n-en="Confirm Reset">确认重置密码</h1>
+        <p data-i18n-zh="Confirm Password Reset" data-i18n-en="Confirm Password Reset">Confirm Password Reset</p>
+    </div>
+
+    <div id="initial-view">
+        <div class="info-box">
+            <div class="label" data-i18n-zh="重置邮箱地址" data-i18n-en="Reset email">重置邮箱地址</div>
+            <div class="value" id="email-display" data-i18n-zh="加载中..." data-i18n-en="Loading...">loading...</div>
+        </div>
+
+        <button type="button" class="action-btn" id="confirm-btn" data-i18n-zh="确认重置密码" data-i18n-en="Confirm reset">确认重置密码</button>
+        
+        <div class="loading is-hidden" id="loading-text" data-i18n-zh="正在重置密码，请稍候..." data-i18n-en="Resetting password, please wait...">
+            正在重置密码，请稍候...
+        </div>
+    </div>
+
+    <div class="result-box" id="result-box">
+        <div class="title" data-i18n-zh="✓ 密码重置成功" data-i18n-en="✓ Password reset successful">✓ 密码重置成功</div>
+        <div class="password-display" id="password-display"></div>
+        <div class="hint" data-i18n-html-zh="新密码已自动复制到剪贴板<br>请立即使用新密码登录，并在登录后修改密码" data-i18n-html-en="The new password has been copied to the clipboard.<br>Please sign in now and update it immediately.">
+            新密码已自动复制到剪贴板<br>
+            请立即使用新密码登录，并在登录后修改密码
+        </div>
+    </div>
+
+    <button type="button" class="action-btn is-hidden" id="login-btn" data-i18n-zh="前往登录" data-i18n-en="Go to login">前往登录</button>
+
+    <div id="message-box"></div>
+
+    <div class="secondary-actions">
+        <a href="login.html" data-i18n-zh="返回登录" data-i18n-en="Back to login">返回登录</a> | <a href="reset-password.html" data-i18n-zh="重新申请重置" data-i18n-en="Request another reset">重新申请重置</a>
+    </div>
+</div>
+
+<script src="js/i18n.js"></script>
+<script src="js/preferences.js"></script>
+<script src="js/reset-confirm.js"></script>
+
+</body>
+</html>

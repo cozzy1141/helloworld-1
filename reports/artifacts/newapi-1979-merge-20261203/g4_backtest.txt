@@ -1,0 +1,30 @@
+newapi 1979 合入刀 — G4 1004 双侧回测（main-head 侧 vs 合入侧）
+====================================================================
+运行: tests/backtest.py --mode local --no-reseed --admin-password ***（脱敏）
+  合入侧: base=http://127.0.0.1:8795  (worktree /work/newapi-1979-merge-20261203)
+  基线侧: base=http://127.0.0.1:8796  (worktree /tmp/wt-base @ a82ad7fa)
+  两侧各自独立 wrangler dev --local + 独立 D1 状态（/tmp/d1_merge, /tmp/d1_base），SSRF 私有网放行经 --var 注入（未改 wrangler.toml）
+
+结果:
+  合入侧 total=1004 passed=998 failed=6 skipped=0
+  基线侧 total=1004 passed=998 failed=6 skipped=0
+
+失败名单(MERGE):
+  1. email: config verification enabled locally
+  2. email: register without code rejected
+  3. email: register with valid code succeeds
+  4. email: code single-use (reuse rejected)
+  5. email: duplicate email rejected
+  6. email: expired code rejected
+失败名单(BASE):
+  1. email: config verification enabled locally
+  2. email: register without code rejected
+  3. email: register with valid code succeeds
+  4. email: code single-use (reuse rejected)
+  5. email: duplicate email rejected
+  6. email: expired code rejected
+
+FAIL 名单对称差: ONLY-in-merge=[]  ONLY-in-base=[]  → 对称差 = 0  (G4 PASS)
+
+说明: 该 6 项两侧完全一致，属本地配置条件（/api/config 中 emailVerificationEnabled=false，
+  未启用邮件验证码）而非合入引入；合入未新增任何失败项。SKIP=0。

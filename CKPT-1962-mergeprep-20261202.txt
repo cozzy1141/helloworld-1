@@ -1,0 +1,41 @@
+CKPT newapi-1962-mergeprep-20261202
+UTC: 2026-12-02T12:10Z
+lane: /work/newapi/lane-1962prep-20261202-1850
+  (clone: --filter=tree:0 --no-checkout --single-branch -b migration/unit-chain-115-unblock-20261202; -c gc.auto=0;
+   sparse --cone: .github public reports scripts src tests tools tmp   ← tmp 必须在内，否则段142 git add -N 假红)
+backend: remote (pi-remote 租约)
+
+ls-remote 复核（三值；开工 == 交付，主头未由本刀推进）:
+  migration/colab-20261126                    ede9ab9c63359649b631120ca284a2013bb3f466
+  migration/unit-chain-115-unblock-20261202   4083a1440f86b3c7cdb4034de2b3f44e62459411  (开工头，2039 被测/合入候选谱系)
+  migration/unit-chain-115-verify-20261202    1b9ccef70cd7deb72deb56f6baacc61ed21f92f5  (2039 复验，只读)
+
+本刀提交（unblock 分支，均已 push）:
+  1d3acf2  docs(chain115): redact 3x 64-hex（前缀+长度登记 + §9 对照表/可复算配方）   ← 首个 90 秒检查点
+  db6b509  docs(1962-mergeprep): G1-G5 报告 reports/newapi-1962-mergeprep-20261202.md
+  (本回执为 docs-only 追加提交，仅新增本 txt)
+
+合入预演（rebase 到当刻主头 ede9ab9c，0 冲突）:
+  分支头 1d3acf2 (redact only) → merge-tree 预测树 8fa98dfafdaba5d2efe5575b3a08dbfc9cc80c01 == 真 rebase 树（严格相等）
+  分支头 db6b509 (含报告)      → merge-tree 预测树 e16187f1054ef4672fe83a83937d78b45b5af367 == 真 rebase 树（严格相等）
+  rebase 预览分支: migration/1962-mergeprep-20261202 @ e1b6324（= db6b509 rebase 后，树 e16187f1）
+  merge-tree 输出均为单行（无冲突段）→ 冲突数 0
+
+门禁结果:
+  G1 redact 最小面: 1 文件 / 52+ 3-；src tests package.json wrangler.toml schema.sql tools diff 空；脱敏后报告 64-hex 计数 0
+  G2 守卫: 合入候选 e16187f1 段142 = 52/52 rc=0；--self-test SELF-TEST-OK；scan 真形态 0（rc=0）
+          redact 前 9c4d24c2 段142 = 47 ok/5 fail rc=1；scan 真形态 1（reports/…unblock…md:84）
+          整链: 主头 ede9ab9c 145 段 FAIL {115}(rc=2 fetch failed) / 候选 e16187f1 145 段 FAIL 空 / 分支 1d3acf2 144 段 FAIL 空
+          115 段 SKIP-ENV 74/74（manifest==source），不计 PASS
+  G3 对称差: 段向量 144/145 逐位同，唯 115；FAIL 集对称差 {115}（主头红→候选绿），候选侧新增 FAIL 0
+     1004: 主头 :8795 = 880/1004 (FAIL 121 / SKIP 3)；候选 :8796 = 880/1004 (FAIL 121 / SKIP 3)；名单 diff 0/0/0
+           detail 文本 257 条非确定（request id/sid/随机用户名/Retry-After/端口回显），不作判据
+  G4 消融: 隔离副本还原 R1 单点 → 47/5 rc=1；再 redact → 52/52 rc=0
+  G5 任务书: 报告 §5（R4 后串行 / --no-ff + merge-tree 预检 / 最小重跑集 6 条 / first-parent 回滚 + revert -m 1）
+
+收尾:
+  git status --short = 空（lane 工作树）
+  临时 worktree(/tmp/wt-*) 与 dev server(8795/8796) 已停；端口 CLOSED
+  报告内 64-hex 一律前缀形式；未写任何凭据/摘要全文；未推主头；未合入
+
+NEWAPI-1962-MERGEPREP-DONE (receipt)

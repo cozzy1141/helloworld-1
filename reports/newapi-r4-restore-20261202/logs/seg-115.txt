@@ -1,0 +1,30 @@
+== target http://127.0.0.1:8830
+== plans
+  ok  - admin creates plans; defaults normalized (USD / month / enabled)
+  ok  - plan validation: title / price / duration / reset cycle
+  ok  - upgrade group must exist in group_ratio
+  ok  - non-admin cannot manage plans
+  ok  - user plan list hides disabled plans and keeps sort order
+  ok  - update / status toggle (PATCH) round-trips
+== balance purchase
+  ok  - balance purchase deducts price x QuotaPerUnit and creates order + subscription
+  ok  - self view returns preference + active + all subscriptions
+  ok  - preference PUT normalises unknown values to wallet_first
+  ok  - balance purchase refuses plans that opt out (allow_balance_pay=false)
+  ok  - balance purchase refuses disabled plan and unknown plan
+  ok  - balance purchase never charges on failure (atomic)
+  ok  - free plan needs no balance; insufficient balance is rejected atomically
+  ok  - paid top-up channels refuse requests when compliance is cleared
+  ok  - max_purchase_per_user is enforced
+== admin subscription management
+  ok  - bind creates an admin subscription; list shows it
+  ok  - reset by plan zeroes used quota and advances next reset (default true)
+  ok  - plan-wide reset reports matched / reset / user counts
+  ok  - invalidate ends a subscription and keeps the row
+  ok  - invalidate / delete validate ids
+  ok  - delete removes the row; admin create endpoint binds
+== topup info & preview
+  ok  - topup info reports compliance and channel state
+  ok  - payment endpoints refuse while compliance is unconfirmed
+  ok  - admin confirmation is idempotent; option recorded with actor
+  info - POST /api/option/payment_config -> {"success":true,"message":"","data":{"updated":["MinTopUp","PayMethods","Price","AmountDiscount","PayAddress","EpayId","EpayKey","StripePriceId","StripeMinTopUp

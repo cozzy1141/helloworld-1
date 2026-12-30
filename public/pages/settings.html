@@ -1,0 +1,141 @@
+<!-- 个人设置页面 -->
+<section id="view-settings" class="view-section">
+    <div class="section-header">
+        <h2 class="section-title" data-i18n-zh="个人设置" data-i18n-en="Profile Settings">个人设置</h2>
+        <div class="section-desc" data-i18n-zh="管理您的账户信息与安全设置" data-i18n-en="Manage your account and security settings.">管理您的账户信息与安全设置</div>
+    </div>
+
+    <!-- 用户信息卡片 -->
+    <div class="settings-card">
+        <h3 class="card-title" data-i18n-zh="账户信息" data-i18n-en="Account details">账户信息</h3>
+        <div class="info-row">
+            <span class="info-label" data-i18n-zh="用户名:" data-i18n-en="Username:">用户名:</span>
+            <span class="info-value" id="settings-username">--</span>
+        </div>
+        <div class="info-row">
+            <span class="info-label" data-i18n-zh="显示名称:" data-i18n-en="Display name:">显示名称:</span>
+            <span class="info-value" id="settings-displayname">--</span>
+        </div>
+    </div>
+
+    <!-- 账户资料：PUT /api/user/self -->
+    <div class="settings-card">
+        <h3 class="card-title" data-i18n-zh="账户资料" data-i18n-en="Profile">账户资料</h3>
+        <form id="profile-form" autocomplete="off">
+            <div class="form-group">
+                <label for="profile-username" data-i18n-zh="用户名" data-i18n-en="Username">用户名</label>
+                <input type="text" id="profile-username" minlength="3" maxlength="20" autocomplete="off">
+                <div class="field-hint" data-i18n-zh="3-20 个字符；用户名同时用于登录。" data-i18n-en="3-20 characters; also used for sign-in.">3-20 个字符；用户名同时用于登录。</div>
+            </div>
+            <div class="form-group">
+                <label for="profile-display-name" data-i18n-zh="显示名称" data-i18n-en="Display name">显示名称</label>
+                <input type="text" id="profile-display-name" maxlength="30" autocomplete="off">
+            </div>
+            <div class="form-group">
+                <label for="profile-remark" data-i18n-zh="备注" data-i18n-en="Remark">备注</label>
+                <input type="text" id="profile-remark" maxlength="255" autocomplete="off">
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn-action" data-i18n-zh="保存资料" data-i18n-en="Save profile">保存资料</button>
+                <button type="button" class="btn-modal-cancel" data-action="profile-reset" data-i18n-zh="放弃修改" data-i18n-en="Discard">放弃修改</button>
+            </div>
+        </form>
+    </div>
+
+    <!-- 通知与隐私偏好：PUT /api/user/self 的 setting 对象补丁 -->
+    <div class="settings-card">
+        <h3 class="card-title" data-i18n-zh="通知与隐私偏好" data-i18n-en="Notification & privacy">通知与隐私偏好</h3>
+        <form id="preferences-form" autocomplete="off">
+            <div class="form-group">
+                <label for="pref-notify-type" data-i18n-zh="通知渠道" data-i18n-en="Notification channel">通知渠道</label>
+                <select id="pref-notify-type">
+                    <option value="" data-i18n-zh="不通知" data-i18n-en="No notification">不通知</option>
+                    <option value="email" data-i18n-zh="邮件" data-i18n-en="Email">邮件</option>
+                    <option value="webhook" data-i18n-zh="Webhook" data-i18n-en="Webhook">Webhook</option>
+                    <option value="bark" data-i18n-zh="Bark" data-i18n-en="Bark">Bark</option>
+                    <option value="gotify" data-i18n-zh="Gotify" data-i18n-en="Gotify">Gotify</option>
+                </select>
+            </div>
+            <div class="form-group" id="pref-email-group">
+                <label for="pref-notification-email" data-i18n-zh="接收邮箱" data-i18n-en="Notification email">接收邮箱</label>
+                <input type="email" id="pref-notification-email" maxlength="254">
+            </div>
+            <div class="form-group" id="pref-webhook-group">
+                <label for="pref-webhook-url">Webhook URL</label>
+                <input type="url" id="pref-webhook-url" maxlength="1000" spellcheck="false">
+            </div>
+            <div class="form-group" id="pref-bark-group">
+                <label for="pref-bark-url">Bark URL</label>
+                <input type="url" id="pref-bark-url" maxlength="1000" spellcheck="false">
+            </div>
+            <div class="form-group" id="pref-gotify-group">
+                <label for="pref-gotify-url">Gotify URL</label>
+                <input type="url" id="pref-gotify-url" maxlength="1000" spellcheck="false">
+            </div>
+            <div class="form-group">
+                <label for="pref-threshold" data-i18n-zh="额度提醒阈值（quota）" data-i18n-en="Quota warning threshold">额度提醒阈值（quota）</label>
+                <input type="number" id="pref-threshold" min="0" step="1" value="0">
+                <div class="field-hint" data-i18n-zh="剩余额度低于该值时提醒；0 表示不按阈值提醒。" data-i18n-en="Warn when the remaining quota drops below this value; 0 disables the threshold.">剩余额度低于该值时提醒；0 表示不按阈值提醒。</div>
+            </div>
+            <div class="form-group checkbox-inline">
+                <label for="pref-warning-enabled">
+                    <input type="checkbox" id="pref-warning-enabled">
+                    <div>
+                        <div class="checkbox-title" data-i18n-zh="启用额度预警" data-i18n-en="Enable quota warnings">启用额度预警</div>
+                    </div>
+                </label>
+            </div>
+            <div class="form-group checkbox-inline">
+                <label for="pref-record-ip">
+                    <input type="checkbox" id="pref-record-ip">
+                    <div>
+                        <div class="checkbox-title" data-i18n-zh="记录请求 IP" data-i18n-en="Record request IP">记录请求 IP</div>
+                        <div class="checkbox-desc" data-i18n-zh="用于安全审计与异常定位。" data-i18n-en="Used for security audits and troubleshooting.">用于安全审计与异常定位。</div>
+                    </div>
+                </label>
+            </div>
+            <div class="form-actions">
+                <button type="submit" class="btn-action" data-i18n-zh="保存偏好" data-i18n-en="Save preferences">保存偏好</button>
+                <button type="button" class="btn-modal-cancel" data-action="preferences-reset" data-i18n-zh="放弃修改" data-i18n-en="Discard">放弃修改</button>
+            </div>
+        </form>
+    </div>
+
+    <!-- 修改密码卡片 -->
+    <div class="settings-card">
+        <h3 class="card-title" data-i18n-zh="修改密码" data-i18n-en="Change password">修改密码</h3>
+        <form id="change-password-form">
+            <div class="form-group">
+                <label for="current-password" data-i18n-zh="当前密码 *" data-i18n-en="Current password *">当前密码 *</label>
+                <input type="password" id="current-password" name="current-password" 
+                       autocomplete="current-password" required
+                       placeholder="请输入当前密码" data-i18n-placeholder-zh="请输入当前密码" data-i18n-placeholder-en="Enter current password">
+            </div>
+            
+            <div class="form-group">
+                <label for="new-password" data-i18n-zh="新密码 *" data-i18n-en="New password *">新密码 *</label>
+                <input type="password" id="new-password" name="new-password"
+                       autocomplete="new-password" required
+                       minlength="8" maxlength="20"
+                       placeholder="请输入新密码" data-i18n-placeholder-zh="请输入新密码" data-i18n-placeholder-en="Enter new password">
+                <div class="field-hint" data-i18n-zh="密码长度为8-20个字符" data-i18n-en="Password must be 8-20 characters.">密码长度为8-20个字符</div>
+            </div>
+            
+            <div class="form-group">
+                <label for="confirm-password" data-i18n-zh="确认新密码 *" data-i18n-en="Confirm password *">确认新密码 *</label>
+                <input type="password" id="confirm-password" name="confirm-password"
+                       autocomplete="new-password" required
+                       placeholder="请再次输入新密码" data-i18n-placeholder-zh="请再次输入新密码" data-i18n-placeholder-en="Re-enter new password">
+            </div>
+            
+            <div class="form-actions">
+                <button type="submit" class="btn-action" data-i18n-zh="修改密码" data-i18n-en="Update password">
+                    修改密码
+                </button>
+                <button type="button" class="btn-modal-cancel" data-action="reset-password-form" data-i18n-zh="取消" data-i18n-en="Cancel">
+                    取消
+                </button>
+            </div>
+        </form>
+    </div>
+</section>

@@ -1,0 +1,883 @@
+{
+ "tag": "base-srv",
+ "segs": 145,
+ "ran": 145,
+ "rc_vector": [
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  124,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0
+ ],
+ "fail_set": [
+  115
+ ],
+ "internal_skip": [],
+ "rows": [
+  {
+   "seg": 1,
+   "rc": 0,
+   "cmd": "node tests/test_model_pricing.mjs"
+  },
+  {
+   "seg": 2,
+   "rc": 0,
+   "cmd": "node tests/test_ip_acl.mjs"
+  },
+  {
+   "seg": 3,
+   "rc": 0,
+   "cmd": "node tests/test_usage.mjs"
+  },
+  {
+   "seg": 4,
+   "rc": 0,
+   "cmd": "node tests/test_log_query.mjs"
+  },
+  {
+   "seg": 5,
+   "rc": 0,
+   "cmd": "node tests/test_rate_limit.mjs"
+  },
+  {
+   "seg": 6,
+   "rc": 0,
+   "cmd": "node tests/test_billing.mjs"
+  },
+  {
+   "seg": 7,
+   "rc": 0,
+   "cmd": "node tests/test_token_group.mjs"
+  },
+  {
+   "seg": 8,
+   "rc": 0,
+   "cmd": "node tests/test_model_rate_limit.mjs"
+  },
+  {
+   "seg": 9,
+   "rc": 0,
+   "cmd": "node tests/test_channel_health.mjs"
+  },
+  {
+   "seg": 10,
+   "rc": 0,
+   "cmd": "node tests/test_embeddings.mjs"
+  },
+  {
+   "seg": 11,
+   "rc": 0,
+   "cmd": "node tests/test_usage_data.mjs"
+  },
+  {
+   "seg": 12,
+   "rc": 0,
+   "cmd": "node tests/test_log_export.mjs"
+  },
+  {
+   "seg": 13,
+   "rc": 0,
+   "cmd": "node tests/test_channel_keys.mjs"
+  },
+  {
+   "seg": 14,
+   "rc": 0,
+   "cmd": "node tests/test_images.mjs"
+  },
+  {
+   "seg": 15,
+   "rc": 0,
+   "cmd": "node tests/test_audio.mjs"
+  },
+  {
+   "seg": 16,
+   "rc": 0,
+   "cmd": "node tests/test_rerank.mjs"
+  },
+  {
+   "seg": 17,
+   "rc": 0,
+   "cmd": "node tests/test_model_limit.mjs"
+  },
+  {
+   "seg": 18,
+   "rc": 0,
+   "cmd": "node tests/test_retry.mjs"
+  },
+  {
+   "seg": 19,
+   "rc": 0,
+   "cmd": "node tests/test_completions.mjs"
+  },
+  {
+   "seg": 20,
+   "rc": 0,
+   "cmd": "node tests/test_sse.mjs"
+  },
+  {
+   "seg": 21,
+   "rc": 0,
+   "cmd": "node tests/test_moderations.mjs"
+  },
+  {
+   "seg": 22,
+   "rc": 0,
+   "cmd": "node tests/test_gemini.mjs"
+  },
+  {
+   "seg": 23,
+   "rc": 0,
+   "cmd": "node tests/test_key_auto_disable.mjs"
+  },
+  {
+   "seg": 24,
+   "rc": 0,
+   "cmd": "node tests/test_model_endpoint.mjs"
+  },
+  {
+   "seg": 25,
+   "rc": 0,
+   "cmd": "node tests/test_channel_types.mjs"
+  },
+  {
+   "seg": 26,
+   "rc": 0,
+   "cmd": "node tests/test_responses_compaction.mjs"
+  },
+  {
+   "seg": 27,
+   "rc": 0,
+   "cmd": "node tests/test_engines_embeddings.mjs"
+  },
+  {
+   "seg": 28,
+   "rc": 0,
+   "cmd": "node tests/test_tool_proxy.mjs"
+  },
+  {
+   "seg": 29,
+   "rc": 0,
+   "cmd": "node tests/test_image_edits.mjs"
+  },
+  {
+   "seg": 30,
+   "rc": 0,
+   "cmd": "node tests/test_channel_adapter.mjs"
+  },
+  {
+   "seg": 31,
+   "rc": 0,
+   "cmd": "node tests/test_channel_vertex.mjs"
+  },
+  {
+   "seg": 32,
+   "rc": 0,
+   "cmd": "node tests/test_gap006_vertex.mjs"
+  },
+  {
+   "seg": 33,
+   "rc": 0,
+   "cmd": "node tests/test_channel_dify.mjs"
+  },
+  {
+   "seg": 34,
+   "rc": 0,
+   "cmd": "node tests/test_channel_baidu.mjs"
+  },
+  {
+   "seg": 35,
+   "rc": 0,
+   "cmd": "node tests/test_channel_cloudflare.mjs"
+  },
+  {
+   "seg": 36,
+   "rc": 0,
+   "cmd": "node tests/test_channel_tencent.mjs"
+  },
+  {
+   "seg": 37,
+   "rc": 0,
+   "cmd": "node tests/test_channel_baidu_v2.mjs"
+  },
+  {
+   "seg": 38,
+   "rc": 0,
+   "cmd": "node tests/test_channel_coze.mjs"
+  },
+  {
+   "seg": 39,
+   "rc": 0,
+   "cmd": "node tests/test_channel_ali.mjs"
+  },
+  {
+   "seg": 40,
+   "rc": 0,
+   "cmd": "node tests/test_channel_xunfei.mjs"
+  },
+  {
+   "seg": 41,
+   "rc": 0,
+   "cmd": "node tests/test_channel_mokaai.mjs"
+  },
+  {
+   "seg": 42,
+   "rc": 0,
+   "cmd": "node tests/test_channel_xinference.mjs"
+  },
+  {
+   "seg": 43,
+   "rc": 0,
+   "cmd": "node tests/test_gap007_remediation_wiring.mjs"
+  },
+  {
+   "seg": 44,
+   "rc": 0,
+   "cmd": "node tests/test_gap007_registry.mjs"
+  },
+  {
+   "seg": 45,
+   "rc": 0,
+   "cmd": "node tests/test_protocol_convert.mjs"
+  },
+  {
+   "seg": 46,
+   "rc": 0,
+   "cmd": "node tests/test_pricing_sync.mjs"
+  },
+  {
+   "seg": 47,
+   "rc": 0,
+   "cmd": "node tests/test_channel_priority.mjs"
+  },
+  {
+   "seg": 48,
+   "rc": 0,
+   "cmd": "node tests/test_square_usage.mjs"
+  },
+  {
+   "seg": 49,
+   "rc": 0,
+   "cmd": "node tests/test_gap023_pat_wiring.mjs"
+  },
+  {
+   "seg": 50,
+   "rc": 0,
+   "cmd": "node tests/test_gap023_access_tokens.mjs"
+  },
+  {
+   "seg": 51,
+   "rc": 0,
+   "cmd": "node tests/test_gap034_token.mjs"
+  },
+  {
+   "seg": 52,
+   "rc": 0,
+   "cmd": "node tests/test_gap034_remediation.mjs"
+  },
+  {
+   "seg": 53,
+   "rc": 0,
+   "cmd": "node tests/test_gap035_model_whitelist.mjs"
+  },
+  {
+   "seg": 54,
+   "rc": 0,
+   "cmd": "node tests/test_gap054_relay_pipeline.mjs"
+  },
+  {
+   "seg": 55,
+   "rc": 0,
+   "cmd": "node tests/test_gap031_log_fields.mjs"
+  },
+  {
+   "seg": 56,
+   "rc": 0,
+   "cmd": "node tests/test_billing_expr_gap037.mjs"
+  },
+  {
+   "seg": 57,
+   "rc": 0,
+   "cmd": "node tests/test_violation_fee_gap037.mjs"
+  },
+  {
+   "seg": 58,
+   "rc": 0,
+   "cmd": "node tests/test_model_pricing_admin_gap037.mjs"
+  },
+  {
+   "seg": 59,
+   "rc": 0,
+   "cmd": "node tests/test_ratio_sync_gap037.mjs"
+  },
+  {
+   "seg": 60,
+   "rc": 0,
+   "cmd": "node tests/test_system_ops_gap039.mjs"
+  },
+  {
+   "seg": 61,
+   "rc": 0,
+   "cmd": "node tests/test_gap040_public_surface.mjs"
+  },
+  {
+   "seg": 62,
+   "rc": 0,
+   "cmd": "node tests/test_settlement_tiered_gap037.mjs"
+  },
+  {
+   "seg": 63,
+   "rc": 0,
+   "cmd": "node tests/test_dashboard_billing.mjs"
+  },
+  {
+   "seg": 64,
+   "rc": 0,
+   "cmd": "node tests/test_gap036_model_admin.mjs"
+  },
+  {
+   "seg": 65,
+   "rc": 0,
+   "cmd": "node tests/test_tasks_video.mjs"
+  },
+  {
+   "seg": 66,
+   "rc": 0,
+   "cmd": "node tests/test_gap001_wiring.mjs"
+  },
+  {
+   "seg": 67,
+   "rc": 0,
+   "cmd": "node tests/test_gap003_e2e.mjs"
+  },
+  {
+   "seg": 68,
+   "rc": 0,
+   "cmd": "node tests/test_gap003_unit.mjs"
+  },
+  {
+   "seg": 69,
+   "rc": 0,
+   "cmd": "node tests/test_gap003_module.mjs"
+  },
+  {
+   "seg": 70,
+   "rc": 0,
+   "cmd": "node tests/test_gap003_wiring.mjs"
+  },
+  {
+   "seg": 71,
+   "rc": 0,
+   "cmd": "node tests/test_gap003_plugins.mjs"
+  },
+  {
+   "seg": 72,
+   "rc": 0,
+   "cmd": "node tests/test_gap003_reaudit.mjs"
+  },
+  {
+   "seg": 73,
+   "rc": 0,
+   "cmd": "node tests/test_gap002_wiring.mjs"
+  },
+  {
+   "seg": 74,
+   "rc": 0,
+   "cmd": "node tests/test_gap002_refund.mjs"
+  },
+  {
+   "seg": 75,
+   "rc": 0,
+   "cmd": "node tests/test_realtime_ws_gap009.mjs"
+  },
+  {
+   "seg": 76,
+   "rc": 0,
+   "cmd": "node tests/test_gap010_responses_ws.mjs"
+  },
+  {
+   "seg": 77,
+   "rc": 0,
+   "cmd": "node tests/test_playground.mjs"
+  },
+  {
+   "seg": 78,
+   "rc": 0,
+   "cmd": "node tests/test_gap014_topup.mjs"
+  },
+  {
+   "seg": 79,
+   "rc": 0,
+   "cmd": "node tests/test_gap004_mj.mjs"
+  },
+  {
+   "seg": 80,
+   "rc": 0,
+   "cmd": "node tests/test_gap004_mj_poll.mjs"
+  },
+  {
+   "seg": 81,
+   "rc": 0,
+   "cmd": "node tests/test_gap004_mj_admin.mjs"
+  },
+  {
+   "seg": 82,
+   "rc": 0,
+   "cmd": "node tests/test_gap008_advancedcustom.mjs"
+  },
+  {
+   "seg": 83,
+   "rc": 0,
+   "cmd": "node tests/test_gap029_2fa_admin.mjs"
+  },
+  {
+   "seg": 84,
+   "rc": 0,
+   "cmd": "node tests/test_gap008_plugins_part2.mjs"
+  },
+  {
+   "seg": 85,
+   "rc": 0,
+   "cmd": "node tests/test_gap050_hotpath_cache.mjs"
+  },
+  {
+   "seg": 86,
+   "rc": 0,
+   "cmd": "node tests/test_gap051_channel_affinity.mjs"
+  },
+  {
+   "seg": 87,
+   "rc": 0,
+   "cmd": "node tests/test_gap053_cron.mjs"
+  },
+  {
+   "seg": 88,
+   "rc": 0,
+   "cmd": "node tests/test_gap052_auto_groups.mjs"
+  },
+  {
+   "seg": 89,
+   "rc": 0,
+   "cmd": "node tests/test_gap055_followups.mjs"
+  },
+  {
+   "seg": 90,
+   "rc": 0,
+   "cmd": "node tests/test_gap021_sessions.mjs"
+  },
+  {
+   "seg": 91,
+   "rc": 0,
+   "cmd": "node tests/test_gap027_auth_supplement.mjs"
+  },
+  {
+   "seg": 92,
+   "rc": 0,
+   "cmd": "python3 tests/test_gap057_route_diff.py"
+  },
+  {
+   "seg": 93,
+   "rc": 0,
+   "cmd": "node tests/test_gap028_rate_limits.mjs"
+  },
+  {
+   "seg": 94,
+   "rc": 0,
+   "cmd": "node tests/test_gap020_security.mjs"
+  },
+  {
+   "seg": 95,
+   "rc": 0,
+   "cmd": "node tests/test_channel_azure.mjs"
+  },
+  {
+   "seg": 96,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_channel_azure.mjs"
+  },
+  {
+   "seg": 97,
+   "rc": 0,
+   "cmd": "node tests/test_channel_ollama.mjs"
+  },
+  {
+   "seg": 98,
+   "rc": 0,
+   "cmd": "node tests/test_channel_bedrock.mjs"
+  },
+  {
+   "seg": 99,
+   "rc": 0,
+   "cmd": "node tests/test_channel_cohere.mjs"
+  },
+  {
+   "seg": 100,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_module_ollama.mjs"
+  },
+  {
+   "seg": 101,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_module_bedrock.mjs"
+  },
+  {
+   "seg": 102,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_module_cohere.mjs"
+  },
+  {
+   "seg": 103,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_registry.mjs"
+  },
+  {
+   "seg": 104,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_entry_adapter.mjs"
+  },
+  {
+   "seg": 105,
+   "rc": 0,
+   "cmd": "node --test tests/test_gap005_loader_hook.mjs"
+  },
+  {
+   "seg": 106,
+   "rc": 0,
+   "cmd": "node tests/test_gap005_production_wiring.mjs"
+  },
+  {
+   "seg": 107,
+   "rc": 0,
+   "cmd": "node tests/test_authz_gap024.mjs"
+  },
+  {
+   "seg": 108,
+   "rc": 0,
+   "cmd": "node tests/test_gap025_channel_fields.mjs"
+  },
+  {
+   "seg": 109,
+   "rc": 0,
+   "cmd": "node tests/test_channel_ops_gap026.mjs"
+  },
+  {
+   "seg": 110,
+   "rc": 0,
+   "cmd": "node tests/test_channel_ops_gap026_p2.mjs"
+  },
+  {
+   "seg": 111,
+   "rc": 0,
+   "cmd": "node tests/test_channel_ops_gap026_p3.mjs"
+  },
+  {
+   "seg": 112,
+   "rc": 0,
+   "cmd": "node tests/test_channel_ops_gap026_p4.mjs"
+  },
+  {
+   "seg": 113,
+   "rc": 0,
+   "cmd": "node tests/test_gap013a_wiring.mjs"
+  },
+  {
+   "seg": 114,
+   "rc": 0,
+   "cmd": "node tests/test_subscription_payment_unit.mjs"
+  },
+  {
+   "seg": 115,
+   "rc": 124,
+   "cmd": "node tests/test_subscription_payment.mjs"
+  },
+  {
+   "seg": 116,
+   "rc": 0,
+   "cmd": "node tests/test_gap013_reaudit.mjs"
+  },
+  {
+   "seg": 117,
+   "rc": 0,
+   "cmd": "node tests/test_gap032_route_matrix.mjs"
+  },
+  {
+   "seg": 118,
+   "rc": 0,
+   "cmd": "node tests/test_gap032.mjs"
+  },
+  {
+   "seg": 119,
+   "rc": 0,
+   "cmd": "node tests/test_gap032_route_matrix_e2e.mjs $GAP_E2E_BASE"
+  },
+  {
+   "seg": 120,
+   "rc": 0,
+   "cmd": "node tests/test_gap033_topup_matrix.mjs"
+  },
+  {
+   "seg": 121,
+   "rc": 0,
+   "cmd": "node tests/test_gap033_topup_matrix_e2e.mjs $GAP_E2E_BASE"
+  },
+  {
+   "seg": 122,
+   "rc": 0,
+   "cmd": "node tests/test_security.mjs"
+  },
+  {
+   "seg": 123,
+   "rc": 0,
+   "cmd": "node tests/test_webauthn.mjs"
+  },
+  {
+   "seg": 124,
+   "rc": 0,
+   "cmd": "node tests/test_passkey_core.mjs"
+  },
+  {
+   "seg": 125,
+   "rc": 0,
+   "cmd": "node tests/test_passkey_domains.mjs"
+  },
+  {
+   "seg": 126,
+   "rc": 0,
+   "cmd": "node tests/test_passkey_flow.mjs"
+  },
+  {
+   "seg": 127,
+   "rc": 0,
+   "cmd": "node tests/test_passkey_login_verification.mjs"
+  },
+  {
+   "seg": 128,
+   "rc": 0,
+   "cmd": "node tests/test_passkey_settings_audit.mjs"
+  },
+  {
+   "seg": 129,
+   "rc": 0,
+   "cmd": "node tests/test_gap022_wiring.mjs"
+  },
+  {
+   "seg": 130,
+   "rc": 0,
+   "cmd": "node tests/test_gap030_user_fields.mjs"
+  },
+  {
+   "seg": 131,
+   "rc": 0,
+   "cmd": "node tests/test_gap056_data_ops.mjs"
+  },
+  {
+   "seg": 132,
+   "rc": 0,
+   "cmd": "node tests/test_gap038_option.mjs"
+  },
+  {
+   "seg": 133,
+   "rc": 0,
+   "cmd": "node --test tests/test_option_registry.mjs"
+  },
+  {
+   "seg": 134,
+   "rc": 0,
+   "cmd": "node tests/test_safe_quota.mjs"
+  },
+  {
+   "seg": 135,
+   "rc": 0,
+   "cmd": "node tests/test_gap056_preagg.mjs"
+  },
+  {
+   "seg": 136,
+   "rc": 0,
+   "cmd": "node tests/test_gap033_oauth_subset.mjs"
+  },
+  {
+   "seg": 137,
+   "rc": 0,
+   "cmd": "node tests/test_responses_claude_first_user.mjs"
+  },
+  {
+   "seg": 138,
+   "rc": 0,
+   "cmd": "node tests/test_schema_flatten.mjs"
+  },
+  {
+   "seg": 139,
+   "rc": 0,
+   "cmd": "node tests/test_usage_alias.mjs"
+  },
+  {
+   "seg": 140,
+   "rc": 0,
+   "cmd": "node tests/test_endpoint_types.mjs"
+  },
+  {
+   "seg": 141,
+   "rc": 0,
+   "cmd": "node tests/test_parallel_tool_calls.mjs"
+  },
+  {
+   "seg": 142,
+   "rc": 0,
+   "cmd": "node tests/test_credential_scan_guard.mjs"
+  },
+  {
+   "seg": 143,
+   "rc": 0,
+   "cmd": "node tests/test_ssrf_residual_fix.mjs"
+  },
+  {
+   "seg": 144,
+   "rc": 0,
+   "cmd": "node tests/test_ssrf_r6_fix.mjs"
+  },
+  {
+   "seg": 145,
+   "rc": 0,
+   "cmd": "node tests/test_ssrf_ops_hatches.mjs"
+  }
+ ]
+}

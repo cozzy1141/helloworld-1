@@ -1,0 +1,52 @@
+<!-- 余额管理页面 -->
+<section id="view-balance" class="view-section">
+    <div class="section-header">
+        <h2 class="section-title" data-i18n-zh="余额管理" data-i18n-en="Balance">余额管理</h2>
+        <div class="section-desc" data-i18n-zh="查看账户余额与充值记录" data-i18n-en="Review balance and top-up history.">查看账户余额与充值记录</div>
+    </div>
+    
+    <div class="balance-summary">
+        <div class="balance-label" data-i18n-zh="当前可用余额" data-i18n-en="Available balance">当前可用余额</div>
+        <div class="balance-value" id="balance-big-display">$0.00</div>
+        <div class="balance-actions">
+            <button class="btn-action balance-action" data-action="open-topup-modal" data-i18n-zh="立即充值" data-i18n-en="Top up now">立即充值</button>
+            <button class="btn-text btn-text-outline" data-action="show-topup-history" data-i18n-zh="充值记录" data-i18n-en="Top-up history">充值记录</button>
+        </div>
+    </div>
+
+    <!-- 每日签到卡片 (iteration 5) —— 由 /config.checkinEnabled 控制显隐 -->
+    <div class="checkin-card is-hidden" id="checkin-card">
+        <div class="checkin-info">
+            <span class="checkin-title" data-i18n-zh="每日签到" data-i18n-en="Daily check-in">每日签到</span>
+            <span class="checkin-desc" id="checkin-desc" data-i18n-zh="每天领取免费额度" data-i18n-en="Claim free credits every day">每天领取免费额度</span>
+        </div>
+        <button class="btn-action balance-action" id="checkin-btn" data-action="do-checkin" data-i18n-zh="立即签到" data-i18n-en="Check in">立即签到</button>
+    </div>
+
+    <!-- 充值记录表格 -->
+    <div id="topup-history-container" class="topup-history is-hidden">
+        <h3 class="history-title" data-i18n-zh="充值记录" data-i18n-en="Top-up history">充值记录</h3>
+        <div class="table-scroll">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th data-i18n-zh="时间" data-i18n-en="Time">时间</th>
+                        <th data-i18n-zh="充值额度" data-i18n-en="Credits">充值额度</th>
+                        <th data-i18n-zh="支付金额" data-i18n-en="Amount">支付金额</th>
+                        <th data-i18n-zh="支付方式" data-i18n-en="Method">支付方式</th>
+                        <th data-i18n-zh="交易号" data-i18n-en="Reference">交易号</th>
+                        <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                    </tr>
+                </thead>
+                <tbody id="topup-history-body">
+                    <tr><td colspan="6" class="table-empty-cell" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</td></tr>
+                </tbody>
+            </table>
+        </div>
+        <div class="pagination-controls is-hidden" id="topup-pagination">
+            <button class="btn-page" id="topup-prev-btn" data-action="topup-prev" data-i18n-zh="上一页" data-i18n-en="Prev">上一页</button>
+            <span class="page-info" id="topup-page-info">第 1 / 1 页</span>
+            <button class="btn-page" id="topup-next-btn" data-action="topup-next" data-i18n-zh="下一页" data-i18n-en="Next">下一页</button>
+        </div>
+    </div>
+</section>

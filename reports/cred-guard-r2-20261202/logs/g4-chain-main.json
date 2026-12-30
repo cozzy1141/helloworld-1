@@ -1,0 +1,1028 @@
+{
+  "root": "/tmp/r2-main",
+  "segments": 144,
+  "chainSha256": "4f0dbb6f9672a12485cbd86b97943f1618f3adbc0b6dd870889b789ff15d939e",
+  "ranAll": 144,
+  "failed": [
+    115
+  ],
+  "failDetail": [
+    {
+      "index": 115,
+      "cmd": "node tests/test_subscription_payment.mjs",
+      "rc": 2,
+      "tail": "    at node:internal/deps/undici/undici:15456:13 |     at process.processTicksAndRejections (node:internal/process/task_queues:103:5) |     at async http (file:///tmp/r2-main/tests/test_subscription_payment.mjs:139:11) |     at async file:///tmp/r2-main/tests/test_subscription_payment.mjs:216:18"
+    }
+  ],
+  "wallMs": 51864,
+  "rows": [
+    {
+      "index": 1,
+      "cmd": "node tests/test_model_pricing.mjs",
+      "rc": 0,
+      "ms": 122,
+      "tail": "  ok  - loadModelPricing with no rows equals defaults |   ok  - DEFAULT_CACHE_RATIO / DEFAULT_CREATE_CACHE_RATIO match upstream |  | 42 passed, 0 failed"
+    },
+    {
+      "index": 2,
+      "cmd": "node tests/test_ip_acl.mjs",
+      "rc": 0,
+      "ms": 66,
+      "tail": "  ok  - null client -> denied |   ok  - one of several entries matches |  | == RESULT: 40 passed, 0 failed =="
+    },
+    {
+      "index": 3,
+      "cmd": "node tests/test_usage.mjs",
+      "rc": 0,
+      "ms": 75,
+      "tail": "  ok  - unlimited token total math |   ok  - numeric strings coerced |  | == RESULT: 29 passed, 0 failed =="
+    },
+    {
+      "index": 4,
+      "cmd": "node tests/test_log_query.mjs",
+      "rc": 0,
+      "ms": 77,
+      "tail": "  ok  - capped at MAX_CLEANUP_BATCH |   ok  - negative -> default |  | == RESULT: 42 passed, 0 failed =="
+    },
+    {
+      "index": 5,
+      "cmd": "node tests/test_rate_limit.mjs",
+      "rc": 0,
+      "ms": 87,
+      "tail": "  ok  - invalid row values are treated as empty |   ok  - invalid max/duration fall back safely |  | == RESULT: 36 passed, 0 failed =="
+    },
+    {
+      "index": 6,
+      "cmd": "node tests/test_billing.mjs",
+      "rc": 0,
+      "ms": 253,
+      "tail": "  ok  - finalize runs when the client cancels mid-stream |   ok  - null usage on an empty stream still finalizes (bills prompt only) |  | 16 passed, 0 failed"
+    },
+    {
+      "index": 7,
+      "cmd": "node tests/test_token_group.mjs",
+      "rc": 0,
+      "ms": 89,
+      "tail": "  ok  - request-time validation fails closed after a group is removed |   ok  - token group remains compatible with billingRatio |  | 16 passed, 0 failed"
+    },
+    {
+      "index": 8,
+      "cmd": "node tests/test_model_rate_limit.mjs",
+      "rc": 0,
+      "ms": 81,
+      "tail": "    at admitModelRequest (file:///tmp/r2-main/src/model_rate_limit.js:411:28) |     at file:///tmp/r2-main/tests/test_model_rate_limit.mjs:333:19 |     at ta (file:///tmp/r2-main/tests/test_model_rate_limit.mjs:25:15) |     at file:///tmp/r2-main/tests/test_model_rate_limit.mjs:331:7"
+    },
+    {
+      "index": 9,
+      "cmd": "node tests/test_channel_health.mjs",
+      "rc": 0,
+      "ms": 83,
+      "tail": "== Cloudflare Workers bounds == |   ok  - fan-out per invocation stays inside the subrequest budget |  | 43 passed, 0 failed"
+    },
+    {
+      "index": 10,
+      "cmd": "node tests/test_embeddings.mjs",
+      "rc": 0,
+      "ms": 94,
+      "tail": "  ok  - never reports completion tokens for embeddings |   ok  - embedding models are priced by prompt tokens only (upstream ratio math) |  | 22 passed, 0 failed"
+    },
+    {
+      "index": 11,
+      "cmd": "node tests/test_usage_data.mjs",
+      "rc": 0,
+      "ms": 71,
+      "tail": "  ok  - totals and distinct model count |   ok  - empty input yields zero totals |  | == RESULT: 43 passed, 0 failed =="
+    },
+    {
+      "index": 12,
+      "cmd": "node tests/test_log_export.mjs",
+      "rc": 0,
+      "ms": 249,
+      "tail": "  ok  - reads the id the relay attached to the header bag |   ok  - missing / malformed ids yield empty |  | 59 passed, 0 failed"
+    },
+    {
+      "index": 13,
+      "cmd": "node tests/test_channel_keys.mjs",
+      "rc": 0,
+      "ms": 91,
+      "tail": "== Cloudflare Workers bounds == |   ok  - pool limits stay inside header/CPU/memory budgets |  | 35 passed, 0 failed"
+    },
+    {
+      "index": 14,
+      "cmd": "node tests/test_images.mjs",
+      "rc": 0,
+      "ms": 122,
+      "tail": "  ok  - insufficient wallet rejects the reservation and rolls the hold back |   ok  - a free image plan skips the wallet entirely |  | 31 passed, 0 failed"
+    },
+    {
+      "index": 15,
+      "cmd": "node tests/test_audio.mjs",
+      "rc": 0,
+      "ms": 111,
+      "tail": "  ok  - soft error envelope detected |   ok  - audio usage extracted from both OpenAI naming conventions |  | 26 passed, 0 failed"
+    },
+    {
+      "index": 16,
+      "cmd": "node tests/test_rerank.mjs",
+      "rc": 0,
+      "ms": 107,
+      "tail": "== billing oracle (prompt-only, mirrors embeddings) == |   ok  - computeQuota uses prompt tokens x model_ratio x group |  | 22 passed, 0 failed"
+    },
+    {
+      "index": 17,
+      "cmd": "node tests/test_model_limit.mjs",
+      "rc": 0,
+      "ms": 102,
+      "tail": "  ok  - wildcard entries are literal (upstream map lookup, no glob) |   ok  - literal wildcard entry still matches its own formatted name |  | 33 passed, 0 failed"
+    },
+    {
+      "index": 18,
+      "cmd": "node tests/test_retry.mjs",
+      "rc": 0,
+      "ms": 165,
+      "tail": "  PASS runRelay default-off = single attempt, same channel |   PASS runRelay fails over to a second channel on retryable 500 |  | == test_retry: 35 passed, 0 failed =="
+    },
+    {
+      "index": 19,
+      "cmd": "node tests/test_completions.mjs",
+      "rc": 0,
+      "ms": 102,
+      "tail": "== billing oracle == |   ok  - prompt+completion tokens billed with model ratio and group |  | 35 passed, 0 failed"
+    },
+    {
+      "index": 20,
+      "cmd": "node tests/test_sse.mjs",
+      "rc": 0,
+      "ms": 15394,
+      "tail": "  PASS passthroughUpstreamStream with env: headers + idle timeout wired |   PASS passthroughUpstreamStream without env: legacy faithful relay |  | == test_sse: 13 passed, 0 failed =="
+    },
+    {
+      "index": 21,
+      "cmd": "node tests/test_moderations.mjs",
+      "rc": 0,
+      "ms": 84,
+      "tail": "== billing oracle == |   ok  - prompt-only tokens billed with model ratio 0.1 and group multiplier |  | 26 passed, 0 failed"
+    },
+    {
+      "index": 22,
+      "cmd": "node tests/test_gemini.mjs",
+      "rc": 0,
+      "ms": 220,
+      "tail": "  ok  - Gemini usage quotes the upstream oracle: 100/40 cached/50 out = 313 |   ok  - Gemini channel type matches upstream constant 24 |  | 36 passed, 0 failed"
+    },
+    {
+      "index": 23,
+      "cmd": "node tests/test_key_auto_disable.mjs",
+      "rc": 0,
+      "ms": 94,
+      "tail": "test_key_auto_disable: 20 passed"
+    },
+    {
+      "index": 24,
+      "cmd": "node tests/test_model_endpoint.mjs",
+      "rc": 0,
+      "ms": 57,
+      "tail": "  ok  - Anthropic shape matches upstream RFC3339 timestamp |   ok  - not-found envelope is OpenAI-shaped and typed |  | == RESULT: 15 passed, 0 failed =="
+    },
+    {
+      "index": 25,
+      "cmd": "node tests/test_channel_types.mjs",
+      "rc": 0,
+      "ms": 48,
+      "tail": "  ok  - unknown protocol keeps legacy defaults |   ok  - options are fresh arrays |  | == RESULT: 12 passed, 0 failed =="
+    },
+    {
+      "index": 26,
+      "cmd": "node tests/test_responses_compaction.mjs",
+      "rc": 0,
+      "ms": 48,
+      "tail": "  ok  - non-object body becomes {} |   ok  - source is not mutated |  | == RESULT: 7 passed, 0 failed =="
+    },
+    {
+      "index": 27,
+      "cmd": "node tests/test_engines_embeddings.mjs",
+      "rc": 0,
+      "ms": 48,
+      "tail": "  ok  - missing vectors -> null |   ok  - engines selection allows Gemini + OpenAI-compatible |  | == RESULT: 12 passed, 0 failed =="
+    },
+    {
+      "index": 28,
+      "cmd": "node tests/test_tool_proxy.mjs",
+      "rc": 0,
+      "ms": 58,
+      "tail": "  ok  - prompt estimate fallback |   ok  - larger body costs more |  | == RESULT: 6 passed, 0 failed =="
+    },
+    {
+      "index": 29,
+      "cmd": "node tests/test_image_edits.mjs",
+      "rc": 0,
+      "ms": 122,
+      "tail": "  ok  - invalid n becomes NaN and normalize rejects it |   ok  - normalized edit request can be priced |  | == RESULT: 4 passed, 0 failed =="
+    },
+    {
+      "index": 30,
+      "cmd": "node tests/test_channel_adapter.mjs",
+      "rc": 0,
+      "ms": 78,
+      "tail": "  ok  - registerConverter rejects bad arguments |   ok  - native channel types per protocol |  | == RESULT: 16 passed, 0 failed =="
+    },
+    {
+      "index": 31,
+      "cmd": "node tests/test_channel_vertex.mjs",
+      "rc": 0,
+      "ms": 241,
+      "tail": "  ok  - softError takes the real status from the envelope |   ok  - adapter object implements the unified contract |  | == RESULT: 30 passed, 0 failed =="
+    },
+    {
+      "index": 32,
+      "cmd": "node tests/test_gap006_vertex.mjs",
+      "rc": 0,
+      "ms": 427,
+      "tail": "  ok  - production facade uses the publisher URL and header-based API key |   ok  - production facade prepares a service-account request through KV |  | == RESULT: 17 passed, 0 failed =="
+    },
+    {
+      "index": 33,
+      "cmd": "node tests/test_channel_dify.mjs",
+      "rc": 0,
+      "ms": 152,
+      "tail": "  ok  - errors: Dify {code,message} keeps the provider wording and code |   ok  - stream: message/agent_message deltas, message_end usage, error events |  | == RESULT: 6 passed, 0 failed =="
+    },
+    {
+      "index": 34,
+      "cmd": "node tests/test_channel_baidu.mjs",
+      "rc": 0,
+      "ms": 161,
+      "tail": "  ok  - errors: token-exchange and in-body error_code keep Baidu semantics |   ok  - stream: Wenxin SSE result/is_end → OpenAI chunks + final usage |  | == RESULT: 6 passed, 0 failed =="
+    },
+    {
+      "index": 35,
+      "cmd": "node tests/test_channel_cloudflare.mjs",
+      "rc": 0,
+      "ms": 153,
+      "tail": "  ok  - errors: Cloudflare {success:false, errors:[…]} keeps native code |   ok  - stream: Workers AI SSE response deltas → OpenAI chunks |  | == RESULT: 6 passed, 0 failed =="
+    },
+    {
+      "index": 36,
+      "cmd": "node tests/test_channel_tencent.mjs",
+      "rc": 0,
+      "ms": 162,
+      "tail": "  ok  - error semantics: in-body Response.Error and HTTP failures keep the code |   ok  - stream parsing: Tencent SSE → OpenAI deltas, finish and usage |  | == RESULT: 6 passed, 0 failed =="
+    },
+    {
+      "index": 37,
+      "cmd": "node tests/test_channel_baidu_v2.mjs",
+      "rc": 0,
+      "ms": 169,
+      "tail": "  ok  - error semantics: error.code / error_code survive HTTP and HTTP 200 failures |   ok  - stream parsing: Qianfan SSE deltas, finish_reason and final usage |  | == RESULT: 5 passed, 0 failed =="
+    },
+    {
+      "index": 38,
+      "cmd": "node tests/test_channel_coze.mjs",
+      "rc": 0,
+      "ms": 176,
+      "tail": "  ok  - error semantics: Coze code/msg and HTTP failures are preserved |   ok  - stream parsing: split event/data pairs → OpenAI deltas, finish and error |  | == RESULT: 5 passed, 0 failed =="
+    },
+    {
+      "index": 39,
+      "cmd": "node tests/test_channel_ali.mjs",
+      "rc": 0,
+      "ms": 157,
+      "tail": "  ok  - responses: OpenAI chat passthrough, rerank mapping, 200-with-code failure |   ok  - stream: DashScope SSE frames are rewritten as OpenAI chunks |  | == RESULT: 5 passed, 0 failed =="
+    },
+    {
+      "index": 40,
+      "cmd": "node tests/test_channel_xunfei.mjs",
+      "rc": 0,
+      "ms": 159,
+      "tail": "  ok  - completeChat: error frame and failed handshake are mapped |   ok  - stream: Spark frames become OpenAI SSE chunks |  | == RESULT: 7 passed, 0 failed =="
+    },
+    {
+      "index": 41,
+      "cmd": "node tests/test_channel_mokaai.mjs",
+      "rc": 0,
+      "ms": 148,
+      "tail": "  ok  - responses: OpenAI chat, embeddings and error_code envelopes |   ok  - stream: MokaAI SSE frames become OpenAI chunks |  | == RESULT: 4 passed, 0 failed =="
+    },
+    {
+      "index": 42,
+      "cmd": "node tests/test_channel_xinference.mjs",
+      "rc": 0,
+      "ms": 156,
+      "tail": "  ok  - responses: native rerank documents, usage and OpenAI chat |   ok  - stream: OpenAI-shaped SSE is still rewritten uniformly |  | == RESULT: 4 passed, 0 failed =="
+    },
+    {
+      "index": 43,
+      "cmd": "node tests/test_gap007_remediation_wiring.mjs",
+      "rc": 0,
+      "ms": 246,
+      "tail": "  ok  - test:unit registers the four vendor suites and the wiring suite |   ok  - installed handle is reusable by channel/test tooling |  | == RESULT: 7 passed, 0 failed =="
+    },
+    {
+      "index": 44,
+      "cmd": "node tests/test_gap007_registry.mjs",
+      "rc": 0,
+      "ms": 82,
+      "tail": "  ok  - installed handle exposes the complete audited set |   ok  - select plan lists only chat vendors (video/task types excluded) |  | == RESULT: 4 passed, 0 failed =="
+    },
+    {
+      "index": 45,
+      "cmd": "node tests/test_protocol_convert.mjs",
+      "rc": 0,
+      "ms": 189,
+      "tail": "  ok  - an invalid Gemini partialArgs path fails the converted stream |   ok  - accumulated Gemini calls reach Anthropic clients as one tool_use block |  | == RESULT: 35 passed, 0 failed =="
+    },
+    {
+      "index": 46,
+      "cmd": "node tests/test_pricing_sync.mjs",
+      "rc": 0,
+      "ms": 94,
+      "tail": "== helpers == |   ok  - roundRatio rounds to 6 decimals |  | pricing_sync: 41 passed, 0 failed"
+    },
+    {
+      "index": 47,
+      "cmd": "node tests/test_channel_priority.mjs",
+      "rc": 0,
+      "ms": 89,
+      "tail": "  ok  - stale revision -> ERR_CONFLICT |   ok  - full commit then undo restores original revision |  | channel_priority: 30 passed, 0 failed"
+    },
+    {
+      "index": 48,
+      "cmd": "node tests/test_square_usage.mjs",
+      "rc": 0,
+      "ms": 246,
+      "tail": "  ok  - route: does not shadow neighbouring /api/models paths |   ok  - access_token: GET /api/models/square_usage -> log:read |  | 18 passed, 0 failed"
+    },
+    {
+      "index": 49,
+      "cmd": "node tests/test_gap023_pat_wiring.mjs",
+      "rc": 0,
+      "ms": 567,
+      "tail": " | 17/17 passed | (node:384475) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 50,
+      "cmd": "node tests/test_gap023_access_tokens.mjs",
+      "rc": 0,
+      "ms": 386,
+      "tail": " | 10/10 passed | (node:384492) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 51,
+      "cmd": "node tests/test_gap034_token.mjs",
+      "rc": 0,
+      "ms": 611,
+      "tail": " | 20/20 passed | (node:384505) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 52,
+      "cmd": "node tests/test_gap034_remediation.mjs",
+      "rc": 0,
+      "ms": 153,
+      "tail": "# todo 0 | # duration_ms 46.67618 | (node:384522) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 53,
+      "cmd": "node tests/test_gap035_model_whitelist.mjs",
+      "rc": 0,
+      "ms": 248,
+      "tail": " | 47/47 passed | (node:384534) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 54,
+      "cmd": "node tests/test_gap054_relay_pipeline.mjs",
+      "rc": 0,
+      "ms": 162,
+      "tail": "ok 12 - error envelope keeps type/code and adds the request id only when asked | ok 13 - upstream error passthrough preserves status, body, content-type and retry-after |  | 13/13 passed"
+    },
+    {
+      "index": 55,
+      "cmd": "node tests/test_gap031_log_fields.mjs",
+      "rc": 0,
+      "ms": 249,
+      "tail": " | GAP-031 unit: 12 passed, 0 failed | (node:384556) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 56,
+      "cmd": "node tests/test_billing_expr_gap037.mjs",
+      "rc": 0,
+      "ms": 107,
+      "tail": "  ok  - invalidateExprCache keeps results stable |   ok  - cached and fresh compiles agree on traces |  | billing_expr: 57 passed, 0 failed"
+    },
+    {
+      "index": 57,
+      "cmd": "node tests/test_violation_fee_gap037.mjs",
+      "rc": 0,
+      "ms": 64,
+      "tail": "  ok  - unrelated errors and zero fee are no-ops |   ok  - missing DB/user never throws |  | violation_fee: 18 passed, 0 failed"
+    },
+    {
+      "index": 58,
+      "cmd": "node tests/test_model_pricing_admin_gap037.mjs",
+      "rc": 0,
+      "ms": 130,
+      "tail": "  ok  - findMissingModels returns sorted unique unknown names |   ok  - readModelPricingMaps ignores malformed rows |  | model_pricing_admin: 21 passed, 0 failed"
+    },
+    {
+      "index": 59,
+      "cmd": "node tests/test_ratio_sync_gap037.mjs",
+      "rc": 0,
+      "ms": 61,
+      "tail": "ok   exposedRatioConfigData keeps five maps plus billing only | ok   models.dev endpoint shorthand resolves to api.json |  | 30 passed, 0 failed"
+    },
+    {
+      "index": 60,
+      "cmd": "node tests/test_system_ops_gap039.mjs",
+      "rc": 0,
+      "ms": 94,
+      "tail": " | 18 passed, 0 failed | (node:384601) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 61,
+      "cmd": "node tests/test_gap040_public_surface.mjs",
+      "rc": 0,
+      "ms": 164,
+      "tail": " | 22 passed, 0 failed | (node:384609) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 62,
+      "cmd": "node tests/test_settlement_tiered_gap037.mjs",
+      "rc": 0,
+      "ms": 86,
+      "tail": "ok   request rules select a multiplier | ok   loadModelPricing reads billing maps and ignores malformed rows |  | 10 passed, 0 failed"
+    },
+    {
+      "index": 63,
+      "cmd": "node tests/test_dashboard_billing.mjs",
+      "rc": 0,
+      "ms": 240,
+      "tail": " | == RESULT: 22 passed, 0 failed, 1 skipped == | (node:384626) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 64,
+      "cmd": "node tests/test_gap036_model_admin.mjs",
+      "rc": 0,
+      "ms": 228,
+      "tail": " | 15 passed, 0 failed | (node:384643) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 65,
+      "cmd": "node tests/test_tasks_video.mjs",
+      "rc": 0,
+      "ms": 474,
+      "tail": "test_tasks_video: 55 passed, 0 failed | (node:384652) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created) | task task_c7e978275fe08d51400a0d76d39c75d4 poll failed network down"
+    },
+    {
+      "index": 66,
+      "cmd": "node tests/test_gap001_wiring.mjs",
+      "rc": 0,
+      "ms": 630,
+      "tail": " | GAP-001 wiring: 19 passed, 0 failed | (node:384665) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 67,
+      "cmd": "node tests/test_gap003_e2e.mjs",
+      "rc": 0,
+      "ms": 580,
+      "tail": " | 24 passed, 0 failed | (node:384682) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 68,
+      "cmd": "node tests/test_gap003_unit.mjs",
+      "rc": 0,
+      "ms": 444,
+      "tail": " | GAP-003 unit: 10 passed, 0 failed | (node:384695) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 69,
+      "cmd": "node tests/test_gap003_module.mjs",
+      "rc": 0,
+      "ms": 228,
+      "tail": "  ok  - GAP-003 routes match exactly |   ok  - claim rules: veo / gpt-image-* only, video plugin by body |  | 20 passed, 0 failed"
+    },
+    {
+      "index": 70,
+      "cmd": "node tests/test_gap003_wiring.mjs",
+      "rc": 0,
+      "ms": 329,
+      "tail": " | GAP-003 wiring: 7 passed, 0 failed | (node:384721) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 71,
+      "cmd": "node tests/test_gap003_plugins.mjs",
+      "rc": 0,
+      "ms": 162,
+      "tail": "  ok  - image plugin exposes both formerly-TODO actions |   ok  - plugins.js no longer declares image/responses as a TODO |  | GAP-003 plugins: 7 passed, 0 failed"
+    },
+    {
+      "index": 72,
+      "cmd": "node tests/test_gap003_reaudit.mjs",
+      "rc": 0,
+      "ms": 138,
+      "tail": "  ok  - worker entry dispatches the protocol router before the generic relay |   ok  - GAP-003 behaviour suites are in the test:unit chain |  | GAP-003 re-audit: 5 passed, 0 failed"
+    },
+    {
+      "index": 73,
+      "cmd": "node tests/test_gap002_wiring.mjs",
+      "rc": 0,
+      "ms": 420,
+      "tail": "  ok  - next minute fire completes the task and keeps the charge |   ok  - GAP-002 wiring (1) | (node:384754) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 74,
+      "cmd": "node tests/test_gap002_refund.mjs",
+      "rc": 0,
+      "ms": 229,
+      "tail": "ok  - concurrent failures refund exactly once (35) | (node:384767) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 75,
+      "cmd": "node tests/test_realtime_ws_gap009.mjs",
+      "rc": 0,
+      "ms": 471,
+      "tail": " | GAP-009 unit suite: 23 passed, 0 failed | (node:384780) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 76,
+      "cmd": "node tests/test_gap010_responses_ws.mjs",
+      "rc": 0,
+      "ms": 750,
+      "tail": " | GAP-010 unit suite: 24 passed, 0 failed | (node:384797) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 77,
+      "cmd": "node tests/test_playground.mjs",
+      "rc": 0,
+      "ms": 1014,
+      "tail": "  ok  pure payload builder mirrors upstream parameter toggles |   ok  SSE parser handles split events and [DONE] |  | GAP-011 unit tests: 18 passed"
+    },
+    {
+      "index": 78,
+      "cmd": "node tests/test_gap014_topup.mjs",
+      "rc": 0,
+      "ms": 349,
+      "tail": " | GAP-014 unit: 26 passed, 0 failed | (node:385016) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 79,
+      "cmd": "node tests/test_gap004_mj.mjs",
+      "rc": 0,
+      "ms": 694,
+      "tail": "    at Object.fetch (file:///tmp/r2-main/src/security/index.js:131:44) |     at async file:///tmp/r2-main/tests/test_gap004_mj.mjs:461:17 |     at async test (file:///tmp/r2-main/tests/test_gap004_mj.mjs:22:9) |     at async file:///tmp/r2-main/tests/test_gap004_mj.mjs:444:1"
+    },
+    {
+      "index": 80,
+      "cmd": "node tests/test_gap004_mj_poll.mjs",
+      "rc": 0,
+      "ms": 426,
+      "tail": " | GAP-004 MJ poll/billing suite: 20 passed, 0 failed | (node:385046) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 81,
+      "cmd": "node tests/test_gap004_mj_admin.mjs",
+      "rc": 0,
+      "ms": 665,
+      "tail": "ok   frontend binds filters to /api/mj/self and admin scope to /api/mj/ | GAP-004 MJ admin suite: 20 passed, 0 failed | (node:385059) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 82,
+      "cmd": "node tests/test_gap008_advancedcustom.mjs",
+      "rc": 0,
+      "ms": 420,
+      "tail": " | 28 passed, 0 failed | (node:385076) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 83,
+      "cmd": "node tests/test_gap029_2fa_admin.mjs",
+      "rc": 0,
+      "ms": 897,
+      "tail": " | gap029 2fa admin: 19 passed, 0 failed | (node:385089) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 84,
+      "cmd": "node tests/test_gap008_plugins_part2.mjs",
+      "rc": 0,
+      "ms": 701,
+      "tail": " | 24 passed, 0 failed | (node:385106) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 85,
+      "cmd": "node tests/test_gap050_hotpath_cache.mjs",
+      "rc": 0,
+      "ms": 124,
+      "tail": " | gap050_hotpath_cache: 17 passed, 0 failed | (node:385123) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 86,
+      "cmd": "node tests/test_gap051_channel_affinity.mjs",
+      "rc": 0,
+      "ms": 187,
+      "tail": "ok 6 - cache view/clear: scoped clear forces recomputation; no dirty pin survives | ok 7 - permissions: config admin-only, usage read follows log:read rules | ok 8 - no KV binding: affinity degrades to ordinary routing without deadlock | GAP-051 tests: 8 passed, 0 failed"
+    },
+    {
+      "index": 87,
+      "cmd": "node tests/test_gap053_cron.mjs",
+      "rc": 0,
+      "ms": 559,
+      "tail": "[cron] task broken_task failed: boom from handler | (node:385144) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created) | [cron] task slow_task timeout: cron task slow_task timed out after 100ms"
+    },
+    {
+      "index": 88,
+      "cmd": "node tests/test_gap052_auto_groups.mjs",
+      "rc": 0,
+      "ms": 143,
+      "tail": "ok 10 - wiring: admin-only route and real relay/billing call sites | GAP-052: 10 passed, 0 failed | (node:385156) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 89,
+      "cmd": "node tests/test_gap055_followups.mjs",
+      "rc": 0,
+      "ms": 90,
+      "tail": "  ok  - dashboard status copy says polling, not streaming |   ok  - dashboard page binds the stream adapter and manual refresh |  | === RESULT: 17 passed, 0 failed ==="
+    },
+    {
+      "index": 90,
+      "cmd": "node tests/test_gap021_sessions.mjs",
+      "rc": 0,
+      "ms": 183,
+      "tail": "  ok  - PAT route table rejects session endpoints | GAP-021 sessions: 11 passed, 0 failed | (node:385172) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 91,
+      "cmd": "node tests/test_gap027_auth_supplement.mjs",
+      "rc": 0,
+      "ms": 731,
+      "tail": " | 12 passed, 0 failed | (node:385184) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 92,
+      "cmd": "python3 tests/test_gap057_route_diff.py",
+      "rc": 0,
+      "ms": 104,
+      "tail": "---------------------------------------------------------------------- | Ran 6 tests in 0.014s |  | OK"
+    },
+    {
+      "index": 93,
+      "cmd": "node tests/test_gap028_rate_limits.mjs",
+      "rc": 0,
+      "ms": 510,
+      "tail": " | GAP-028 rate limits: 7 passed, 0 failed | (node:385203) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 94,
+      "cmd": "node tests/test_gap020_security.mjs",
+      "rc": 0,
+      "ms": 195,
+      "tail": "  ok  - undeclared-length anonymous bodies are measured on a clone |   ok  - bodyless requests are never capped |  | 27 passed, 0 failed"
+    },
+    {
+      "index": 95,
+      "cmd": "node tests/test_channel_azure.mjs",
+      "rc": 0,
+      "ms": 141,
+      "tail": "  ok  - a stream cut before [DONE] is terminated and billed from the fallback |   ok  - adapter object implements the unified contract |  | == RESULT: 24 passed, 0 failed =="
+    },
+    {
+      "index": 96,
+      "cmd": "node tests/test_gap005_channel_azure.mjs",
+      "rc": 0,
+      "ms": 137,
+      "tail": "  ok  - a stream cut before [DONE] is terminated and billed from the fallback |   ok  - adapter object implements the unified contract |  | == RESULT: 24 passed, 0 failed =="
+    },
+    {
+      "index": 97,
+      "cmd": "node tests/test_channel_ollama.mjs",
+      "rc": 0,
+      "ms": 179,
+      "tail": "  ok  - local fault: non-base64 remote image is refused before any I/O |   ok  - channel settings: ollama_openai_chat is exposed but does not change the endpoint |  | == RESULT: 8 passed, 0 failed =="
+    },
+    {
+      "index": 98,
+      "cmd": "node tests/test_channel_bedrock.mjs",
+      "rc": 0,
+      "ms": 309,
+      "tail": "  ok  - registration does not change the selection plan for non-chat relays |   ok  - adapterForRegisteredRequest: synchronous (non-Stream) mode stays reusable |  | == RESULT: 9 passed, 0 failed =="
+    },
+    {
+      "index": 99,
+      "cmd": "node tests/test_channel_cohere.mjs",
+      "rc": 0,
+      "ms": 250,
+      "tail": "  ok  - errors: 401 invalid token → authentication_error; missing key is a local fault |   ok  - channel settings: unknown keys are tolerated, aliases canonicalise |  | == RESULT: 7 passed, 0 failed =="
+    },
+    {
+      "index": 100,
+      "cmd": "node tests/test_gap005_module_ollama.mjs",
+      "rc": 0,
+      "ms": 191,
+      "tail": "  ok  - softError spots {error} inside an HTTP 200 body |   ok  - adapter object implements the unified contract |  | == RESULT: 26 passed, 0 failed =="
+    },
+    {
+      "index": 101,
+      "cmd": "node tests/test_gap005_module_bedrock.mjs",
+      "rc": 0,
+      "ms": 230,
+      "tail": "  ok  - softError only fires for an Anthropic error object |   ok  - adapter object implements the unified contract |  | == RESULT: 39 passed, 0 failed =="
+    },
+    {
+      "index": 102,
+      "cmd": "node tests/test_gap005_module_cohere.mjs",
+      "rc": 0,
+      "ms": 196,
+      "tail": "  ok  - softError: a bare string message is an error, a chat message object is not |   ok  - adapter object implements the unified contract |  | == RESULT: 20 passed, 0 failed =="
+    },
+    {
+      "index": 103,
+      "cmd": "node tests/test_gap005_registry.mjs",
+      "rc": 0,
+      "ms": 318,
+      "tail": "  ok  - validation: proxy / enum / region / api-version |   ok  - serialise / normalise / view / patch |  | == RESULT: 15 passed, 0 failed =="
+    },
+    {
+      "index": 104,
+      "cmd": "node tests/test_gap005_entry_adapter.mjs",
+      "rc": 0,
+      "ms": 279,
+      "tail": "  ok  - relay resolution keeps the OpenAI wire only for registered providers |   ok  - a fresh process importing only channel_adapter.js resolves type 3/41 |  | == RESULT: 4 passed, 0 failed =="
+    },
+    {
+      "index": 105,
+      "cmd": "node --test tests/test_gap005_loader_hook.mjs",
+      "rc": 0,
+      "ms": 302,
+      "tail": "# cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 212.70809"
+    },
+    {
+      "index": 106,
+      "cmd": "node tests/test_gap005_production_wiring.mjs",
+      "rc": 0,
+      "ms": 374,
+      "tail": "  ok  - test:unit registers every GAP-005 suite |   ok  - registered adapters are usable through the production facade |  | == RESULT: 9 passed, 0 failed =="
+    },
+    {
+      "index": 107,
+      "cmd": "node tests/test_authz_gap024.mjs",
+      "rc": 0,
+      "ms": 341,
+      "tail": "  PASS channel key view keeps root + permission + step-up + audit wiring | gap024: 17 passed, 0 failed | (node:385363) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 108,
+      "cmd": "node tests/test_gap025_channel_fields.mjs",
+      "rc": 0,
+      "ms": 141,
+      "tail": " | == GAP-025: 17 passed, 0 failed == | (node:385380) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 109,
+      "cmd": "node tests/test_channel_ops_gap026.mjs",
+      "rc": 0,
+      "ms": 96,
+      "tail": "  ok  - every batch-1 endpoint writes admin_audit |   ok  - batch balance refresh produces a channel_balance task |  | channel_ops_gap026: 27 passed, 0 failed"
+    },
+    {
+      "index": 110,
+      "cmd": "node tests/test_channel_ops_gap026_p2.mjs",
+      "rc": 0,
+      "ms": 100,
+      "tail": "  ok  - every batch-2 endpoint writes admin_audit |   ok  - batch-2 import is present |  | channel_ops_gap026_p2: 39 passed, 0 failed"
+    },
+    {
+      "index": 111,
+      "cmd": "node tests/test_channel_ops_gap026_p3.mjs",
+      "rc": 0,
+      "ms": 77,
+      "tail": "  ok  - every implemented endpoint writes admin_audit |   ok  - batch 3 deferrals are now completed by batch 4 (no half-wiring) |  | channel_ops_gap026_p3: 27 passed, 0 failed"
+    },
+    {
+      "index": 112,
+      "cmd": "node tests/test_channel_ops_gap026_p4.mjs",
+      "rc": 0,
+      "ms": 72,
+      "tail": " | gap026-p4: 10 passed, 0 failed | (node:385412) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 113,
+      "cmd": "node tests/test_gap013a_wiring.mjs",
+      "rc": 0,
+      "ms": 545,
+      "tail": " | 8/8 passed | (node:385420) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 114,
+      "cmd": "node tests/test_subscription_payment_unit.mjs",
+      "rc": 0,
+      "ms": 176,
+      "tail": " | == 35/35 passed | (node:385437) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 115,
+      "cmd": "node tests/test_subscription_payment.mjs",
+      "rc": 2,
+      "ms": 593,
+      "tail": "    at node:internal/deps/undici/undici:15456:13 |     at process.processTicksAndRejections (node:internal/process/task_queues:103:5) |     at async http (file:///tmp/r2-main/tests/test_subscription_payment.mjs:139:11) |     at async file:///tmp/r2-main/tests/test_subscription_payment.mjs:216:18"
+    },
+    {
+      "index": 116,
+      "cmd": "node tests/test_gap013_reaudit.mjs",
+      "rc": 0,
+      "ms": 84,
+      "tail": " | GAP-013 re-audit: 7 passed, 0 failed | (node:385463) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 117,
+      "cmd": "node tests/test_gap032_route_matrix.mjs",
+      "rc": 0,
+      "ms": 165,
+      "tail": "  ok  - artifacts only appear on successful tasks and keep upstream keys |   ok  - audit self list is scoped to the operator id |  | 9 passed, 0 failed"
+    },
+    {
+      "index": 118,
+      "cmd": "node tests/test_gap032.mjs",
+      "rc": 0,
+      "ms": 81,
+      "tail": " | 17 passed, 0 failed | (node:385480) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 119,
+      "cmd": "node tests/test_gap032_route_matrix_e2e.mjs $GAP_E2E_BASE",
+      "rc": 0,
+      "ms": 637,
+      "tail": "SKIP: test_gap032_route_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"
+    },
+    {
+      "index": 120,
+      "cmd": "node tests/test_gap033_topup_matrix.mjs",
+      "rc": 0,
+      "ms": 72,
+      "tail": " | 6 passed, 0 failed | (node:385501) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 121,
+      "cmd": "node tests/test_gap033_topup_matrix_e2e.mjs $GAP_E2E_BASE",
+      "rc": 0,
+      "ms": 623,
+      "tail": "SKIP: test_gap033_topup_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"
+    },
+    {
+      "index": 122,
+      "cmd": "node tests/test_security.mjs",
+      "rc": 0,
+      "ms": 196,
+      "tail": "  ok  - sse: cache-control untouched |   ok  - sse: content-type untouched |  | 297 passed, 0 failed"
+    },
+    {
+      "index": 123,
+      "cmd": "node tests/test_webauthn.mjs",
+      "rc": 0,
+      "ms": 207,
+      "tail": "  PASS assertion rejects malformed inputs instead of throwing |   PASS verify functions require challenge and rpId options |  | webauthn: 39 passed, 0 failed"
+    },
+    {
+      "index": 124,
+      "cmd": "node tests/test_passkey_core.mjs",
+      "rc": 0,
+      "ms": 181,
+      "tail": " | passkey_core: 13 passed, 0 failed | (node:385547) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 125,
+      "cmd": "node tests/test_passkey_domains.mjs",
+      "rc": 0,
+      "ms": 84,
+      "tail": "  PASS HTTP handler validates parameters and previews without saving |   PASS HTTP handler persists all three keys together after confirmation |  | passkey_domains: 20 passed, 0 failed"
+    },
+    {
+      "index": 126,
+      "cmd": "node tests/test_passkey_flow.mjs",
+      "rc": 0,
+      "ms": 211,
+      "tail": " | passkey_flow: 21 passed, 0 failed | (node:385572) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 127,
+      "cmd": "node tests/test_passkey_login_verification.mjs",
+      "rc": 0,
+      "ms": 214,
+      "tail": " | passkey_login_verification: 19 passed, 0 failed | (node:385585) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 128,
+      "cmd": "node tests/test_passkey_settings_audit.mjs",
+      "rc": 0,
+      "ms": 62,
+      "tail": "  PASS unknown actions, invalid users and a missing DB are refused, never thrown |   PASS a missing admin_audit table does not make the ceremony fail |  | passkey_settings_audit: 15 passed, 0 failed"
+    },
+    {
+      "index": 129,
+      "cmd": "node tests/test_gap022_wiring.mjs",
+      "rc": 0,
+      "ms": 138,
+      "tail": "  PASS all four upstream Passkey audit events are emitted by the HTTP adapter |   PASS PasskeyEnabled is read from D1 and an explicit false disables the ceremonies |  | gap022_wiring: 4 passed, 0 failed"
+    },
+    {
+      "index": 130,
+      "cmd": "node tests/test_gap030_user_fields.mjs",
+      "rc": 0,
+      "ms": 932,
+      "tail": "GAP-030: 22 passed, 0 failed | GAP-030 HTTP: 0 passed, 0 failed (skipped: BASE_URL unset) | (node:385619) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 131,
+      "cmd": "node tests/test_gap056_data_ops.mjs",
+      "rc": 0,
+      "ms": 275,
+      "tail": " | == RESULT: 12 passed, 0 failed == | (node:385632) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 132,
+      "cmd": "node tests/test_gap038_option.mjs",
+      "rc": 0,
+      "ms": 672,
+      "tail": "# pass 11 | # fail 0 | (node:385659) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 133,
+      "cmd": "node --test tests/test_option_registry.mjs",
+      "rc": 0,
+      "ms": 186,
+      "tail": "# cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 124.98578"
+    },
+    {
+      "index": 134,
+      "cmd": "node tests/test_safe_quota.mjs",
+      "rc": 0,
+      "ms": 56,
+      "tail": " | 44/44 passed | (node:385690) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 135,
+      "cmd": "node tests/test_gap056_preagg.mjs",
+      "rc": 0,
+      "ms": 208,
+      "tail": "  ok  - bounded tick keeps its cursor and resumes without losing rows |   ok  - empty logs and empty windows are harmless |  | == RESULT: 8 passed, 0 failed =="
+    },
+    {
+      "index": 136,
+      "cmd": "node tests/test_gap033_oauth_subset.mjs",
+      "rc": 0,
+      "ms": 521,
+      "tail": " | 7 passed, 0 failed | (node:385706) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 137,
+      "cmd": "node tests/test_responses_claude_first_user.mjs",
+      "rc": 0,
+      "ms": 63,
+      "tail": "ok 11 - ⑤ model / max_tokens / tools / tool_choice are unaffected | ok 12 - ⑤ injected prefix is a fresh object per request (no shared mutable state) |  | 12/12 passed"
+    },
+    {
+      "index": 138,
+      "cmd": "node tests/test_schema_flatten.mjs",
+      "rc": 0,
+      "ms": 115,
+      "tail": "# cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 30.91691"
+    },
+    {
+      "index": 139,
+      "cmd": "node tests/test_usage_alias.mjs",
+      "rc": 0,
+      "ms": 98,
+      "tail": "# cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 26.58545"
+    },
+    {
+      "index": 140,
+      "cmd": "node tests/test_endpoint_types.mjs",
+      "rc": 0,
+      "ms": 97,
+      "tail": "# cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 20.29254"
+    },
+    {
+      "index": 141,
+      "cmd": "node tests/test_parallel_tool_calls.mjs",
+      "rc": 0,
+      "ms": 96,
+      "tail": "# cancelled 0 | # skipped 0 | # todo 0 | # duration_ms 25.63048"
+    },
+    {
+      "index": 142,
+      "cmd": "node tests/test_credential_scan_guard.mjs",
+      "rc": 0,
+      "ms": 1320,
+      "tail": "  ok  守卫自证：--self-test 全绿（SELF-TEST-OK） |   ok  探测结束：工作树已跟踪文件不含探测残留 |  | credential-scan-guard: 17 项断言全部通过"
+    },
+    {
+      "index": 143,
+      "cmd": "node tests/test_ssrf_residual_fix.mjs",
+      "rc": 0,
+      "ms": 509,
+      "tail": " | 16 passed, 0 failed | (node:385815) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "index": 144,
+      "cmd": "node tests/test_ssrf_r6_fix.mjs",
+      "rc": 0,
+      "ms": 676,
+      "tail": " | 19 passed, 0 failed | (node:385832) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)"
+    }
+  ]
+}

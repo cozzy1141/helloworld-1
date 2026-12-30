@@ -1,0 +1,174 @@
+# newapi CNB 流水线草案：忠实翻译 .github/workflows/deploy.yml（feature lane，仅新增本文件）。
+# 代码真相源仍在 GitHub；这里只代替构建，不做 mirror、不改生产配置、不额外触发构建。
+#
+# 密钥：imports 指向密钥仓库（只引用变量名，本文件不写任何值）：
+#   https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+# 预期可用变量（仅变量名）：CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID / JWT_SECRET / ADMIN_PASSWORD / GHCR_PAT
+# 其中 GHCR_PAT 是密钥仓库现有项，deploy.yml 的 ci / deploy-production 未使用，仅记录清单。
+# 状态（20261213）：JWT_SECRET / ADMIN_PASSWORD / LOG_QUERY_KEY 已于 2026-12-11 22:23
+# 写入密钥仓库，imports 的变量透传已在 66f0d27 修好（stage 里不再有 `KEY: $KEY` 自遮蔽 env）。
+# 因此 deploy 的失败不再归因于「密钥仓库缺 secret」；若仍在守卫处停住，说明 imports
+# 没有把变量注入到这里，证据在 scripts/deploy_preflight.sh 的输出（只打印变量名）。
+#
+# 触发：main / beta push 跑 ci；main 额外跑 deploy-production；web_trigger 对应 workflow_dispatch。
+# 并发：lock 近似原 workflow 的 concurrency；CNB lock 语义未核实，仅为近似（group 按分支、cancel-in-progress）。
+
+# CNB 的 imports 是 pipeline 级字段，用 YAML 锚点在四个触发入口复用同一份配置。
+.pipeline_base: &pipeline_base
+  imports: https://cnb.cool/stickland.top/cnb-keys/-/blob/main/envs.yaml
+  # CNB lock 语义未核实，仅为近似：原 concurrency.group = newapi-deploy-${{ github.ref }}，
+  # cancel-in-progress: true；这里以分支名做 key，同分支新构建终止进行中的构建。
+  lock:
+    key: newapi-deploy-${CNB_BRANCH}
+    cancel-in-progress: true
+  # node 22 由镜像提供；python 3.11 由 ci / 安装依赖 与 deploy-production / 安装依赖
+  # 在 node:22-bookworm（Debian bookworm 的 python3 即 3.11）中安装，对应 setup-python@v5。
+  docker:
+    image: node:22-bookworm
+
+# ci：与原 workflow 的 ci job 步骤一一对应（5 步，顺序执行）。
+.ci_stages: &ci_stages
+  - &ci_install
+    name: ci / 安装依赖
+    # 对应 actions/checkout@v4（CNB 自动 checkout）、setup-node@v4（node 22）、setup-python@v5（3.11）。
+    # npm run test:unit 内含 python3 测试，因此 python 必须在同一步环境准备中就绪。
+    script: |
+      apt-get update -qq
+      apt-get install -y --no-install-recommends python3 python3-pip
+      python3 -c 'import sys; assert sys.version_info[:2] == (3, 11), sys.version'
+      node --version
+      npm ci
+  - &ci_dryrun
+    name: ci / Worker 构建校验 (dry-run)
+    script: npx wrangler deploy --dry-run --outdir /tmp/newapi-dryrun
+  - &ci_unit
+    name: ci / 纯逻辑单元测试
+    # 单一入口，避免 CI 列表与 package.json 漂移（新增脚本自动纳入）。
+    script: npm run test:unit
+  - &ci_local
+    name: ci / 本地搭建 D1 + 启动 Worker
+    script: |
+      npx wrangler d1 execute newapi-db --local --file=schema.sql -y
+      python3 scripts/migrate.py --local
+      # GITHUB_OAUTH_MOCK lets the backtest exercise the full OAuth flow
+      # offline with signed mock identity codes (no real GitHub/secret).
+      # EMAIL_VERIFY_ENABLED + EMAIL_MOCK turn on email verification and
+      # echo the one-time codes locally so the backtest can drive the full
+      # register/reset flow without any external mail provider.
+      # Local-only escape hatch for the backtest's loopback mock upstreams.
+      # 8787 is the Worker itself and is deliberately excluded from the
+      # port allowlist: a channel base_url must never point back at it.
+      # JWT_SECRET 等凭据由 pipeline imports 注入；ENVIRONMENT 覆写为 local，
+      # 让本地回测走 dev 兜底密钥（生产环境缺 JWT_SECRET 会 fail closed，见 src/jwt_secret.js）。
+      GITHUB_OAUTH_MOCK=1 npx wrangler dev --local --port 8787 \
+        --var GITHUB_OAUTH_MOCK:1 --var EMAIL_VERIFY_ENABLED:true --var EMAIL_MOCK:1 \
+        --var SSRF_ALLOW_PRIVATE_IP:1 \
+        --var ENVIRONMENT:local \
+        --var SSRF_ALLOWED_PORTS:9,1024-8786,8788-65535 \
+        > /tmp/wrangler.log 2>&1 &
+      for i in $(seq 1 30); do
+        if curl -sf http://127.0.0.1:8787/api/status >/dev/null; then echo ready; break; fi
+        sleep 1
+      done
+  - &ci_backtest
+    name: ci / 本地回测（提交前必过）
+    # 本地回测同样需要 ADMIN_PASSWORD（由 pipeline imports 注入，2026-12-11 已入密钥仓库）。
+    # 但 JWT_SECRET 必须在本 stage 的进程环境里移除：pipeline imports 把密钥仓库的
+    # 每个变量注入所有 stage 的进程环境，而 `wrangler dev --local` 只从 .dev.vars
+    # 绑定 secret，从不把进程环境变量透给 Worker（2026-12-13 本机实测：进程内设
+    # JWT_SECRET，Worker 仍按 --var ENVIRONMENT:local 用 src/jwt_secret.js 的 dev
+    # 兜底字面量签发）。回测 oracle 却从这个进程的 JWT_SECRET 取验签密钥，于是
+    # Worker 用兜底密钥签名、oracle 用生产密钥验签 → oauth/session oracle 全红。
+    # 这正是 CNB 20261213 构建 998/1005 的 7 条 FAIL 的成因；同一 commit 的
+    # GitHub Actions ci 只映射 ADMIN_PASSWORD、不注入 JWT_SECRET，所以是绿的。
+    # 因此这里显式 unset，让 oracle 与本地被测 Worker 使用同一把 test-only 兜底
+    # 密钥。断言零弱化：HMAC 仍必须验过、篡改/不匹配 state 仍必须被拒且不建 session。
+    script: env -u JWT_SECRET python3 tests/backtest.py --mode local --base http://127.0.0.1:8787
+
+# deploy-production：与原 workflow 的 deploy-production job 步骤一一对应（4 步）。
+# 同一 pipeline 的 stages 顺序执行，故 deploy-production 在 ci 全部成功后才开始（近似 needs: ci）；
+# 这些 stages 只出现在 main 的触发入口中（近似 if: github.ref == 'refs/heads/main'）。
+.deploy_stages: &deploy_stages
+  - &dep_install
+    name: deploy-production / 安装依赖
+    script: npm ci
+  - &dep_deploy
+    name: deploy-production / 部署（迁移 + secret + Worker）
+    # 守卫：scripts/deploy_preflight.sh 逐项断言 CLOUDFLARE_API_TOKEN /
+    # CLOUDFLARE_ACCOUNT_ID / JWT_SECRET 已注入且非空（只打印变量名，不打印值），
+    # 然后 scripts/deploy.sh 用 `wrangler secret put JWT_SECRET` 落成 Worker secret。
+    script: |
+      # Build provenance: pass the checked-out revision to deploy.sh so the
+      # deployed Worker's /api/status.commit names this exact commit.
+      export NEWAPI_COMMIT_SHA="$(git rev-parse HEAD)"
+      echo "build commit: $NEWAPI_COMMIT_SHA"
+      bash scripts/deploy.sh
+  - &dep_seed
+    name: deploy-production / 首次种子（幂等，仅补缺失用户）
+    script: 'python3 scripts/seed.py --remote --admin-password "$ADMIN_PASSWORD"'
+  - &dep_verify
+    name: deploy-production / 线上回测
+    # 守卫：scripts/verify_online.sh 先核查 $BASE/api/status 的 data.commit
+    # （必须等于本次检出 commit，或至少不是 unknown），再跑线上回测。
+    script: |
+      sleep 8   # 等待新部署在多边缘完成传播，避免会话签名竞态
+      bash scripts/verify_online.sh
+
+main:
+  push:
+    - <<: *pipeline_base
+      name: newapi CI/CD (main push)
+      # 省核时：main push 先按 2 核跑一轮量耗时；慢了再提到 4 核。
+      # runner 是 Pipeline 级字段（CNB 语法手册 pipeline-runner）。
+      runner:
+        cpus: 2
+      # 仅当可能影响 Worker 构建/部署的文件变化时构建；纯文档/报告推送跳过。
+      # CNB 语法手册确认：非新建分支的 push 支持 Pipeline ifModify。
+      ifModify:
+        - package.json
+        - package-lock.json
+        - src/**
+        - scripts/**
+        - tests/**
+        - public/**
+        - tools/**
+        - schema.sql
+        - wrangler.toml
+        - .cnb.yml
+      stages:
+        - *ci_install
+        - *ci_dryrun
+        - *ci_unit
+        - *ci_local
+        - *ci_backtest
+        - *dep_install
+        - *dep_deploy
+        - *dep_seed
+        - *dep_verify
+  # workflow_dispatch 在 main 上触发：ci + deploy-production（github.ref == main）。
+  web_trigger:
+    - <<: *pipeline_base
+      name: newapi CI/CD (manual on main)
+      stages:
+        - *ci_install
+        - *ci_dryrun
+        - *ci_unit
+        - *ci_local
+        - *ci_backtest
+        - *dep_install
+        - *dep_deploy
+        - *dep_seed
+        - *dep_verify
+
+beta:
+  push:
+    - <<: *pipeline_base
+      name: newapi CI (beta push)
+      stages: *ci_stages
+
+"$":
+  # workflow_dispatch 在非 main 分支触发：只跑 ci（github.ref != main 时 deploy job 被跳过）。
+  web_trigger:
+    - <<: *pipeline_base
+      name: newapi CI (manual on other branches)
+      stages: *ci_stages

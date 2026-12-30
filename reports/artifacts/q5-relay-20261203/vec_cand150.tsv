@@ -1,0 +1,150 @@
+CAND150	1	0	648	PASS	node tests/test_model_pricing.mjs	  ok  - DEFAULT_CACHE_RATIO / DEFAULT_CREATE_CACHE_RATIO match upstream |  | 42 passed, 0 failed
+CAND150	2	0	655	PASS	node tests/test_ip_acl.mjs	  ok  - one of several entries matches |  | == RESULT: 40 passed, 0 failed ==
+CAND150	3	0	737	PASS	node tests/test_usage.mjs	  ok  - numeric strings coerced |  | == RESULT: 29 passed, 0 failed ==
+CAND150	4	0	673	PASS	node tests/test_log_query.mjs	  ok  - negative -> default |  | == RESULT: 42 passed, 0 failed ==
+CAND150	5	0	774	PASS	node tests/test_rate_limit.mjs	  ok  - invalid max/duration fall back safely |  | == RESULT: 36 passed, 0 failed ==
+CAND150	6	0	2109	PASS	node tests/test_billing.mjs	  ok  - null usage on an empty stream still finalizes (bills prompt only) |  | 16 passed, 0 failed
+CAND150	7	0	713	PASS	node tests/test_token_group.mjs	  ok  - token group remains compatible with billingRatio |  | 16 passed, 0 failed
+CAND150	8	0	803	PASS	node tests/test_model_rate_limit.mjs	    at file:///work/nq5-04a5a5/tests/test_model_rate_limit.mjs:333:19 |     at ta (file:///work/nq5-04a5a5/tests/test_model_rate_limit.mjs:25:15) |     at file:///work/nq5-04a5a5/tests/test_model_rate_limit.mjs:331:7
+CAND150	9	0	824	PASS	node tests/test_channel_health.mjs	  ok  - fan-out per invocation stays inside the subrequest budget |  | 43 passed, 0 failed
+CAND150	10	0	1652	PASS	node tests/test_embeddings.mjs	  ok  - embedding models are priced by prompt tokens only (upstream ratio math) |  | 22 passed, 0 failed
+CAND150	11	0	1433	PASS	node tests/test_usage_data.mjs	  ok  - empty input yields zero totals |  | == RESULT: 43 passed, 0 failed ==
+CAND150	12	0	3589	PASS	node tests/test_log_export.mjs	  ok  - missing / malformed ids yield empty |  | 59 passed, 0 failed
+CAND150	13	0	1526	PASS	node tests/test_channel_keys.mjs	  ok  - pool limits stay inside header/CPU/memory budgets |  | 35 passed, 0 failed
+CAND150	14	0	2548	PASS	node tests/test_images.mjs	  ok  - a free image plan skips the wallet entirely |  | 31 passed, 0 failed
+CAND150	15	0	1871	PASS	node tests/test_audio.mjs	  ok  - audio usage extracted from both OpenAI naming conventions |  | 26 passed, 0 failed
+CAND150	16	0	1148	PASS	node tests/test_rerank.mjs	  ok  - computeQuota uses prompt tokens x model_ratio x group |  | 22 passed, 0 failed
+CAND150	17	0	661	PASS	node tests/test_model_limit.mjs	  ok  - literal wildcard entry still matches its own formatted name |  | 33 passed, 0 failed
+CAND150	18	0	1133	PASS	node tests/test_retry.mjs	  PASS runRelay fails over to a second channel on retryable 500 |  | == test_retry: 35 passed, 0 failed ==
+CAND150	19	0	1026	PASS	node tests/test_completions.mjs	  ok  - prompt+completion tokens billed with model ratio and group |  | 35 passed, 0 failed
+CAND150	20	0	16752	PASS	node tests/test_sse.mjs	  PASS passthroughUpstreamStream without env: legacy faithful relay |  | == test_sse: 13 passed, 0 failed ==
+CAND150	21	0	1805	PASS	node tests/test_moderations.mjs	  ok  - prompt-only tokens billed with model ratio 0.1 and group multiplier |  | 26 passed, 0 failed
+CAND150	22	0	4095	PASS	node tests/test_gemini.mjs	  ok  - Gemini channel type matches upstream constant 24 |  | 36 passed, 0 failed
+CAND150	23	0	1777	PASS	node tests/test_key_auto_disable.mjs	test_key_auto_disable: 20 passed
+CAND150	24	0	867	PASS	node tests/test_model_endpoint.mjs	  ok  - not-found envelope is OpenAI-shaped and typed |  | == RESULT: 15 passed, 0 failed ==
+CAND150	25	0	852	PASS	node tests/test_channel_types.mjs	  ok  - options are fresh arrays |  | == RESULT: 12 passed, 0 failed ==
+CAND150	26	0	888	PASS	node tests/test_responses_compaction.mjs	  ok  - source is not mutated |  | == RESULT: 7 passed, 0 failed ==
+CAND150	27	0	508	PASS	node tests/test_engines_embeddings.mjs	  ok  - engines selection allows Gemini + OpenAI-compatible |  | == RESULT: 12 passed, 0 failed ==
+CAND150	28	0	982	PASS	node tests/test_tool_proxy.mjs	  ok  - larger body costs more |  | == RESULT: 6 passed, 0 failed ==
+CAND150	29	0	1769	PASS	node tests/test_image_edits.mjs	  ok  - normalized edit request can be priced |  | == RESULT: 4 passed, 0 failed ==
+CAND150	30	0	1082	PASS	node tests/test_channel_adapter.mjs	  ok  - native channel types per protocol |  | == RESULT: 16 passed, 0 failed ==
+CAND150	31	0	4117	PASS	node tests/test_channel_vertex.mjs	  ok  - adapter object implements the unified contract |  | == RESULT: 30 passed, 0 failed ==
+CAND150	32	0	7918	PASS	node tests/test_gap006_vertex.mjs	  ok  - production facade prepares a service-account request through KV |  | == RESULT: 17 passed, 0 failed ==
+CAND150	33	0	3550	PASS	node tests/test_channel_dify.mjs	  ok  - stream: message/agent_message deltas, message_end usage, error events |  | == RESULT: 6 passed, 0 failed ==
+CAND150	34	0	2078	PASS	node tests/test_channel_baidu.mjs	  ok  - stream: Wenxin SSE result/is_end → OpenAI chunks + final usage |  | == RESULT: 6 passed, 0 failed ==
+CAND150	35	0	2396	PASS	node tests/test_channel_cloudflare.mjs	  ok  - stream: Workers AI SSE response deltas → OpenAI chunks |  | == RESULT: 6 passed, 0 failed ==
+CAND150	36	0	2505	PASS	node tests/test_channel_tencent.mjs	  ok  - stream parsing: Tencent SSE → OpenAI deltas, finish and usage |  | == RESULT: 6 passed, 0 failed ==
+CAND150	37	0	2342	PASS	node tests/test_channel_baidu_v2.mjs	  ok  - stream parsing: Qianfan SSE deltas, finish_reason and final usage |  | == RESULT: 5 passed, 0 failed ==
+CAND150	38	0	3113	PASS	node tests/test_channel_coze.mjs	  ok  - stream parsing: split event/data pairs → OpenAI deltas, finish and error |  | == RESULT: 5 passed, 0 failed ==
+CAND150	39	0	3468	PASS	node tests/test_channel_ali.mjs	  ok  - stream: DashScope SSE frames are rewritten as OpenAI chunks |  | == RESULT: 5 passed, 0 failed ==
+CAND150	40	0	3272	PASS	node tests/test_channel_xunfei.mjs	  ok  - stream: Spark frames become OpenAI SSE chunks |  | == RESULT: 7 passed, 0 failed ==
+CAND150	41	0	2995	PASS	node tests/test_channel_mokaai.mjs	  ok  - stream: MokaAI SSE frames become OpenAI chunks |  | == RESULT: 4 passed, 0 failed ==
+CAND150	42	0	2506	PASS	node tests/test_channel_xinference.mjs	  ok  - stream: OpenAI-shaped SSE is still rewritten uniformly |  | == RESULT: 4 passed, 0 failed ==
+CAND150	43	0	2959	PASS	node tests/test_gap007_remediation_wiring.mjs	  ok  - installed handle is reusable by channel/test tooling |  | == RESULT: 7 passed, 0 failed ==
+CAND150	44	0	1161	PASS	node tests/test_gap007_registry.mjs	  ok  - select plan lists only chat vendors (video/task types excluded) |  | == RESULT: 4 passed, 0 failed ==
+CAND150	45	0	2450	PASS	node tests/test_protocol_convert.mjs	  ok  - accumulated Gemini calls reach Anthropic clients as one tool_use block |  | == RESULT: 35 passed, 0 failed ==
+CAND150	46	0	973	PASS	node tests/test_pricing_sync.mjs	  ok  - roundRatio rounds to 6 decimals |  | pricing_sync: 41 passed, 0 failed
+CAND150	47	0	866	PASS	node tests/test_channel_priority.mjs	  ok  - full commit then undo restores original revision |  | channel_priority: 30 passed, 0 failed
+CAND150	48	0	4903	PASS	node tests/test_square_usage.mjs	  ok  - access_token: GET /api/models/square_usage -> log:read |  | 18 passed, 0 failed
+CAND150	49	0	10796	PASS	node tests/test_gap023_pat_wiring.mjs	17/17 passed | (node:59039) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	50	0	5140	PASS	node tests/test_gap023_access_tokens.mjs	10/10 passed | (node:59326) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	51	0	10835	PASS	node tests/test_gap034_token.mjs	20/20 passed | (node:59471) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	52	0	2441	PASS	node tests/test_gap034_remediation.mjs	# duration_ms 788.215354 | (node:59772) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	53	0	3064	PASS	node tests/test_gap035_model_whitelist.mjs	47/47 passed | (node:59829) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	54	0	4115	PASS	node tests/test_gap035_type_field.mjs	6/6 passed | (node:59907) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	55	0	1449	PASS	node tests/test_gap054_relay_pipeline.mjs	ok 13 - upstream error passthrough preserves status, body, content-type and retry-after |  | 13/13 passed
+CAND150	56	0	2094	PASS	node tests/test_gap031_log_fields.mjs	GAP-031 unit: 12 passed, 0 failed | (node:60078) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	57	0	1412	PASS	node tests/test_billing_expr_gap037.mjs	  ok  - cached and fresh compiles agree on traces |  | billing_expr: 57 passed, 0 failed
+CAND150	58	0	1204	PASS	node tests/test_violation_fee_gap037.mjs	  ok  - missing DB/user never throws |  | violation_fee: 18 passed, 0 failed
+CAND150	59	0	1817	PASS	node tests/test_model_pricing_admin_gap037.mjs	  ok  - readModelPricingMaps ignores malformed rows |  | model_pricing_admin: 21 passed, 0 failed
+CAND150	60	0	871	PASS	node tests/test_ratio_sync_gap037.mjs	ok   models.dev endpoint shorthand resolves to api.json |  | 30 passed, 0 failed
+CAND150	61	0	1738	PASS	node tests/test_system_ops_gap039.mjs	18 passed, 0 failed | (node:60306) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	62	0	3490	PASS	node tests/test_gap040_public_surface.mjs	22 passed, 0 failed | (node:60364) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	63	0	1503	PASS	node tests/test_settlement_tiered_gap037.mjs	ok   loadModelPricing reads billing maps and ignores malformed rows |  | 10 passed, 0 failed
+CAND150	64	0	2307	PASS-partial	node tests/test_dashboard_billing.mjs	== RESULT: 22 passed, 0 failed, 1 skipped == | (node:60542) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	65	0	3362	PASS	node tests/test_gap036_model_admin.mjs	15 passed, 0 failed | (node:60644) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	66	0	3271	PASS	node tests/test_tasks_video.mjs	(node:60804) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created) | task task_852468ce64ec11494faa1fc929c50b20 poll failed network down
+CAND150	67	0	6575	PASS	node tests/test_gap001_wiring.mjs	GAP-001 wiring: 19 passed, 0 failed | (node:60920) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	68	0	5232	PASS	node tests/test_gap003_e2e.mjs	24 passed, 0 failed | (node:61086) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	69	0	2690	PASS	node tests/test_gap003_unit.mjs	GAP-003 unit: 10 passed, 0 failed | (node:61230) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	70	0	924	PASS	node tests/test_gap003_module.mjs	  ok  - claim rules: veo / gpt-image-* only, video plugin by body |  | 20 passed, 0 failed
+CAND150	71	0	1801	PASS	node tests/test_gap003_wiring.mjs	GAP-003 wiring: 7 passed, 0 failed | (node:61345) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	72	0	997	PASS	node tests/test_gap003_plugins.mjs	  ok  - plugins.js no longer declares image/responses as a TODO |  | GAP-003 plugins: 7 passed, 0 failed
+CAND150	73	0	978	PASS	node tests/test_gap003_reaudit.mjs	  ok  - GAP-003 behaviour suites are in the test:unit chain |  | GAP-003 re-audit: 5 passed, 0 failed
+CAND150	74	0	2839	PASS	node tests/test_gap002_wiring.mjs	  ok  - GAP-002 wiring (1) | (node:61469) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	75	0	2763	PASS	node tests/test_gap002_refund.mjs	ok  - concurrent failures refund exactly once (35) | (node:61544) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	76	0	4878	PASS	node tests/test_realtime_ws_gap009.mjs	GAP-009 unit suite: 23 passed, 0 failed | (node:61600) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	77	0	6148	PASS	node tests/test_gap010_responses_ws.mjs	GAP-010 unit suite: 24 passed, 0 failed | (node:61760) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	78	0	8364	PASS	node tests/test_playground.mjs	  ok  SSE parser handles split events and [DONE] |  | GAP-011 unit tests: 18 passed
+CAND150	79	0	4543	PASS	node tests/test_gap014_topup.mjs	GAP-014 unit: 26 passed, 0 failed | (node:62478) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	80	0	8305	PASS	node tests/test_gap004_mj.mjs	    at async file:///work/nq5-04a5a5/tests/test_gap004_mj.mjs:461:17 |     at async test (file:///work/nq5-04a5a5/tests/test_gap004_mj.mjs:22:9) |     at async file:///work/nq5-04a5a5/tests/test_gap004_mj.mjs:444:1
+CAND150	81	0	3381	PASS	node tests/test_gap004_mj_poll.mjs	GAP-004 MJ poll/billing suite: 20 passed, 0 failed | (node:62815) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	82	0	4310	PASS	node tests/test_gap004_mj_admin.mjs	GAP-004 MJ admin suite: 20 passed, 0 failed | (node:62946) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	83	0	3752	PASS	node tests/test_gap008_advancedcustom.mjs	28 passed, 0 failed | (node:63074) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	84	0	10923	PASS	node tests/test_gap029_2fa_admin.mjs	gap029 2fa admin: 19 passed, 0 failed | (node:63202) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	85	0	4649	PASS	node tests/test_gap008_plugins_part2.mjs	24 passed, 0 failed | (node:63547) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	86	0	905	PASS	node tests/test_gap050_hotpath_cache.mjs	gap050_hotpath_cache: 17 passed, 0 failed | (node:63703) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	87	0	1114	PASS	node tests/test_gap051_channel_affinity.mjs	ok 7 - permissions: config admin-only, usage read follows log:read rules | ok 8 - no KV binding: affinity degrades to ordinary routing without deadlock | GAP-051 tests: 8 passed, 0 failed
+CAND150	88	0	1108	PASS	node tests/test_gap053_cron.mjs	(node:63788) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created) | [cron] task slow_task timeout: cron task slow_task timed out after 100ms
+CAND150	89	0	671	PASS	node tests/test_gap052_auto_groups.mjs	GAP-052: 10 passed, 0 failed | (node:63834) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	90	0	889	PASS	node tests/test_gap055_followups.mjs	  ok  - dashboard page binds the stream adapter and manual refresh |  | === RESULT: 17 passed, 0 failed ===
+CAND150	91	0	2050	PASS	node tests/test_gap021_sessions.mjs	GAP-021 sessions: 11 passed, 0 failed | (node:63916) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	92	0	7962	PASS	node tests/test_gap027_auth_supplement.mjs	12 passed, 0 failed | (node:64027) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	93	0	1247	PASS	python3 tests/test_gap057_route_diff.py	Ran 6 tests in 0.181s |  | OK
+CAND150	94	0	4066	PASS	node tests/test_gap028_rate_limits.mjs	GAP-028 rate limits: 7 passed, 0 failed | (node:64623) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	95	0	1497	PASS	node tests/test_gap020_security.mjs	  ok  - bodyless requests are never capped |  | 27 passed, 0 failed
+CAND150	96	0	785	PASS	node tests/test_channel_azure.mjs	  ok  - adapter object implements the unified contract |  | == RESULT: 24 passed, 0 failed ==
+CAND150	97	0	787	PASS	node tests/test_gap005_channel_azure.mjs	  ok  - adapter object implements the unified contract |  | == RESULT: 24 passed, 0 failed ==
+CAND150	98	0	1040	PASS	node tests/test_channel_ollama.mjs	  ok  - channel settings: ollama_openai_chat is exposed but does not change the endpoint |  | == RESULT: 8 passed, 0 failed ==
+CAND150	99	0	1205	PASS	node tests/test_channel_bedrock.mjs	  ok  - adapterForRegisteredRequest: synchronous (non-Stream) mode stays reusable |  | == RESULT: 9 passed, 0 failed ==
+CAND150	100	0	1307	PASS	node tests/test_channel_cohere.mjs	  ok  - channel settings: unknown keys are tolerated, aliases canonicalise |  | == RESULT: 7 passed, 0 failed ==
+CAND150	101	0	1756	PASS	node tests/test_gap005_module_ollama.mjs	  ok  - adapter object implements the unified contract |  | == RESULT: 26 passed, 0 failed ==
+CAND150	102	0	3306	PASS	node tests/test_gap005_module_bedrock.mjs	  ok  - adapter object implements the unified contract |  | == RESULT: 39 passed, 0 failed ==
+CAND150	103	0	2323	PASS	node tests/test_gap005_module_cohere.mjs	  ok  - adapter object implements the unified contract |  | == RESULT: 20 passed, 0 failed ==
+CAND150	104	0	2269	PASS	node tests/test_gap005_registry.mjs	  ok  - serialise / normalise / view / patch |  | == RESULT: 15 passed, 0 failed ==
+CAND150	105	0	1845	PASS	node tests/test_gap005_entry_adapter.mjs	  ok  - a fresh process importing only channel_adapter.js resolves type 3/41 |  | == RESULT: 4 passed, 0 failed ==
+CAND150	106	0	2130	PASS	node --test tests/test_gap005_loader_hook.mjs	# skipped 0 | # todo 0 | # duration_ms 1518.088591
+CAND150	107	0	1222	PASS	node tests/test_gap005_production_wiring.mjs	  ok  - registered adapters are usable through the production facade |  | == RESULT: 9 passed, 0 failed ==
+CAND150	108	0	1311	PASS	node tests/test_authz_gap024.mjs	gap024: 17 passed, 0 failed | (node:65677) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	109	0	724	PASS	node tests/test_gap025_channel_fields.mjs	== GAP-025: 17 passed, 0 failed == | (node:65728) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	110	0	629	PASS	node tests/test_channel_ops_gap026.mjs	  ok  - batch balance refresh produces a channel_balance task |  | channel_ops_gap026: 27 passed, 0 failed
+CAND150	111	0	660	PASS	node tests/test_channel_ops_gap026_p2.mjs	  ok  - batch-2 import is present |  | channel_ops_gap026_p2: 39 passed, 0 failed
+CAND150	112	0	457	PASS	node tests/test_channel_ops_gap026_p3.mjs	  ok  - batch 3 deferrals are now completed by batch 4 (no half-wiring) |  | channel_ops_gap026_p3: 27 passed, 0 failed
+CAND150	113	0	288	PASS	node tests/test_channel_ops_gap026_p4.mjs	gap026-p4: 10 passed, 0 failed | (node:65816) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	114	0	3663	PASS	node tests/test_gap013a_wiring.mjs	8/8 passed | (node:65841) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	115	0	1458	PASS	node tests/test_subscription_payment_unit.mjs	== 35/35 passed | (node:65948) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	116	0	5592	SKIP	node tests/test_subscription_payment.mjs	SKIP-ENV stage115: plus 1 opt-in assertion(s) a default run never executes either: epay subscription pay: provider failure marks the order expired |  | == 0/0 passed, 74 skipped (SKIP-ENV http=http://127.0.0.1:8787)
+CAND150	117	0	1318	PASS	node tests/test_gap013_reaudit.mjs	GAP-013 re-audit: 7 passed, 0 failed | (node:66132) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	118	0	2212	PASS	node tests/test_gap032_route_matrix.mjs	  ok  - audit self list is scoped to the operator id |  | 9 passed, 0 failed
+CAND150	119	0	2957	PASS	node tests/test_gap032.mjs	17 passed, 0 failed | (node:66229) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	120	0	2793	SKIP	node tests/test_gap032_route_matrix_e2e.mjs $GAP_E2E_BASE	SKIP: test_gap032_route_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run
+CAND150	121	0	1356	PASS-partial	node tests/test_gap033_topup_matrix.mjs	5 passed, 1 skipped, 0 failed (total 6) | (node:66328) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	122	0	2682	SKIP	node tests/test_gap033_topup_matrix_e2e.mjs $GAP_E2E_BASE	SKIP: test_gap033_topup_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run
+CAND150	123	0	1808	PASS	node tests/test_security.mjs	  ok  - sse: content-type untouched |  | 297 passed, 0 failed
+CAND150	124	0	2139	PASS	node tests/test_webauthn.mjs	  PASS verify functions require challenge and rpId options |  | webauthn: 39 passed, 0 failed
+CAND150	125	0	1563	PASS	node tests/test_passkey_core.mjs	passkey_core: 13 passed, 0 failed | (node:66534) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	126	0	779	PASS	node tests/test_passkey_domains.mjs	  PASS HTTP handler persists all three keys together after confirmation |  | passkey_domains: 20 passed, 0 failed
+CAND150	127	0	1375	PASS	node tests/test_passkey_flow.mjs	passkey_flow: 21 passed, 0 failed | (node:66639) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	128	0	2984	PASS	node tests/test_passkey_login_verification.mjs	passkey_login_verification: 19 passed, 0 failed | (node:66684) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	129	0	1162	PASS	node tests/test_passkey_settings_audit.mjs	  PASS a missing admin_audit table does not make the ceremony fail |  | passkey_settings_audit: 15 passed, 0 failed
+CAND150	130	0	3078	PASS	node tests/test_gap022_wiring.mjs	  PASS PasskeyEnabled is read from D1 and an explicit false disables the ceremonies |  | gap022_wiring: 4 passed, 0 failed
+CAND150	131	0	10500	PASS	node tests/test_gap030_user_fields.mjs	GAP-030 HTTP: 0 passed, 0 failed (skipped: BASE_URL unset) | (node:67008) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	132	0	1713	PASS	node tests/test_gap056_data_ops.mjs	== RESULT: 12 passed, 0 failed == | (node:67263) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	133	0	4080	PASS	node tests/test_gap038_option.mjs	# fail 0 | (node:67328) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	134	0	1484	PASS	node --test tests/test_option_registry.mjs	# skipped 0 | # todo 0 | # duration_ms 1043.629989
+CAND150	135	0	686	PASS	node tests/test_safe_quota.mjs	44/44 passed | (node:67518) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	136	0	2677	PASS	node tests/test_gap056_preagg.mjs	  ok  - empty logs and empty windows are harmless |  | == RESULT: 8 passed, 0 failed ==
+CAND150	137	0	9619	PASS	node tests/test_gap033_oauth_subset.mjs	7 passed, 0 failed | (node:67653) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	138	0	1193	PASS	node tests/test_responses_claude_first_user.mjs	ok 12 - ⑤ injected prefix is a fresh object per request (no shared mutable state) |  | 12/12 passed
+CAND150	139	0	1473	PASS	node tests/test_schema_flatten.mjs	# skipped 0 | # todo 0 | # duration_ms 590.000975
+CAND150	140	0	1251	PASS	node tests/test_usage_alias.mjs	# skipped 0 | # todo 0 | # duration_ms 319.726911
+CAND150	141	0	1128	PASS	node tests/test_endpoint_types.mjs	# skipped 0 | # todo 0 | # duration_ms 185.530839
+CAND150	142	0	724	PASS	node tests/test_parallel_tool_calls.mjs	# skipped 0 | # todo 0 | # duration_ms 200.023349
+CAND150	143	0	118982	PASS	node tests/test_credential_scan_guard.mjs	  ok  探测结束：工作树已跟踪文件不含探测残留 |  | credential-scan-guard: 52 项断言全部通过
+CAND150	144	0	6415	PASS	node tests/test_ssrf_residual_fix.mjs	16 passed, 0 failed | (node:72473) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	145	0	10712	PASS	node tests/test_ssrf_r6_fix.mjs	(node:72687) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created) | [ssrf] WARN escape hatch open: SSRF_ALLOW_PRIVATE_IP — private / reserved IP targets are allowed for channel outbound requests;
+CAND150	146	0	6391	PASS	node tests/test_ssrf_ops_hatches.mjs	10 passed, 0 failed | (node:73051) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)
+CAND150	147	0	1920	PASS	node tests/test_respdir_registry.mjs	  ok  - registry response(): Anthropic client <- OpenAI channel keeps text and Anthropic shape |  | == RESULT: 2 passed, 0 failed ==
+CAND150	148	0	2391	PASS	node tests/test_responses_input_file.mjs	# skipped 0 | # todo 0 | # duration_ms 766.637998
+CAND150	149	0	1025	PASS	node tests/test_reasoning_effort.mjs	  ok  - registered OpenAI→Anthropic converter keeps a no-effort request unchanged |  | 25 passed, 0 failed
+CAND150	150	0	5671	PASS	node tests/test_q5_groups_anon.mjs	test_q5_groups_anon: 12 passed, 0 failed | (node:73361) ExperimentalWarning: SQLite is an experimental feature and might change at any time | (Use `node --trace-warnings ...` to show where the warning was created)

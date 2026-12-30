@@ -1,0 +1,17 @@
+HTTP/1.1 200 
+Transfer-Encoding: chunked
+Content-Type: text/event-stream; charset=utf-8
+Access-Control-Allow-Origin: *
+Cache-Control: no-cache, no-transform
+Vary: Origin
+access-control-allow-headers: content-type, authorization, x-api-key, anthropic-version, new-api-user, x-goog-api-key, x-goog-api-client, x-requested-with
+access-control-allow-methods: GET, POST, PUT, DELETE, OPTIONS
+access-control-expose-headers: x-oneapi-request-id, x-request-id, content-disposition, x-newapi-channel, x-newapi-upstream-model, x-newapi-group, x-newapi-group-ratio, x-newapi-key-index, x-newapi-image-count, x-newapi-image-quota, x-newapi-image-unit-quota, x-newapi-audio-kind, x-newapi-audio-quota, x-newapi-audio-tokens, x-newapi-rerank-quota, x-newapi-rerank-tokens, x-newapi-rerank-results, x-newapi-attempts, x-newapi-completion-tokens, x-newapi-upstream, x-newapi-degraded, x-newapi-moderation-flagged, x-newapi-moderation-results, x-newapi-gemini-candidates, x-newapi-gemini-quota
+x-accel-buffering: no
+x-newapi-attempts: 1
+x-newapi-channel: anthropic-wire#1
+x-newapi-group: default
+x-newapi-group-ratio: 1
+x-newapi-upstream-model: claude-sonnet-4-20250514
+x-oneapi-request-id: 20261201155042537698340638d23fa4aa8cd1a
+

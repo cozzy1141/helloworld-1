@@ -1,0 +1,7 @@
+CKPT q2-gap023-impl 2026-12-02
+status: STARTED
+base: migration/colab-20261126 @ d9055f3
+clone: /work/newapi/q2-gap023-impl-20261202 (depth1 tree:0 sparse tests,reports)
+plan: rewrite tests/test_gap023_pat_wiring.mjs to in-process (in-process Worker + seed D1), per 1740 scope report; 141-step chain unchanged; package.json zero-diff; branch-only.
+assert-face: 16 t() / 65 assertions preserved (mapping table -> reports/newapi-q2-gap023-impl-20261202.md)
+TODO: read 1740 report, rewrite, V1-V6, report, commit+push

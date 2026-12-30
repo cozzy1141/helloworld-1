@@ -1,0 +1,1 @@
+{"success":true,"data":{"status":"ok","version":"1.41.0-cloudflare","engine":"cloudflare-workers","users":1,"models":40,"time":1796140252,"log_export_enabled":true,"log_max_range_days":365}}

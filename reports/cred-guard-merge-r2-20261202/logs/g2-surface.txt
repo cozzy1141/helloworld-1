@@ -1,0 +1,63 @@
+# G2 surface 314bb5c..399f503
+$ git diff --name-status 314bb5c 399f503
+A	.pi/lane-open-proof.txt
+A	CKPT-cred-guard-tighten-20261202.txt
+A	reports/cred-guard-mergeprep-r2-20261202/logs/chain-main.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/chain-prep.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/g1-merge-tree.txt
+A	reports/cred-guard-mergeprep-r2-20261202/logs/g1-rebase-patchids.txt
+A	reports/cred-guard-mergeprep-r2-20261202/logs/g2-surface.txt
+A	reports/cred-guard-mergeprep-r2-20261202/logs/g4-summary.txt
+A	reports/cred-guard-mergeprep-r2-20261202/logs/tree-main-by-main.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/tree-prep-by-r2.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/v2-abl-a-hex.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/v2-abl-b-b64.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/v2-abl-c-conn.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/v2-matrix.json
+A	reports/cred-guard-mergeprep-r2-20261202/logs/v2-restored.json
+A	reports/cred-guard-mergeprep-r2-20261202/scripts/chain-runner.mjs
+A	reports/cred-guard-mergeprep-r2-20261202/scripts/make-ablations.mjs
+A	reports/cred-guard-mergeprep-r2-20261202/scripts/prng.mjs
+A	reports/cred-guard-mergeprep-r2-20261202/scripts/tree-audit.mjs
+A	reports/cred-guard-mergeprep-r2-20261202/scripts/v2-matrix.mjs
+A	reports/cred-guard-r2-20261202/logs/g2-base-prefix.json
+A	reports/cred-guard-r2-20261202/logs/g2-r2tree-postfix.json
+A	reports/cred-guard-r2-20261202/logs/g2-r2tree-prefix.json
+A	reports/cred-guard-r2-20261202/logs/g3-ablate.json
+A	reports/cred-guard-r2-20261202/logs/g3-restored.json
+A	reports/cred-guard-r2-20261202/logs/g4-chain-main.json
+A	reports/cred-guard-r2-20261202/logs/g4-chain-r2.json
+A	reports/cred-guard-r2-20261202/logs/post-fix.json
+A	reports/cred-guard-r2-20261202/logs/pre-fix.json
+A	reports/cred-guard-r2-20261202/scripts/chain-runner.mjs
+A	reports/cred-guard-r2-20261202/scripts/r2-matrix.mjs
+A	reports/cred-guard-r2-20261202/scripts/tree-audit.mjs
+A	reports/newapi-cred-guard-mergeprep-r2-20261202-ack.md
+A	reports/newapi-cred-guard-mergeprep-r2-20261202.md
+A	reports/newapi-cred-guard-tighten-20261202.md
+A	reports/newapi-cred-guard-tighten-r2-20261202.md
+M	tests/test_credential_scan_guard.mjs
+M	tools/scan-credentials.mjs
+
+$ git diff --stat 314bb5c 399f503 -- src wrangler.toml schema.sql package.json scripts public DESIGN.md README.md
+(empty above = zero diff on forbidden surface)
+
+$ git diff --name-only 314bb5c 399f503 -- tests/test_subscription_payment.mjs tests/test_authz_gap024.mjs
+(empty above = isolation faces untouched: 1962 / 1963)
+
+# blobs (left=main 314bb5c, right=merged 399f503)
+package.json main=8589772f003fc7d37929013814200bff987b942b merged=8589772f003fc7d37929013814200bff987b942b
+src/index.js main=b70ed0379575342c294814eaa30709a202894643 merged=b70ed0379575342c294814eaa30709a202894643
+tools/scan-credentials.mjs main=1f2dfb4c30fce04f5ee5b374e1ebabe24691bfd0 merged=18c08d682dc432212e11a7bf6ebd022b515f56cd
+tests/test_credential_scan_guard.mjs main=eae7788eb0aa8db6eed067ec5ad78711905932b3 merged=007b69c51a33e4b4d7c73bcc7a9e750f216009ed
+
+# package.json segment sequence (scripts['test:unit'] split ' && ')
+segments=144
+json_sha256=1520155d0336476a95c1ab3bb7ca21ccccdfddba31dff58e62d502904b15328e
+join_sha256=e16f76d2862ba03a0b540abd9753d126388302a8295fb7e129920f1a3394181a
+
+# src/index.js value-domain lines (sha256 of line text without trailing NL; with-NL as second figure)
+lines=8198
+:6116 noNL=cf07433943703b2faeeaefc17e14f9196643b3926b6461e4dac6abf0b26e89cc withNL=628b151eef127a84dccd2416108da421110767e95576d5f9feb0342249ac90a0 text="  const isImageEdits = path === '/v1/images/edits';"
+:6136 noNL=3dbe772cbb492001507975dbe8be49d278d1e746943e8d73a8e9cbde8e21fa5a withNL=2bce142e21b94960be4060218660931cead552dd249f11647e392cc778626c0b text="  const geminiPath = isGemini ? parseGeminiPath(path) : null"
+:6189 noNL=63508b9cff43d11fafe7ec19da9d485c93dba0e4fa2264b693df2cc0b067e7e3 withNL=2ff3c18049e826d99a9773fc928105513bb904ca63e0675e6a74835207396351 text="      return relayErr('user disabled', isMessages ? ERR.PERM"

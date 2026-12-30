@@ -1,0 +1,258 @@
+{
+  "name": "ssrf-residual-verify",
+  "note": "Placeholders only: set BASE_URL/API_KEY via the ssrf-residual-verify environment. Seeded locally by the lane, never a real credential.",
+  "requests": [
+    {
+      "name": "SSRF-V1 chat via channel base_url",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.023Z",
+      "updatedAt": "2026-12-02T01:48:12.023Z"
+    },
+    {
+      "name": "SSRF-V1 messages via channel base_url",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/messages",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.032Z",
+      "updatedAt": "2026-12-02T01:48:12.032Z"
+    },
+    {
+      "name": "SSRF-V1 responses via channel base_url",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/responses",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.040Z",
+      "updatedAt": "2026-12-02T01:48:12.040Z"
+    },
+    {
+      "name": "SSRF-V2 302->non-allowed port",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.055Z",
+      "updatedAt": "2026-12-02T01:48:12.055Z"
+    },
+    {
+      "name": "SSRF-V2 302->private IP literal",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.046Z",
+      "updatedAt": "2026-12-02T01:48:12.046Z"
+    },
+    {
+      "name": "SSRF-V2 302->private-resolving domain",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.050Z",
+      "updatedAt": "2026-12-02T01:48:12.050Z"
+    },
+    {
+      "name": "SSRF-V2 302 without Location",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.059Z",
+      "updatedAt": "2026-12-02T01:48:12.059Z"
+    },
+    {
+      "name": "SSRF-V3 DoH outage fail-closed",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.064Z",
+      "updatedAt": "2026-12-02T01:48:12.064Z"
+    },
+    {
+      "name": "SSRF-V3 public upstream positive",
+      "request": {
+        "method": "POST",
+        "url": "{{BASE_URL}}/v1/chat/completions",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "model": "gpt-4o-mini",
+          "messages": [
+            {
+              "role": "user",
+              "content": "hi"
+            }
+          ]
+        },
+        "auth": {
+          "type": "bearer",
+          "token": "{{API_KEY}}"
+        }
+      },
+      "tags": [
+        "ssrf-residual-verify"
+      ],
+      "createdAt": "2026-12-02T01:48:12.067Z",
+      "updatedAt": "2026-12-02T01:48:12.067Z"
+    }
+  ]
+}

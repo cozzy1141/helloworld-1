@@ -1,0 +1,26 @@
+  ok  - effort:low → budget_tokens 1024 (20% of 4096 = 819, raised to the 1024 floor)
+  ok  - effort:medium → budget_tokens 2048 (50% of 4096)
+  ok  - effort:high → budget_tokens 3276 (80% of 4096, truncated)
+  ok  - effort:none → no thinking at all (explicit opt-out)
+  ok  - no reasoning field → body byte-identical to the pre-change render
+  ok  - reasoning without effort (e.g. summary only) → no thinking
+  ok  - unknown effort value → no thinking (never invents a budget, never 4xxs)
+  ok  - non-string effort (number/object/null) → no thinking
+  ok  - effort is case/whitespace insensitive (HIGH, " high ")
+  ok  - upstream table: minimal 5% / xhigh|max 95% of 4096
+  ok  - budget never reaches max_tokens: max_tokens 2000 + high → 1600
+  ok  - max_tokens 1025 + high → 1024 (floor wins, still below max_tokens)
+  ok  - max_tokens <= 1024 is raised to 1280 (upstream), budget 1024
+  ok  - max_tokens exactly 1280 → budget 1024, max_tokens kept
+  ok  - max_completion_tokens is the same cap as max_tokens
+  ok  - the caller body is not mutated (thinking only lands in the rendered copy)
+  ok  - toChatRequest(RESPONSES) carries reasoning.effort into canonical chat
+  ok  - toChatRequest(RESPONSES) drops reasoning objects that carry no effort
+  ok  - full Responses → Anthropic chain renders thinking
+  ok  - OpenAI chat → Anthropic chain renders thinking (identity copy keeps reasoning)
+  ok  - Gemini render is untouched by reasoning.effort (no thinking field)
+  ok  - OpenAI render passes reasoning through unchanged and adds no thinking
+  ok  - registered OpenAI→Anthropic converter (relay path, channel type 14) adds thinking
+  ok  - registered OpenAI→Anthropic converter keeps a no-effort request unchanged
+
+24 passed, 0 failed

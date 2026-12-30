@@ -1,0 +1,20 @@
+newapi 1979/NQ02-⑥ 合入刀 — G1 谱系与三树一致
+====================================================
+主头(基线)      migration/colab-20261126 @ a82ad7fa   tree e7130ff8
+合入源          migration/nq02-effort-upstream-const-20261202 @ e8038270
+检查点(空提交)  EV0 49e6e19   tree e7130ff8  (== 基线 tree, 零树差异)
+合入提交        M 8e1e5e67 (--no-ff)  M^1=EV0(空)  M^2=e8038270  tree fdc627d2
+
+三树一致:
+  merge-tree 预测树      = fdc627d2
+  rebase-tip 树          = fdc627d2
+  真实 merge 提交 M 树   = fdc627d2        冲突数 = 0
+
+变更面(仅 NQ02-⑥):
+  src/protocol_convert.js                     +54 / -22
+  tests/test_reasoning_effort.mjs              +16 / -7
+  tests/test_reasoning_effort_upstream_const.mjs  +241 (新增)
+  .selfgate-checkpoint                          (源侧)
+禁改面(package.json / wrangler.toml / schema.sql / src/index.js): 200 段链未变, 148 段划分不变
+
+主头是否已含 1979: 否。基线 tree e7130ff8 != 合入后 fdc627d2，且源侧新增文件基线不含 → 需执行本合入。

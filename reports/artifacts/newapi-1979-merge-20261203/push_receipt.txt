@@ -1,0 +1,13 @@
+newapi 1979 合入刀 — 推后回执（ls-remote 自证）
+==================================================
+before:
+  migration/colab-20261126        a82ad7fa
+  migration/1979-merge-20261203   65b09b5
+
+push (均 fast-forward, 无 force):
+  git push origin 1979-merge-20261203                           65b09b5..b165eee
+  git push origin 1979-merge-20261203:migration/colab-20261126  a82ad7f..b165eee
+
+after:
+  migration/colab-20261126        b165eee
+  migration/1979-merge-20261203   b165eee

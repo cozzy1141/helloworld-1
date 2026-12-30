@@ -1,0 +1,40 @@
+# G4 消融 A：回退 package.json :12（= 主头 145 段版，sha=db618ef74320f6bf）→ 期望 RED
+FAIL G1 段数 == 148 :: pkg=145 run=145
+FAIL G2 R4 三段位于链尾连续 3 段（③④⑥） :: 段号=[0,0,0]
+PASS G3 账法配平 PASS+FAIL+SKIP==段数 :: {"PASS":144,"FAIL":0,"SKIP":1,"total":145}
+PASS G4 FAIL 集为空 :: []
+PASS G5 SKIP 集恰为 {115}（不计 PASS） :: skip=[115] pass115=false
+PASS G6 内部 skip ⊆ 预登记 {63,119,121}（禁新 skip 洗成 PASS） :: [{"seg":63,"skipped":0,"line":"- end-to-end checks (set BILLING_E2E_BASE=http://127.0.0.1:8787 after wiring)"},{"seg":119,"skipped":0,"line":"test_gap032_route_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"},{"seg":121,"skipped":0,"line":"test_gap033_topup_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"}]
+FAIL G6b 严格口径 PASS == 段数-1(段115)-预登记内部skip数 :: rc口径PASS=144 内部skip=[63,119,121] 严格PASS=141 期望=144
+FAIL G7 R4 三段真跑 rc==0 :: rc=[null,null,null]
+PASS G8 rc_vector 与逐段行一致 :: consistent
+RESULT: RED
+rc=1
+
+# G4 消融 B：还原 :12（合入树 148 段）→ 期望 GREEN
+PASS G1 段数 == 148 :: pkg=148 run=148
+PASS G2 R4 三段位于链尾连续 3 段（③④⑥） :: 段号=[146,147,148]
+PASS G3 账法配平 PASS+FAIL+SKIP==段数 :: {"PASS":147,"FAIL":0,"SKIP":1,"total":148}
+PASS G4 FAIL 集为空 :: []
+PASS G5 SKIP 集恰为 {115}（不计 PASS） :: skip=[115] pass115=false
+PASS G6 内部 skip ⊆ 预登记 {63,119,121}（禁新 skip 洗成 PASS） :: [{"seg":63,"skipped":0,"line":"- end-to-end checks (set BILLING_E2E_BASE=http://127.0.0.1:8787 after wiring)"},{"seg":119,"skipped":0,"line":"test_gap032_route_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"},{"seg":121,"skipped":0,"line":"test_gap033_topup_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"}]
+PASS G6b 严格口径 PASS == 段数-1(段115)-预登记内部skip数 :: rc口径PASS=147 内部skip=[63,119,121] 严格PASS=144 期望=144
+PASS G7 R4 三段真跑 rc==0 :: rc=[0,0,0]
+PASS G8 rc_vector 与逐段行一致 :: consistent
+RESULT: GREEN
+rc=0
+
+# 消融侧账法（145 段）与主头侧逐段 rc 同
+abl vs base rc diff=[]
+# G4 消融 C：同一 wt-abl 上还原 :12（git checkout HEAD -- package.json）→ 账法回绿
+PASS G1 段数 == 148 :: pkg=148 run=148
+PASS G2 R4 三段位于链尾连续 3 段（③④⑥） :: 段号=[146,147,148]
+PASS G3 账法配平 PASS+FAIL+SKIP==段数 :: {"PASS":147,"FAIL":0,"SKIP":1,"total":148}
+PASS G4 FAIL 集为空 :: []
+PASS G5 SKIP 集恰为 {115}（不计 PASS） :: skip=[115] pass115=false
+PASS G6 内部 skip ⊆ 预登记 {63,119,121}（禁新 skip 洗成 PASS） :: [{"seg":63,"skipped":0,"line":"- end-to-end checks (set BILLING_E2E_BASE=http://127.0.0.1:8787 after wiring)"},{"seg":119,"skipped":0,"line":"test_gap032_route_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"},{"seg":121,"skipped":0,"line":"test_gap033_topup_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"}]
+PASS G6b 严格口径 PASS == 段数-1(段115)-预登记内部skip数 :: rc口径PASS=147 内部skip=[63,119,121] 严格PASS=144 期望=144
+PASS G7 R4 三段真跑 rc==0 :: rc=[0,0,0]
+PASS G8 rc_vector 与逐段行一致 :: consistent
+RESULT: GREEN
+rc=0

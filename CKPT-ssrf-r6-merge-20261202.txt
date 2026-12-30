@@ -1,0 +1,9 @@
+CKPT ssrf-r6-merge UTC 2026-12-02T02:56Z
+lane_dir=/work/newapi/lane-r6merge-20261202T025510Z
+work_branch=migration/ssrf-r6-merge-20261202
+base(main head measured by ls-remote at start)=98a54c7cd3f4781599022d7be6b32707a8f051b5
+  (expected 98a54c7 - 1898 landed; NO drift)
+subject(r6 fix)=e3652fabd6e7e1d6f767cb556ea3b0815c85fd65 (branch migration/ssrf-r6-fix-20261202)
+verify(r6 verify 1900)=5752072f311f76059aee6f4487253f638902a2a4 (branch migration/ssrf-r6-verify-20261202)
+plan: rebase e3652fa onto 98a54c7 -> gates G1..G5 -> non-force push to migration/colab-20261126
+clone: git clone --filter=tree:0 --no-checkout --sparse (no blob:none, no full fetch)

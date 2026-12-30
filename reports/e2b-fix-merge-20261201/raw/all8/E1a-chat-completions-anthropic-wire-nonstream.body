@@ -1,0 +1,1 @@
+{"id":"msg_mock_d1","object":"chat.completion","created":1796140240,"model":"claude-sonnet-4-20250514","choices":[{"index":0,"message":{"role":"assistant","content":"ANTHROPIC_UPSTREAM_TEXT"},"finish_reason":"stop"}],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}

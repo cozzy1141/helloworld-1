@@ -1,0 +1,65 @@
+{
+  "root": "/tmp/r2-base",
+  "sut": "/tmp/scan-prefix.mjs",
+  "tracked": 705,
+  "scanned": 705,
+  "bytes": 9436609,
+  "hitFiles": 155,
+  "allHits": 777,
+  "trueHits": 0,
+  "reasons": [
+    [
+      "false-positive:git-sha1-length",
+      519
+    ],
+    [
+      "false-positive:sri-integrity-hash",
+      149
+    ],
+    [
+      "false-positive:hash-context",
+      72
+    ],
+    [
+      "false-positive:placeholder",
+      8
+    ],
+    [
+      "false-positive:pem-header-only",
+      6
+    ],
+    [
+      "false-positive:inline-asset",
+      6
+    ],
+    [
+      "false-positive:resource-id-binding",
+      4
+    ],
+    [
+      "false-positive:placeholder-password",
+      4
+    ],
+    [
+      "false-positive:code-identifier",
+      3
+    ],
+    [
+      "false-positive:alphabet-constant",
+      3
+    ],
+    [
+      "false-positive:url-path-fragment",
+      1
+    ],
+    [
+      "false-positive:implausibly-short-sk",
+      1
+    ],
+    [
+      "false-positive:invalid-pat-format",
+      1
+    ]
+  ],
+  "reals": []
+}

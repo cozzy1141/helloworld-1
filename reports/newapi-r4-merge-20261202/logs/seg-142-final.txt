@@ -1,0 +1,16 @@
+# 敏感串消毒后，守卫段（142）在最终头直测
+  ok  分类：docs 连接串占位应判误报
+  ok  分类：docs xxxx 口令应判误报
+  ok  分类：postman 头占位应判误报
+  ok  分类：头内 your-token 占位应判误报
+  ok  守卫自证：--self-test 全绿（SELF-TEST-OK）
+  ok  探测结束：工作树已跟踪文件不含探测残留
+
+credential-scan-guard: 52 项断言全部通过
+rc=0
+
+# tools/scan-credentials.mjs 全仓（最终头）
+  命中 1（真形态 0 / 误报 1）类别: entropy-hex
+
+=== 汇总：真凭据形态 0 条 / 命中文件 223 个 ===
+rc=0

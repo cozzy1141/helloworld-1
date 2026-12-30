@@ -1,0 +1,118 @@
+TAP version 13
+# Subtest: input_file (base64 PDF) reaches the canonical chat layer as a file part
+ok 1 - input_file (base64 PDF) reaches the canonical chat layer as a file part
+  ---
+  duration_ms: 4.529313
+  type: 'test'
+  ...
+# Subtest: input_file renders as a Claude base64 document block (1495 ④ no longer empty)
+ok 2 - input_file renders as a Claude base64 document block (1495 ④ no longer empty)
+  ---
+  duration_ms: 1.698823
+  type: 'test'
+  ...
+# Subtest: pre-fix behaviour is gone: the file part is not silently omitted
+ok 3 - pre-fix behaviour is gone: the file part is not silently omitted
+  ---
+  duration_ms: 0.613821
+  type: 'test'
+  ...
+# Subtest: input_file (base64 text/plain) renders as a text-sourced document
+ok 4 - input_file (base64 text/plain) renders as a text-sourced document
+  ---
+  duration_ms: 0.49028
+  type: 'test'
+  ...
+# Subtest: input_file (base64 application/json) is text, not a binary document
+ok 5 - input_file (base64 application/json) is text, not a binary document
+  ---
+  duration_ms: 0.695864
+  type: 'test'
+  ...
+# Subtest: bare base64 + mime_type normalises to a data: URL file part
+ok 6 - bare base64 + mime_type normalises to a data: URL file part
+  ---
+  duration_ms: 0.752653
+  type: 'test'
+  ...
+# Subtest: bare base64 with only a .pdf filename derives application/pdf
+ok 7 - bare base64 with only a .pdf filename derives application/pdf
+  ---
+  duration_ms: 0.364761
+  type: 'test'
+  ...
+# Subtest: a data: URL wins over a contradictory mime_type field
+ok 8 - a data: URL wins over a contradictory mime_type field
+  ---
+  duration_ms: 0.396321
+  type: 'test'
+  ...
+# Subtest: nested {file:{...}} spelling (Responses also accepts it) is read
+ok 9 - nested {file:{...}} spelling (Responses also accepts it) is read
+  ---
+  duration_ms: 2.321028
+  type: 'test'
+  ...
+# Subtest: file_id / file_url pointers are still dropped (no media resolver yet)
+ok 10 - file_id / file_url pointers are still dropped (no media resolver yet)
+  ---
+  duration_ms: 1.030091
+  type: 'test'
+  ...
+# Subtest: input_file with no inline data and no filename does not fabricate a part
+ok 11 - input_file with no inline data and no filename does not fabricate a part
+  ---
+  duration_ms: 0.334442
+  type: 'test'
+  ...
+# Subtest: Claude base64 PDF document maps back to a chat file part
+ok 12 - Claude base64 PDF document maps back to a chat file part
+  ---
+  duration_ms: 0.808562
+  type: 'test'
+  ...
+# Subtest: Claude text-sourced document maps back to a chat text part
+ok 13 - Claude text-sourced document maps back to a chat text part
+  ---
+  duration_ms: 0.182611
+  type: 'test'
+  ...
+# Subtest: Claude document with an unsupported source type is dropped, not corrupted
+ok 14 - Claude document with an unsupported source type is dropped, not corrupted
+  ---
+  duration_ms: 0.357226
+  type: 'test'
+  ...
+# Subtest: Responses -> Claude round trip keeps the PDF payload byte-identical
+ok 15 - Responses -> Claude round trip keeps the PDF payload byte-identical
+  ---
+  duration_ms: 0.447321
+  type: 'test'
+  ...
+# Subtest: conversion does not mutate the incoming Responses body
+ok 16 - conversion does not mutate the incoming Responses body
+  ---
+  duration_ms: 0.17476
+  type: 'test'
+  ...
+# Subtest: input_image behaviour is unchanged
+ok 17 - input_image behaviour is unchanged
+  ---
+  duration_ms: 0.18046
+  type: 'test'
+  ...
+# Subtest: text-only user turn still collapses to a plain string
+ok 18 - text-only user turn still collapses to a plain string
+  ---
+  duration_ms: 0.121323
+  type: 'test'
+  ...
+1..18
+# tests 18
+# suites 0
+# pass 18
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms 44.004055

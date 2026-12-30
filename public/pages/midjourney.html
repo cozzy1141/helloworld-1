@@ -1,0 +1,74 @@
+<!-- GAP-004 part 3：Midjourney 任务页（静态前端，无框架） -->
+<section id="view-midjourney" class="view-section">
+    <div class="section-header">
+        <div class="section-header-row">
+            <div>
+                <h2 class="section-title" data-i18n-zh="Midjourney 任务" data-i18n-en="Midjourney Tasks">Midjourney 任务</h2>
+                <div class="section-desc" data-i18n-zh="查看任务进度、结果与计费状态" data-i18n-en="Inspect task progress, results and billing state">查看任务进度、结果与计费状态</div>
+            </div>
+            <button class="btn-action btn-compact" data-action="mj-refresh" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
+        </div>
+    </div>
+
+    <div class="mj-filters">
+        <label>
+            <span data-i18n-zh="范围" data-i18n-en="Scope">范围</span>
+            <select id="mj-scope">
+                <option value="self" data-i18n-zh="我的任务" data-i18n-en="My tasks">我的任务</option>
+                <option value="admin" data-i18n-zh="全部任务（管理员）" data-i18n-en="All tasks (admin)">全部任务（管理员）</option>
+            </select>
+        </label>
+        <label>
+            <span data-i18n-zh="状态" data-i18n-en="Status">状态</span>
+            <select id="mj-status-filter">
+                <option value="" data-i18n-zh="全部" data-i18n-en="All">全部</option>
+                <option value="NOT_START">NOT_START</option>
+                <option value="SUBMITTED">SUBMITTED</option>
+                <option value="QUEUED">QUEUED</option>
+                <option value="IN_PROGRESS">IN_PROGRESS</option>
+                <option value="SUCCESS">SUCCESS</option>
+                <option value="FAILURE">FAILURE</option>
+            </select>
+        </label>
+        <label class="mj-filter-admin">
+            <span data-i18n-zh="渠道 ID" data-i18n-en="Channel ID">渠道 ID</span>
+            <input type="number" min="1" id="mj-channel-filter" placeholder="channel id">
+        </label>
+        <label class="mj-filter-admin">
+            <span data-i18n-zh="用户 ID" data-i18n-en="User ID">用户 ID</span>
+            <input type="number" min="1" id="mj-user-filter" placeholder="user id">
+        </label>
+        <label>
+            <span data-i18n-zh="任务 ID" data-i18n-en="Task ID">任务 ID</span>
+            <input type="text" id="mj-task-filter" placeholder="upstream task id">
+        </label>
+    </div>
+
+    <div class="table-scroll">
+        <table class="data-table">
+            <thead>
+                <tr>
+                    <th data-i18n-zh="创建时间" data-i18n-en="Created">创建时间</th>
+                    <th data-i18n-zh="任务 ID" data-i18n-en="Task ID">任务 ID</th>
+                    <th data-i18n-zh="动作" data-i18n-en="Action">动作</th>
+                    <th data-i18n-zh="用户 / 渠道" data-i18n-en="User / Channel">用户 / 渠道</th>
+                    <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                    <th data-i18n-zh="进度" data-i18n-en="Progress">进度</th>
+                    <th data-i18n-zh="结果" data-i18n-en="Result">结果</th>
+                    <th data-i18n-zh="计费" data-i18n-en="Billing">计费</th>
+                    <th data-i18n-zh="失败原因" data-i18n-en="Failure reason">失败原因</th>
+                </tr>
+            </thead>
+            <tbody id="mj-list-body">
+                <!-- 由 public/js/mj-tasks.js 注入 -->
+            </tbody>
+        </table>
+    </div>
+    <div id="mj-loading" class="empty-state" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</div>
+
+    <div class="pagination-controls is-hidden" id="mj-pagination">
+        <button class="btn-page" data-action="mj-prev" data-i18n-zh="上一页" data-i18n-en="Prev">上一页</button>
+        <span class="page-info" id="mj-page-info">第 1 页</span>
+        <button class="btn-page" data-action="mj-next" data-i18n-zh="下一页" data-i18n-en="Next">下一页</button>
+    </div>
+</section>

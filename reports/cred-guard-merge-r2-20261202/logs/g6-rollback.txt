@@ -1,0 +1,18 @@
+# G6 rollback recipe verification (probe in throwaway worktree /tmp/cgrv, removed after probe)
+git --version: git version 2.43.0
+
+## 1964-proposed pathspec form is NOT supported by this git:
+$ git revert --no-commit -m 1 399f503 -- tools/scan-credentials.mjs
+fatal: bad revision 'tools/scan-credentials.mjs'
+-> fatal: bad revision (git 2.43 revert takes no pathspec)
+
+## verified surgical recipe (new commit, no history rewrite, no force):
+$ git checkout 399f503^1 -- tools/scan-credentials.mjs tests/test_credential_scan_guard.mjs
+$ git commit -m 'revert(cred-guard-r2): ...'
+revert_commit=1ee3e4b7702a52ffdbce3f591341f8c71e788a87
+100644 blob eae7788eb0aa8db6eed067ec5ad78711905932b3	tests/test_credential_scan_guard.mjs
+100644 blob 1f2dfb4c30fce04f5ee5b374e1ebabe24691bfd0	tools/scan-credentials.mjs
+$ git diff --stat 314bb5c HEAD -- tools tests
+(empty = guard surface restored exactly to pre-merge)
+$ node tools/scan-credentials.mjs --quiet
+rc=0

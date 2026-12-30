@@ -1,0 +1,210 @@
+{
+  "note": "Node harness (tests/api-collection/harness/gateway.mjs) 记录的「网关→上游」wire 请求，补丁前后逐字节一致比较（脱敏无关，不含密钥）",
+  "identical": true,
+  "before_count": 7,
+  "after_count": 7,
+  "requests": [
+    {
+      "url": "/up/v1/messages",
+      "model": "claude-sonnet-4-20250514",
+      "stream": false,
+      "body_keys": [
+        "max_tokens",
+        "messages",
+        "model"
+      ],
+      "body": {
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 4096,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hi"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "url": "/up/v1/messages",
+      "model": "claude-sonnet-4-20250514",
+      "stream": true,
+      "body_keys": [
+        "max_tokens",
+        "messages",
+        "model",
+        "stream"
+      ],
+      "body": {
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 4096,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "hi"
+              }
+            ]
+          }
+        ],
+        "stream": true
+      }
+    },
+    {
+      "url": "/up/v1/chat/completions",
+      "model": "gpt-4o-mini",
+      "stream": false,
+      "body_keys": [
+        "max_tokens",
+        "messages",
+        "model"
+      ],
+      "body": {
+        "model": "gpt-4o-mini",
+        "messages": [
+          {
+            "role": "user",
+            "content": "hi"
+          }
+        ],
+        "max_tokens": 64
+      }
+    },
+    {
+      "url": "/up/v1/chat/completions",
+      "model": "gpt-4o-mini",
+      "stream": true,
+      "body_keys": [
+        "max_tokens",
+        "messages",
+        "model",
+        "stream"
+      ],
+      "body": {
+        "model": "gpt-4o-mini",
+        "messages": [
+          {
+            "role": "user",
+            "content": "hi"
+          }
+        ],
+        "max_tokens": 64,
+        "stream": true
+      }
+    },
+    {
+      "url": "/up/v1/responses",
+      "model": "gpt-4o-mini",
+      "stream": false,
+      "body_keys": [
+        "input",
+        "max_output_tokens",
+        "model",
+        "reasoning",
+        "temperature"
+      ],
+      "body": {
+        "model": "gpt-4o-mini",
+        "input": [
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "output_text",
+                "text": "prior answer"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "input_text",
+                "text": "read the file"
+              },
+              {
+                "type": "input_file",
+                "filename": "note.txt",
+                "file_data": "data:text/plain;base64,aGVsbG8="
+              }
+            ]
+          }
+        ],
+        "reasoning": {
+          "effort": "low"
+        },
+        "max_output_tokens": 256,
+        "temperature": 0.3
+      }
+    },
+    {
+      "url": "/up/v1/messages",
+      "model": "claude-sonnet-4-20250514",
+      "stream": false,
+      "body_keys": [
+        "max_tokens",
+        "messages",
+        "model",
+        "thinking"
+      ],
+      "body": {
+        "model": "claude-sonnet-4-20250514",
+        "max_tokens": 1280,
+        "messages": [
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "..."
+              }
+            ]
+          },
+          {
+            "role": "assistant",
+            "content": [
+              {
+                "type": "text",
+                "text": "prior"
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": [
+              {
+                "type": "text",
+                "text": "summarise the file"
+              },
+              {
+                "type": "document",
+                "source": {
+                  "type": "text",
+                  "media_type": "text/plain",
+                  "data": "hello"
+                }
+              }
+            ]
+          }
+        ],
+        "thinking": {
+          "type": "enabled",
+          "budget_tokens": 1024
+        }
+      }
+    },
+    {
+      "url": "/up/__seen",
+      "model": null,
+      "stream": false,
+      "body_keys": [],
+      "body": {}
+    }
+  ]
+}

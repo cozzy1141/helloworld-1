@@ -1,0 +1,32 @@
+G1-bound-lower-api_key         G1   expect=RED   actual=RED   PASS cats=entropy-hex 7c41…(len=40)
+G1-bound-upper-api_key         G1   expect=RED   actual=RED   PASS cats=entropy-hex 9171…(len=40)
+G1-bound-mixed-client_secret   G1   expect=RED   actual=RED   PASS cats=entropy-hex 97cA…(len=40)
+G1-bound-capital-Key           G1   expect=RED   actual=RED   PASS cats=entropy-hex 7c41…(len=40)
+G1-unbound-lower-refs          G1   expect=GREEN actual=GREEN PASS cats=- - 7c…(len=58)
+G1-unbound-upper-refs          G1   expect=RED   actual=RED   PASS cats=entropy-hex - 91…(len=58)
+G2-nopad-44-quoted             G2   expect=RED   actual=RED   PASS cats=entropy-b64 5E0R…(len=44)
+G2-nopad-40-boundary           G2   expect=RED   actual=RED   PASS cats=entropy-b64 ZeT+…(len=40)
+G2-pad1-quoted                 G2   expect=RED   actual=RED   PASS cats=entropy-b64 Uezh…(len=44)
+G2-pad2-quoted                 G2   expect=RED   actual=RED   PASS cats=entropy-b64 JKoR…(len=44)
+G2-nopad-url-path              G2   expect=GREEN actual=GREEN PASS cats=- http…(len=122)
+G3-empty-user-redis            G3   expect=RED   actual=RED   PASS cats=conn-string-credential //:R…(len=51)
+G3-empty-user-postgres         G3   expect=RED   actual=RED   PASS cats=conn-string-credential //:3…(len=54)
+G3-single-char-user            G3   expect=RED   actual=RED   PASS cats=conn-string-credential //u:…(len=50)
+G3-named-user-mongodb          G3   expect=RED   actual=RED   PASS cats=conn-string-credential mong…(len=61)
+G3-no-password-redis           G3   expect=GREEN actual=GREEN PASS cats=- //ca…(len=29)
+NEG-git-sha-receipt            NEG  expect=GREEN actual=GREEN PASS cats=- 回执：l…(len=58)
+NEG-git-sha-lsremote-row       NEG  expect=GREEN actual=GREEN PASS cats=- 7c41…(len=66)
+NEG-real-tree-vertex-url       NEG  expect=GREEN actual=GREEN PASS cats=- http…(len=122)
+NEG-conn-no-password-pg        NEG  expect=GREEN actual=GREEN PASS cats=- //pr…(len=34)
+NEG-conn-placeholder-pass      NEG  expect=GREEN actual=GREEN PASS cats=- //us…(len=33)
+NEG-hash-context-hex64         NEG  expect=GREEN actual=GREEN PASS cats=- sha2…(len=73)
+NEG-resource-id-32hex          NEG  expect=GREEN actual=GREEN PASS cats=- [{ b…(len=55)
+NEG-code-identifier            NEG  expect=GREEN actual=GREEN PASS cats=- sign…(len=20)
+NEG-inline-asset               NEG  expect=GREEN actual=GREEN PASS cats=- cons…(len=126)
+
+#V2 total=25 pass=25 fail=0 positives={"G1":5,"G2":4,"G3":4}
+
+#OBS(不参与判定)
+O1-hash-context-keyword-blob     expect=GREEN actual=GREEN as-expected cats=-  变量名 blob 触发 hash-context 豁免（HASH_CONTEXT_RE 含 \bblob\b）
+O2-hash-context-keyword-commit   expect=GREEN actual=GREEN as-expected cats=-  变量名 commit 触发 hash-context 豁免
+O3-conn-short-pass-3             expect=GREEN actual=GREEN as-expected cats=-  口令长度 3 < 规则下界 4（设计下界，非本刀缺口）

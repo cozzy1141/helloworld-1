@@ -1,0 +1,1037 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n-title-zh="管理控制台" data-i18n-title-en="Admin Console">管理控制台</title>
+    <link rel="stylesheet" href="styles/shared.css">
+    <link rel="stylesheet" href="styles/dashboard.css">
+    <link rel="stylesheet" href="styles/admin.css">
+    <link rel="stylesheet" href="styles/upstream-theme.css">
+    <link rel="stylesheet" href="styles/theme-tokens.css">
+</head>
+<body>
+
+<div class="ui-controls">
+    <button class="ui-control" type="button" data-lang-toggle data-lang-label-zh="zn" data-lang-label-en="en" data-lang-label-system-zh="系统" data-lang-label-system-en="System">en</button>
+    <select class="ui-control ui-lang-select" data-lang-select aria-label="Language"></select>
+    <button class="ui-control" type="button" data-theme-toggle data-theme-label-light-zh="日间" data-theme-label-light-en="Light" data-theme-label-dark-zh="夜间" data-theme-label-dark-en="Dark" data-theme-label-system-zh="系统" data-theme-label-system-en="System">Dark</button>
+</div>
+
+<!-- Mobile Toggle -->
+<button type="button" class="mobile-menu-toggle" id="mobile-menu-toggle" data-action="toggle-sidebar" aria-controls="sidebar" aria-expanded="false" title="菜单" data-i18n-title-zh="菜单" data-i18n-title-en="Menu" data-i18n-aria-label-zh="菜单" data-i18n-aria-label-en="Menu">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="3" y1="7" x2="21" y2="7"></line>
+        <line x1="3" y1="12" x2="21" y2="12"></line>
+        <line x1="3" y1="17" x2="21" y2="17"></line>
+    </svg>
+</button>
+
+<!-- 消息提示组件 -->
+<div class="toast-container" id="toast-container"></div>
+
+<!-- 订阅计划：新建 / 编辑 -->
+<div id="subplan-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content modal-wide">
+        <div class="modal-header">
+            <h3 id="subplan-form-title">新建订阅计划</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="subplan-form" data-submit="subplan-save" autocomplete="off">
+                <div class="form-group">
+                    <label for="subplan-title" data-i18n-zh="标题 *" data-i18n-en="Title *">标题 *</label>
+                    <input type="text" id="subplan-title" maxlength="128">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-subtitle" data-i18n-zh="副标题" data-i18n-en="Subtitle">副标题</label>
+                    <input type="text" id="subplan-subtitle" maxlength="255">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-price" data-i18n-zh="价格（USD）*" data-i18n-en="Price (USD) *">价格（USD）*</label>
+                    <input type="number" id="subplan-price" min="0" max="9999" step="0.01" value="0">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-duration-unit" data-i18n-zh="时长单位" data-i18n-en="Duration unit">时长单位</label>
+                    <select id="subplan-duration-unit" data-change="subplan-duration">
+                        <option value="year" data-i18n-zh="年" data-i18n-en="Year">年</option>
+                        <option value="month" selected data-i18n-zh="月" data-i18n-en="Month">月</option>
+                        <option value="day" data-i18n-zh="日" data-i18n-en="Day">日</option>
+                        <option value="hour" data-i18n-zh="小时" data-i18n-en="Hour">小时</option>
+                        <option value="custom" data-i18n-zh="自定义（秒）" data-i18n-en="Custom (seconds)">自定义（秒）</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-duration-value" data-i18n-zh="时长数量" data-i18n-en="Duration">时长数量</label>
+                    <input type="number" id="subplan-duration-value" min="1" step="1" value="1">
+                    <div class="field-hint" data-i18n-zh="自定义单位时此项忽略。" data-i18n-en="Ignored for the custom unit.">自定义单位时此项忽略。</div>
+                </div>
+                <div class="form-group is-hidden" id="subplan-custom-seconds-row">
+                    <label for="subplan-custom-seconds" data-i18n-zh="自定义时长（秒）" data-i18n-en="Custom duration (seconds)">自定义时长（秒）</label>
+                    <input type="number" id="subplan-custom-seconds" min="0" step="1" value="0">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-total-amount" data-i18n-zh="总额度（额度单位）" data-i18n-en="Total quota (quota units)">总额度（额度单位）</label>
+                    <input type="number" id="subplan-total-amount" min="0" step="1" value="0" data-change="subplan-total">
+                    <div id="subplan-total-hint" class="field-hint"></div>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-max-per-user" data-i18n-zh="每用户购买上限" data-i18n-en="Purchase limit per user">每用户购买上限</label>
+                    <input type="number" id="subplan-max-per-user" min="0" step="1" value="0">
+                    <div class="field-hint" data-i18n-zh="0 表示不限制。" data-i18n-en="0 means unlimited.">0 表示不限制。</div>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-reset-period" data-i18n-zh="额度重置周期" data-i18n-en="Quota reset period">额度重置周期</label>
+                    <select id="subplan-reset-period" data-change="subplan-reset">
+                        <option value="never" selected data-i18n-zh="不重置" data-i18n-en="Never">不重置</option>
+                        <option value="daily" data-i18n-zh="每日" data-i18n-en="Daily">每日</option>
+                        <option value="weekly" data-i18n-zh="每周" data-i18n-en="Weekly">每周</option>
+                        <option value="monthly" data-i18n-zh="每月" data-i18n-en="Monthly">每月</option>
+                        <option value="custom" data-i18n-zh="自定义（秒）" data-i18n-en="Custom (seconds)">自定义（秒）</option>
+                    </select>
+                </div>
+                <div class="form-group is-hidden" id="subplan-reset-seconds-row">
+                    <label for="subplan-reset-seconds" data-i18n-zh="自定义重置周期（秒）" data-i18n-en="Custom reset period (seconds)">自定义重置周期（秒）</label>
+                    <input type="number" id="subplan-reset-seconds" min="0" step="1" value="0">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-allow-balance" data-i18n-zh="余额支付" data-i18n-en="Wallet payment">余额支付</label>
+                    <select id="subplan-allow-balance">
+                        <option value="" selected data-i18n-zh="默认（允许）" data-i18n-en="Default (allowed)">默认（允许）</option>
+                        <option value="true" data-i18n-zh="允许" data-i18n-en="Allowed">允许</option>
+                        <option value="false" data-i18n-zh="禁止" data-i18n-en="Forbidden">禁止</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-allow-overflow" data-i18n-zh="超额使用" data-i18n-en="Wallet overflow">超额使用</label>
+                    <select id="subplan-allow-overflow">
+                        <option value="" selected data-i18n-zh="默认（允许）" data-i18n-en="Default (allowed)">默认（允许）</option>
+                        <option value="true" data-i18n-zh="允许" data-i18n-en="Allowed">允许</option>
+                        <option value="false" data-i18n-zh="禁止" data-i18n-en="Forbidden">禁止</option>
+                    </select>
+                    <div class="field-hint" data-i18n-zh="额度用尽后是否允许扣余额。" data-i18n-en="Whether balance may be charged after the quota runs out.">额度用尽后是否允许扣余额。</div>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-upgrade-group" data-i18n-zh="购买后升级分组" data-i18n-en="Upgrade group on purchase">购买后升级分组</label>
+                    <select id="subplan-upgrade-group"></select>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-downgrade-group" data-i18n-zh="到期后降级分组" data-i18n-en="Downgrade group on expiry">到期后降级分组</label>
+                    <select id="subplan-downgrade-group"></select>
+                </div>
+                <div class="form-group">
+                    <label for="subplan-sort-order" data-i18n-zh="排序" data-i18n-en="Sort order">排序</label>
+                    <input type="number" id="subplan-sort-order" step="1" value="0">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-stripe-price" data-i18n-zh="Stripe 价格 ID" data-i18n-en="Stripe price ID">Stripe 价格 ID</label>
+                    <input type="text" id="subplan-stripe-price" maxlength="128">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-creem-product" data-i18n-zh="Creem 产品 ID" data-i18n-en="Creem product ID">Creem 产品 ID</label>
+                    <input type="text" id="subplan-creem-product" maxlength="128">
+                </div>
+                <div class="form-group">
+                    <label for="subplan-pancake-product" data-i18n-zh="Waffo Pancake 产品 ID" data-i18n-en="Waffo Pancake product ID">Waffo Pancake 产品 ID</label>
+                    <input type="text" id="subplan-pancake-product" maxlength="128">
+                </div>
+                <div class="form-group checkbox-inline">
+                    <label for="subplan-enabled">
+                        <input type="checkbox" id="subplan-enabled" checked>
+                        <span data-i18n-zh="启用" data-i18n-en="Enabled">启用</span>
+                    </label>
+                </div>
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button type="submit" class="btn-modal-primary" id="subplan-submit" form="subplan-form" data-i18n-zh="保存" data-i18n-en="Save">保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- 渠道：新建 / 编辑 -->
+<div id="channel-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content modal-wide">
+        <div class="modal-header">
+            <h3 id="channel-modal-title">添加渠道</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="channel-form" data-submit="channel-save" autocomplete="off">
+                <div class="form-grid">
+                    <div class="form-group">
+                        <label for="channel-name" data-i18n-zh="渠道名称 *" data-i18n-en="Channel name *">渠道名称 *</label>
+                        <input type="text" id="channel-name" maxlength="100" placeholder="例如：OpenAI 主账号" data-i18n-placeholder-zh="例如：OpenAI 主账号" data-i18n-placeholder-en="e.g. OpenAI primary">
+                    </div>
+                    <div class="form-group">
+                        <label for="channel-type" data-i18n-zh="渠道类型 *" data-i18n-en="Channel type *">渠道类型 *</label>
+                        <select id="channel-type" data-change="channel-type-change"></select>
+                        <input type="number" id="channel-type-custom" class="is-hidden" min="0" max="1000" step="1" placeholder="类型号 0-1000" data-i18n-placeholder-zh="类型号 0-1000" data-i18n-placeholder-en="Type id 0-1000">
+                        <div id="channel-type-hint" class="field-hint"></div>
+                    </div>
+                    <div class="form-group form-span">
+                        <label for="channel-base-url">Base URL</label>
+                        <input type="text" id="channel-base-url" maxlength="1000" placeholder="https://api.openai.com" spellcheck="false">
+                        <div class="field-hint" data-i18n-zh="上游服务地址，不含 /v1 路径；留空则该渠道不参与需要上游地址的请求。" data-i18n-en="Upstream origin without the /v1 path. Channels without a base URL are skipped by endpoints that need one.">上游服务地址，不含 /v1 路径；留空则该渠道不参与需要上游地址的请求。</div>
+                    </div>
+                    <div class="form-group form-span">
+                        <label for="channel-key" data-i18n-zh="密钥" data-i18n-en="Key">密钥</label>
+                        <textarea id="channel-key" spellcheck="false" placeholder="每行一个密钥；填写多行即为多密钥池" data-i18n-placeholder-zh="每行一个密钥；填写多行即为多密钥池" data-i18n-placeholder-en="One key per line; multiple lines form a key pool"></textarea>
+                        <div id="channel-key-hint" class="field-hint"></div>
+                    </div>
+                    <div class="form-group">
+                        <label for="channel-key-mode" data-i18n-zh="多密钥选取方式" data-i18n-en="Multi-key selection">多密钥选取方式</label>
+                        <select id="channel-key-mode">
+                            <option value="random" data-i18n-zh="随机" data-i18n-en="Random">随机</option>
+                            <option value="polling" data-i18n-zh="轮询" data-i18n-en="Round robin">轮询</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="channel-group" data-i18n-zh="分组" data-i18n-en="Group">分组</label>
+                        <input type="text" id="channel-group" maxlength="64" list="channel-group-list" placeholder="default">
+                        <datalist id="channel-group-list"></datalist>
+                    </div>
+                    <div class="form-group form-span">
+                        <label for="channel-models" data-i18n-zh="模型" data-i18n-en="Models">模型</label>
+                        <textarea id="channel-models" spellcheck="false" placeholder="gpt-4o,gpt-4o-mini"></textarea>
+                        <div class="field-hint" data-i18n-zh="逗号或换行分隔。留空表示该渠道可承接同协议下的任意模型，但不会作为跨协议转换的兜底渠道。" data-i18n-en="Comma or newline separated. Empty means any model of the same protocol; such a channel is never used as a cross-protocol fallback.">逗号或换行分隔。留空表示该渠道可承接同协议下的任意模型，但不会作为跨协议转换的兜底渠道。</div>
+                    </div>
+                    <div class="form-group">
+                        <label for="channel-priority" data-i18n-zh="优先级" data-i18n-en="Priority">优先级</label>
+                        <input type="number" id="channel-priority" step="1" min="-1000000" max="1000000" value="0">
+                        <div class="field-hint" data-i18n-zh="数值大的优先；同优先级内按权重随机。" data-i18n-en="Higher wins; ties are split by weight.">数值大的优先；同优先级内按权重随机。</div>
+                    </div>
+                    <div class="form-group">
+                        <label for="channel-weight" data-i18n-zh="权重" data-i18n-en="Weight">权重</label>
+                        <input type="number" id="channel-weight" step="1" min="0" max="1000000" value="0">
+                    </div>
+                    <div class="form-group form-span">
+                        <label for="channel-mapping" data-i18n-zh="模型重定向" data-i18n-en="Model mapping">模型重定向</label>
+                        <textarea id="channel-mapping" spellcheck="false" placeholder='{"gpt-4o": "gpt-4o-2024-08-06"}'></textarea>
+                        <div class="field-hint" data-i18n-zh="可选。JSON 对象：键为请求中的模型名，值为实际发往上游的模型名。" data-i18n-en="Optional JSON object: requested model name → model name sent upstream.">可选。JSON 对象：键为请求中的模型名，值为实际发往上游的模型名。</div>
+                    </div>
+                    <div class="form-group form-span">
+                        <label for="channel-settings" data-i18n-zh="渠道设置（JSON）" data-i18n-en="Channel settings (JSON)">渠道设置（JSON）</label>
+                        <textarea id="channel-settings" spellcheck="false" placeholder='{"account_id": "..."}'></textarea>
+                        <div class="field-hint" data-i18n-zh="可选。按渠道类型填必需项（如 Cloudflare 的 account_id、AdvancedCustom 的 routes）；类型提示里会列出该型必需字段。" data-i18n-en="Optional. Fill the keys the type requires (e.g. account_id for Cloudflare, routes for AdvancedCustom); the type hint lists them.">可选。按渠道类型填必需项（如 Cloudflare 的 account_id、AdvancedCustom 的 routes）；类型提示里会列出该型必需字段。</div>
+                    </div>
+                    <div class="form-group form-span">
+                        <label for="channel-remark" data-i18n-zh="备注" data-i18n-en="Remark">备注</label>
+                        <input type="text" id="channel-remark" maxlength="255">
+                    </div>
+                    <div class="form-group checkbox-inline form-span" id="channel-status-group">
+                        <label for="channel-status">
+                            <input type="checkbox" id="channel-status" checked>
+                            <div>
+                                <div class="checkbox-title" data-i18n-zh="创建后立即启用" data-i18n-en="Enable after creation">创建后立即启用</div>
+                            </div>
+                        </label>
+                    </div>
+                </div>
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button type="submit" class="btn-modal-primary" id="channel-submit" form="channel-form" data-i18n-zh="保存" data-i18n-en="Save">保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- 渠道：多密钥管理 -->
+<div id="channel-keys-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content modal-wide">
+        <div class="modal-header">
+            <h3 id="channel-keys-title">多密钥管理</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <div id="channel-keys-summary" class="admin-summary"></div>
+            <div class="admin-toolbar">
+                <select id="channel-keys-filter" class="admin-select" data-change="channel-keys-filter">
+                    <option value="" data-i18n-zh="全部状态" data-i18n-en="All statuses">全部状态</option>
+                    <option value="1" data-i18n-zh="已启用" data-i18n-en="Enabled">已启用</option>
+                    <option value="2" data-i18n-zh="手动禁用" data-i18n-en="Manually disabled">手动禁用</option>
+                    <option value="3" data-i18n-zh="自动禁用" data-i18n-en="Auto disabled">自动禁用</option>
+                </select>
+                <span class="admin-toolbar-spacer"></span>
+                <button type="button" class="btn-secondary" data-action="channel-keys-enable-all" data-i18n-zh="全部启用" data-i18n-en="Enable all">全部启用</button>
+                <button type="button" class="btn-secondary danger" data-action="channel-keys-disable-all" data-i18n-zh="全部禁用" data-i18n-en="Disable all">全部禁用</button>
+                <button type="button" class="btn-secondary danger" data-action="channel-keys-delete-disabled" data-i18n-zh="删除自动禁用的密钥" data-i18n-en="Delete auto-disabled keys">删除自动禁用的密钥</button>
+            </div>
+            <div class="table-scroll">
+                <table class="data-table admin-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n-zh="序号" data-i18n-en="Index">序号</th>
+                            <th data-i18n-zh="密钥预览" data-i18n-en="Key preview">密钥预览</th>
+                            <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                            <th data-i18n-zh="禁用原因" data-i18n-en="Reason">禁用原因</th>
+                            <th data-i18n-zh="禁用时间" data-i18n-en="Disabled at">禁用时间</th>
+                            <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="channel-keys-body"></tbody>
+                </table>
+            </div>
+            <div class="pagination-controls is-hidden" id="channel-keys-pagination"></div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="关闭" data-i18n-en="Close">关闭</button>
+        </div>
+    </div>
+</div>
+
+<!-- 用户：新建 / 编辑 -->
+<div id="user-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3 id="user-modal-title">添加用户</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="user-form" data-submit="user-save" autocomplete="off">
+                <div class="form-group">
+                    <label for="user-username" data-i18n-zh="用户名 *" data-i18n-en="Username *">用户名 *</label>
+                    <input type="text" id="user-username" minlength="3" maxlength="20" autocomplete="off">
+                    <div class="field-hint" data-i18n-zh="3-20 个字符" data-i18n-en="3-20 characters">3-20 个字符</div>
+                </div>
+                <div class="form-group" id="user-password-group">
+                    <label for="user-password" data-i18n-zh="密码 *" data-i18n-en="Password *">密码 *</label>
+                    <input type="password" id="user-password" minlength="8" maxlength="20" autocomplete="new-password">
+                    <div class="field-hint" data-i18n-zh="8-20 个字符" data-i18n-en="8-20 characters">8-20 个字符</div>
+                </div>
+                <div class="form-group">
+                    <label for="user-email" data-i18n-zh="邮箱" data-i18n-en="Email">邮箱</label>
+                    <input type="email" id="user-email" maxlength="200" autocomplete="off">
+                </div>
+                <div class="form-group">
+                    <label for="user-group" data-i18n-zh="分组" data-i18n-en="Group">分组</label>
+                    <input type="text" id="user-group" maxlength="64" list="user-group-list" placeholder="default">
+                    <datalist id="user-group-list"></datalist>
+                </div>
+                <div class="form-group" id="user-role-group">
+                    <label for="user-role" data-i18n-zh="角色" data-i18n-en="Role">角色</label>
+                    <select id="user-role"></select>
+                </div>
+                <div class="form-group" id="user-quota-group">
+                    <label for="user-quota-usd" data-i18n-zh="初始额度（USD）" data-i18n-en="Initial quota (USD)">初始额度（USD）</label>
+                    <input type="number" id="user-quota-usd" min="0" step="0.01" value="0">
+                </div>
+                <div class="field-hint is-hidden" id="user-edit-hint" data-i18n-zh="额度、角色与启用状态请使用列表中的专用操作，这些操作会单独记入审计日志。" data-i18n-en="Use the dedicated row actions for quota, role and status; each one is audited separately.">额度、角色与启用状态请使用列表中的专用操作，这些操作会单独记入审计日志。</div>
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button type="submit" class="btn-modal-primary" id="user-submit" form="user-form" data-i18n-zh="保存" data-i18n-en="Save">保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- 用户：调整额度 -->
+<div id="user-quota-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3 data-i18n-zh="调整额度" data-i18n-en="Adjust quota">调整额度</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="user-quota-form" data-submit="user-quota-save" autocomplete="off">
+                <div id="user-quota-target" class="admin-summary"></div>
+                <div class="form-group">
+                    <label for="user-quota-mode" data-i18n-zh="调整方式" data-i18n-en="Mode">调整方式</label>
+                    <select id="user-quota-mode" data-change="user-quota-preview">
+                        <option value="add" data-i18n-zh="增加" data-i18n-en="Add">增加</option>
+                        <option value="subtract" data-i18n-zh="扣减" data-i18n-en="Subtract">扣减</option>
+                        <option value="override" data-i18n-zh="覆盖为" data-i18n-en="Set to">覆盖为</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="user-quota-amount" data-i18n-zh="金额（USD）" data-i18n-en="Amount (USD)">金额（USD）</label>
+                    <input type="number" id="user-quota-amount" min="0" step="0.01" data-change="user-quota-preview">
+                    <div id="user-quota-preview" class="quota-display"></div>
+                </div>
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button type="submit" class="btn-modal-primary" id="user-quota-submit" form="user-quota-form" data-i18n-zh="确认调整" data-i18n-en="Apply">确认调整</button>
+        </div>
+    </div>
+</div>
+
+<!-- 兑换码：新建 / 编辑 -->
+<div id="redemption-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3 id="redemption-modal-title">添加兑换码</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="redemption-form" data-submit="redemption-save" autocomplete="off">
+                <div class="form-group">
+                    <label for="redemption-name" data-i18n-zh="名称 *" data-i18n-en="Name *">名称 *</label>
+                    <input type="text" id="redemption-name" maxlength="20">
+                    <div class="field-hint" data-i18n-zh="1-20 个字符，用于区分批次。" data-i18n-en="1-20 characters, used to label the batch.">1-20 个字符，用于区分批次。</div>
+                </div>
+                <div class="form-group">
+                    <label for="redemption-quota-usd" data-i18n-zh="额度（USD）*" data-i18n-en="Quota (USD) *">额度（USD）*</label>
+                    <input type="number" id="redemption-quota-usd" min="0" step="0.01" data-change="redemption-quota-preview">
+                    <div id="redemption-quota-hint" class="quota-display"></div>
+                </div>
+                <div class="form-group">
+                    <label for="redemption-expired-at" data-i18n-zh="过期时间" data-i18n-en="Expires at">过期时间</label>
+                    <input type="datetime-local" id="redemption-expired-at">
+                    <div class="field-hint" data-i18n-zh="留空表示永不过期。" data-i18n-en="Leave empty for no expiration.">留空表示永不过期。</div>
+                </div>
+                <div class="form-group" id="redemption-count-group">
+                    <label for="redemption-count" data-i18n-zh="生成数量 *" data-i18n-en="Count *">生成数量 *</label>
+                    <input type="number" id="redemption-count" min="1" max="100" step="1" value="1">
+                    <div class="field-hint" data-i18n-zh="单次最多 100 个。" data-i18n-en="Up to 100 per batch.">单次最多 100 个。</div>
+                </div>
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button type="submit" class="btn-modal-primary" id="redemption-submit" form="redemption-form" data-i18n-zh="保存" data-i18n-en="Save">保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- 通用结果框（放在业务模态框之后，保证叠在上层） -->
+<div id="result-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content modal-wide">
+        <div class="modal-header">
+            <h3 id="result-modal-title"></h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body" id="result-modal-body"></div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" data-action="close-modal" data-i18n-zh="关闭" data-i18n-en="Close">关闭</button>
+        </div>
+    </div>
+</div>
+
+<!-- 确认模态框（自定义，替代浏览器 confirm；DOM 顺序最后，叠在最上层） -->
+<div id="confirm-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-modal"></div>
+    <div class="modal-content confirm-modal">
+        <div class="modal-header">
+            <h3 id="confirm-modal-title">请确认</h3>
+            <button type="button" class="modal-close" data-action="close-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <div id="confirm-modal-message" class="confirm-modal-message"></div>
+        </div>
+        <div class="modal-footer">
+            <button type="button" class="btn-modal-cancel" id="confirm-modal-cancel" data-action="close-modal">取消</button>
+            <button type="button" class="btn-modal-primary" id="confirm-modal-ok" data-action="confirm-ok">确认</button>
+        </div>
+    </div>
+</div>
+
+<!-- 侧边栏 -->
+<aside class="sidebar" id="sidebar">
+    <div class="logo-area">
+        <h1></h1>
+    </div>
+
+    <div class="nav-container">
+        <div class="nav-group" id="admin-nav">
+            <div class="nav-label" data-i18n-zh="管理" data-i18n-en="Administration">管理</div>
+            <a class="nav-item" data-nav="channels" data-i18n-zh="渠道管理" data-i18n-en="Channels">渠道管理</a>
+            <a class="nav-item" data-nav="users" data-i18n-zh="用户管理" data-i18n-en="Users">用户管理</a>
+            <a class="nav-item" data-nav="redemptions" data-i18n-zh="兑换码管理" data-i18n-en="Redemption Codes">兑换码管理</a>
+            <a class="nav-item" data-nav="models" data-i18n-zh="模型元数据" data-i18n-en="Model Metadata">模型元数据</a>
+            <a class="nav-item" data-nav="subscriptions" data-i18n-zh="订阅管理" data-i18n-en="Subscriptions">订阅管理</a>
+            <a class="nav-item" data-nav="dashboard" data-i18n-zh="数据看板" data-i18n-en="Analytics">数据看板</a>
+            <a class="nav-item" data-nav="options" data-i18n-zh="计费与限流" data-i18n-en="Billing & Limits">计费与限流</a>
+            <a class="nav-item" data-nav="settings" data-i18n-zh="系统设置" data-i18n-en="System Settings">系统设置</a>
+        </div>
+
+        <div class="nav-group">
+            <div class="nav-label" data-i18n-zh="控制台" data-i18n-en="Console">控制台</div>
+            <a class="nav-item" href="dashboard.html" data-i18n-zh="返回控制台" data-i18n-en="Back to console">返回控制台</a>
+        </div>
+    </div>
+
+    <div class="user-profile">
+        <div class="user-info">
+            <span class="user-name" id="display-username">Loading...</span>
+            <span class="user-quota" id="display-quota">--</span>
+        </div>
+        <button type="button" class="logout-btn" data-action="logout" title="退出登录" data-i18n-title-zh="退出登录" data-i18n-title-en="Sign out">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+        </button>
+    </div>
+</aside>
+
+<main class="main-content">
+
+    <div id="admin-gate" class="empty-state" data-i18n-zh="正在验证管理员权限..." data-i18n-en="Checking administrator permission...">正在验证管理员权限...</div>
+
+    <!-- 页面：渠道管理 -->
+    <section id="view-channels" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="渠道管理" data-i18n-en="Channels">渠道管理</h2>
+            <div class="section-desc" data-i18n-zh="管理上游渠道、密钥池、优先级与权重，并做连通性测试与余额查询" data-i18n-en="Manage upstream channels, key pools, priority and weight; run connectivity tests and balance checks.">管理上游渠道、密钥池、优先级与权重，并做连通性测试与余额查询</div>
+        </div>
+        <div class="admin-toolbar">
+            <form data-submit="channels-search">
+                <input type="text" id="channel-keyword" class="admin-input" placeholder="搜索名称 / 模型 / Base URL" data-i18n-placeholder-zh="搜索名称 / 模型 / Base URL" data-i18n-placeholder-en="Search name / model / base URL">
+                <select id="channel-status-filter" class="admin-select" data-change="channels-filter">
+                    <option value="" data-i18n-zh="全部状态" data-i18n-en="All statuses">全部状态</option>
+                    <option value="1" data-i18n-zh="已启用" data-i18n-en="Enabled">已启用</option>
+                    <option value="2" data-i18n-zh="手动禁用" data-i18n-en="Manually disabled">手动禁用</option>
+                    <option value="3" data-i18n-zh="自动禁用" data-i18n-en="Auto disabled">自动禁用</option>
+                </select>
+                <select id="channel-group-filter" class="admin-select" data-change="channels-filter">
+                    <option value="" data-i18n-zh="全部分组" data-i18n-en="All groups">全部分组</option>
+                </select>
+                <button type="submit" class="btn-secondary" data-i18n-zh="搜索" data-i18n-en="Search">搜索</button>
+            </form>
+            <span class="admin-toolbar-spacer"></span>
+            <button type="button" class="btn-secondary" data-action="channel-test-batch" data-i18n-zh="测试所选" data-i18n-en="Test selected">测试所选</button>
+            <button type="button" class="btn-secondary" data-action="channel-balance-batch" data-i18n-zh="更新所选余额" data-i18n-en="Refresh balances">更新所选余额</button>
+            <button type="button" class="btn-secondary" data-action="channel-enable-batch" data-i18n-zh="批量启用" data-i18n-en="Enable selected">批量启用</button>
+            <button type="button" class="btn-secondary danger" data-action="channel-disable-batch" data-i18n-zh="批量禁用" data-i18n-en="Disable selected">批量禁用</button>
+            <button type="button" class="btn-action btn-compact" data-action="channel-add">
+                <span class="btn-icon">+</span>
+                <span class="btn-label" data-i18n-zh="添加渠道" data-i18n-en="Add channel">添加渠道</span>
+            </button>
+        </div>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead>
+                    <tr>
+                        <th class="col-check"><input type="checkbox" id="channel-check-all" data-change="channels-check-all" aria-label="全选" data-i18n-aria-label-zh="全选" data-i18n-aria-label-en="Select all"></th>
+                        <th>ID</th>
+                        <th data-i18n-zh="名称" data-i18n-en="Name">名称</th>
+                        <th data-i18n-zh="类型" data-i18n-en="Type">类型</th>
+                        <th data-i18n-zh="分组" data-i18n-en="Group">分组</th>
+                        <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                        <th data-i18n-zh="模型" data-i18n-en="Models">模型</th>
+                        <th data-i18n-zh="优先级 / 权重" data-i18n-en="Priority / Weight">优先级 / 权重</th>
+                        <th data-i18n-zh="响应时间" data-i18n-en="Latency">响应时间</th>
+                        <th data-i18n-zh="余额" data-i18n-en="Balance">余额</th>
+                        <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="channel-list-body"></tbody>
+            </table>
+        </div>
+        <div class="pagination-controls is-hidden" id="channel-pagination"></div>
+
+        <!-- 渠道运维：已达成的后端路由均在此处提供入口 -->
+        <details class="admin-panel" id="channel-ops-panel">
+            <summary data-i18n-zh="渠道运维（优先级 / 标签 / 自动更新检测 / 修复）" data-i18n-en="Channel operations (priority / tags / update detection / fix)">渠道运维（优先级 / 标签 / 自动更新检测 / 修复）</summary>
+            <div class="admin-panel-body">
+                <div class="admin-toolbar">
+                    <button type="button" class="btn-secondary" data-action="channel-ops-snapshot" data-i18n-zh="刷新运维快照" data-i18n-en="Refresh snapshot">刷新运维快照</button>
+                    <button type="button" class="btn-secondary" data-action="channel-ops-detect" data-i18n-zh="检测上游更新" data-i18n-en="Detect upstream updates">检测上游更新</button>
+                    <button type="button" class="btn-secondary" data-action="channel-ops-fix" data-i18n-zh="修复渠道能力" data-i18n-en="Fix abilities">修复渠道能力</button>
+                    <button type="button" class="btn-secondary" data-action="channel-ops-base-urls" data-i18n-zh="默认 Base URL" data-i18n-en="Default base URLs">默认 Base URL</button>
+                    <span class="admin-toolbar-spacer"></span>
+                    <input type="text" id="channel-tag-input" class="admin-input" placeholder="标签 / tag" data-i18n-placeholder-zh="标签" data-i18n-placeholder-en="Tag">
+                    <button type="button" class="btn-secondary" data-action="channel-ops-tag-add" data-i18n-zh="批量加标签" data-i18n-en="Add tag to selected">批量加标签</button>
+                    <button type="button" class="btn-secondary" data-action="channel-ops-tag-remove" data-i18n-zh="批量移标签" data-i18n-en="Remove tag from selected">批量移标签</button>
+                    <button type="button" class="btn-secondary danger" data-action="channel-ops-tag-disable" data-i18n-zh="禁用标签渠道" data-i18n-en="Disable tagged channels">禁用标签渠道</button>
+                    <button type="button" class="btn-secondary" data-action="channel-ops-tag-enable" data-i18n-zh="启用标签渠道" data-i18n-en="Enable tagged channels">启用标签渠道</button>
+                </div>
+                <div class="admin-toolbar">
+                    <span data-i18n-zh="优先级（高 → 低）：" data-i18n-en="Priority (high to low):">优先级（高 → 低）：</span>
+                    <button type="button" class="btn-secondary" data-action="channel-ops-priority-reload" data-i18n-zh="刷新顺序" data-i18n-en="Reload order">刷新顺序</button>
+                </div>
+                <div id="channel-priority-list" class="admin-panel-body"></div>
+                <pre id="channel-ops-output" class="admin-panel-body" style="white-space:pre-wrap; max-height:320px; overflow:auto;"></pre>
+            </div>
+        </details>
+    </section>
+
+    <!-- 页面：用户管理 -->
+    <section id="view-users" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="用户管理" data-i18n-en="Users">用户管理</h2>
+            <div class="section-desc" data-i18n-zh="查看与搜索用户，调整额度、分组、角色与启用状态" data-i18n-en="Browse and search users; adjust quota, group, role and status.">查看与搜索用户，调整额度、分组、角色与启用状态</div>
+        </div>
+        <div class="admin-toolbar">
+            <form data-submit="users-search">
+                <input type="text" id="user-keyword" class="admin-input" placeholder="搜索用户名 / 邮箱 / 邀请码" data-i18n-placeholder-zh="搜索用户名 / 邮箱 / 邀请码" data-i18n-placeholder-en="Search username / email / invite code">
+                <select id="user-role-filter" class="admin-select" data-change="users-filter">
+                    <option value="" data-i18n-zh="全部角色" data-i18n-en="All roles">全部角色</option>
+                    <option value="1" data-i18n-zh="普通用户" data-i18n-en="User">普通用户</option>
+                    <option value="10" data-i18n-zh="管理员" data-i18n-en="Admin">管理员</option>
+                    <option value="100" data-i18n-zh="超级管理员" data-i18n-en="Root admin">超级管理员</option>
+                </select>
+                <select id="user-status-filter" class="admin-select" data-change="users-filter">
+                    <option value="" data-i18n-zh="全部状态" data-i18n-en="All statuses">全部状态</option>
+                    <option value="1" data-i18n-zh="已启用" data-i18n-en="Enabled">已启用</option>
+                    <option value="2" data-i18n-zh="已禁用" data-i18n-en="Disabled">已禁用</option>
+                </select>
+                <button type="submit" class="btn-secondary" data-i18n-zh="搜索" data-i18n-en="Search">搜索</button>
+            </form>
+            <span class="admin-toolbar-spacer"></span>
+            <button type="button" class="btn-action btn-compact" data-action="user-add">
+                <span class="btn-icon">+</span>
+                <span class="btn-label" data-i18n-zh="添加用户" data-i18n-en="Add user">添加用户</span>
+            </button>
+        </div>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th data-i18n-zh="用户名" data-i18n-en="Username">用户名</th>
+                        <th data-i18n-zh="分组" data-i18n-en="Group">分组</th>
+                        <th data-i18n-zh="角色" data-i18n-en="Role">角色</th>
+                        <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                        <th data-i18n-zh="剩余额度" data-i18n-en="Remaining">剩余额度</th>
+                        <th data-i18n-zh="已用额度" data-i18n-en="Used">已用额度</th>
+                        <th data-i18n-zh="调用次数" data-i18n-en="Requests">调用次数</th>
+                        <th data-i18n-zh="邀请" data-i18n-en="Referrals">邀请</th>
+                        <th data-i18n-zh="注册时间" data-i18n-en="Created">注册时间</th>
+                        <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="user-list-body"></tbody>
+            </table>
+        </div>
+        <div class="pagination-controls is-hidden" id="user-pagination"></div>
+    </section>
+
+    <!-- 页面：兑换码管理 -->
+    <section id="view-redemptions" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="兑换码管理" data-i18n-en="Redemption Codes">兑换码管理</h2>
+            <div class="section-desc" data-i18n-zh="批量生成、启用 / 禁用、编辑与清理兑换码" data-i18n-en="Generate in batches, enable / disable, edit and purge redemption codes.">批量生成、启用 / 禁用、编辑与清理兑换码</div>
+        </div>
+        <div class="admin-toolbar">
+            <form data-submit="redemptions-search">
+                <input type="text" id="redemption-keyword" class="admin-input" placeholder="搜索 ID 或名称前缀" data-i18n-placeholder-zh="搜索 ID 或名称前缀" data-i18n-placeholder-en="Search id or name prefix">
+                <select id="redemption-status-filter" class="admin-select" data-change="redemptions-filter">
+                    <option value="" data-i18n-zh="全部状态" data-i18n-en="All statuses">全部状态</option>
+                    <option value="1" data-i18n-zh="未使用" data-i18n-en="Unused">未使用</option>
+                    <option value="2" data-i18n-zh="已禁用" data-i18n-en="Disabled">已禁用</option>
+                    <option value="3" data-i18n-zh="已使用" data-i18n-en="Used">已使用</option>
+                    <option value="expired" data-i18n-zh="已过期" data-i18n-en="Expired">已过期</option>
+                </select>
+                <button type="submit" class="btn-secondary" data-i18n-zh="搜索" data-i18n-en="Search">搜索</button>
+            </form>
+            <span class="admin-toolbar-spacer"></span>
+            <button type="button" class="btn-secondary" data-action="redemption-copy-selected" data-i18n-zh="复制所选兑换码" data-i18n-en="Copy selected codes">复制所选兑换码</button>
+            <button type="button" class="btn-secondary danger" data-action="redemption-delete-selected" data-i18n-zh="删除所选" data-i18n-en="Delete selected">删除所选</button>
+            <button type="button" class="btn-secondary danger" data-action="redemption-delete-invalid" data-i18n-zh="清除失效兑换码" data-i18n-en="Purge invalid codes">清除失效兑换码</button>
+            <button type="button" class="btn-action btn-compact" data-action="redemption-add">
+                <span class="btn-icon">+</span>
+                <span class="btn-label" data-i18n-zh="添加兑换码" data-i18n-en="Add codes">添加兑换码</span>
+            </button>
+        </div>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead>
+                    <tr>
+                        <th class="col-check"><input type="checkbox" id="redemption-check-all" data-change="redemptions-check-all" aria-label="全选" data-i18n-aria-label-zh="全选" data-i18n-aria-label-en="Select all"></th>
+                        <th>ID</th>
+                        <th data-i18n-zh="名称" data-i18n-en="Name">名称</th>
+                        <th data-i18n-zh="兑换码" data-i18n-en="Code">兑换码</th>
+                        <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                        <th data-i18n-zh="额度" data-i18n-en="Quota">额度</th>
+                        <th data-i18n-zh="创建时间" data-i18n-en="Created">创建时间</th>
+                        <th data-i18n-zh="过期时间" data-i18n-en="Expires">过期时间</th>
+                        <th data-i18n-zh="兑换人 ID" data-i18n-en="Redeemed by">兑换人 ID</th>
+                        <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="redemption-list-body"></tbody>
+            </table>
+        </div>
+        <div class="pagination-controls is-hidden" id="redemption-pagination"></div>
+    </section>
+
+    <!-- 页面：系统设置 -->
+    <section id="view-options" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="计费与限流" data-i18n-en="Billing & Limits">计费与限流</h2>
+            <div class="section-desc" data-i18n-zh="模型倍率、分组倍率、请求速率限制与渠道运维开关" data-i18n-en="Model ratios, group ratios, request rate limits and channel operation switches.">模型倍率、分组倍率、请求速率限制与渠道运维开关</div>
+        </div>
+
+        <div class="topup-tabs admin-tabs">
+            <button type="button" class="topup-tab-btn active" data-action="options-tab" data-tab="pricing" data-i18n-zh="模型倍率" data-i18n-en="Model ratios">模型倍率</button>
+            <button type="button" class="topup-tab-btn" data-action="options-tab" data-tab="groups" data-i18n-zh="分组倍率" data-i18n-en="Group ratios">分组倍率</button>
+            <button type="button" class="topup-tab-btn" data-action="options-tab" data-tab="ratelimit" data-i18n-zh="速率限制" data-i18n-en="Rate limits">速率限制</button>
+            <button type="button" class="topup-tab-btn" data-action="options-tab" data-tab="ops" data-i18n-zh="运维与系统" data-i18n-en="Operations">运维与系统</button>
+            <button type="button" class="topup-tab-btn" data-action="options-tab" data-tab="audit" data-i18n-zh="审计日志" data-i18n-en="Audit log">审计日志</button>
+        </div>
+
+        <!-- 模型倍率 -->
+        <div class="admin-tab-panel active" id="options-panel-pricing">
+            <div id="options-pricing-cards"></div>
+            <div class="settings-card">
+                <h3 class="card-title" data-i18n-zh="当前生效的模型定价" data-i18n-en="Effective model pricing">当前生效的模型定价</h3>
+                <div class="table-scroll">
+                    <table class="data-table admin-table">
+                        <thead>
+                            <tr>
+                                <th data-i18n-zh="模型" data-i18n-en="Model">模型</th>
+                                <th data-i18n-zh="计费方式" data-i18n-en="Billing">计费方式</th>
+                                <th data-i18n-zh="模型倍率" data-i18n-en="Model ratio">模型倍率</th>
+                                <th data-i18n-zh="补全倍率" data-i18n-en="Completion ratio">补全倍率</th>
+                                <th data-i18n-zh="缓存倍率" data-i18n-en="Cache ratio">缓存倍率</th>
+                                <th data-i18n-zh="缓存创建倍率" data-i18n-en="Cache write ratio">缓存创建倍率</th>
+                                <th data-i18n-zh="固定价格（USD/次）" data-i18n-en="Fixed price (USD/call)">固定价格（USD/次）</th>
+                            </tr>
+                        </thead>
+                        <tbody id="options-pricing-table-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- 分组倍率 -->
+        <div class="admin-tab-panel" id="options-panel-groups">
+            <div class="settings-card">
+                <h3 class="card-title" data-i18n-zh="分组倍率" data-i18n-en="Group ratios">分组倍率</h3>
+                <div class="form-group">
+                    <label for="option-group-ratio">group_ratio</label>
+                    <textarea id="option-group-ratio" class="admin-textarea-tall" spellcheck="false"></textarea>
+                    <div class="field-hint" data-i18n-zh='JSON 对象：{"分组名": 倍率}。这里出现的分组名即系统的分组列表。' data-i18n-en='JSON object: {"group": ratio}. The keys double as the list of groups.'>JSON 对象：{"分组名": 倍率}。这里出现的分组名即系统的分组列表。</div>
+                </div>
+                <div class="form-group">
+                    <label for="option-group-group-ratio">group_group_ratio</label>
+                    <textarea id="option-group-group-ratio" class="admin-textarea-tall" spellcheck="false"></textarea>
+                    <div class="field-hint" data-i18n-zh='JSON 对象：{"用户分组": {"令牌分组": 倍率}}，为特定用户分组覆盖某个分组的倍率。' data-i18n-en='JSON object: {"user group": {"token group": ratio}} — per-user-group overrides.'>JSON 对象：{"用户分组": {"令牌分组": 倍率}}，为特定用户分组覆盖某个分组的倍率。</div>
+                </div>
+                <div class="admin-card-actions">
+                    <button type="button" class="btn-action" data-action="option-save-groups" data-i18n-zh="保存分组倍率" data-i18n-en="Save group ratios">保存分组倍率</button>
+                    <button type="button" class="btn-secondary" data-action="option-reload" data-i18n-zh="放弃修改并重新加载" data-i18n-en="Discard and reload">放弃修改并重新加载</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 速率限制 -->
+        <div class="admin-tab-panel" id="options-panel-ratelimit">
+            <div class="settings-card">
+                <h3 class="card-title" data-i18n-zh="模型请求速率限制" data-i18n-en="Model request rate limit">模型请求速率限制</h3>
+                <form id="ratelimit-form" data-submit="option-save-ratelimit" autocomplete="off">
+                    <div class="form-group checkbox-inline">
+                        <label for="ratelimit-enabled">
+                            <input type="checkbox" id="ratelimit-enabled">
+                            <div>
+                                <div class="checkbox-title" data-i18n-zh="启用用户模型请求速率限制" data-i18n-en="Enable per-user model request rate limiting">启用用户模型请求速率限制</div>
+                                <div class="checkbox-desc" data-i18n-zh="可能影响高并发性能" data-i18n-en="May affect high-concurrency performance">可能影响高并发性能</div>
+                            </div>
+                        </label>
+                    </div>
+                    <div class="form-grid">
+                        <div class="form-group">
+                            <label for="ratelimit-duration" data-i18n-zh="限制周期（分钟）" data-i18n-en="Window (minutes)">限制周期（分钟）</label>
+                            <input type="number" id="ratelimit-duration" min="1" max="1440" step="1">
+                        </div>
+                        <div class="form-group">
+                            <label for="ratelimit-count" data-i18n-zh="每周期最多请求次数" data-i18n-en="Max requests per window">每周期最多请求次数</label>
+                            <input type="number" id="ratelimit-count" min="0" max="1000000000" step="1">
+                            <div class="field-hint" data-i18n-zh="包括失败请求；0 表示不限制。" data-i18n-en="Counts failed requests too; 0 means unlimited.">包括失败请求；0 表示不限制。</div>
+                        </div>
+                        <div class="form-group">
+                            <label for="ratelimit-success" data-i18n-zh="每周期最多成功次数" data-i18n-en="Max successful requests per window">每周期最多成功次数</label>
+                            <input type="number" id="ratelimit-success" min="0" max="1000000000" step="1">
+                            <div class="field-hint" data-i18n-zh="只统计成功请求。" data-i18n-en="Counts successful requests only.">只统计成功请求。</div>
+                        </div>
+                        <div class="form-group form-span">
+                            <label for="ratelimit-group" data-i18n-zh="分组速率限制" data-i18n-en="Per-group limits">分组速率限制</label>
+                            <textarea id="ratelimit-group" spellcheck="false" placeholder='{"default": [200, 100], "vip": [0, 1000]}'></textarea>
+                            <div class="field-hint" data-i18n-zh='JSON 对象：{"分组": [最多请求次数, 最多成功次数]}，优先于上面的全局值；请求次数可为 0（不限），成功次数至少为 1。' data-i18n-en='JSON object: {"group": [max requests, max successes]}; overrides the global values. Requests may be 0 (unlimited); successes must be at least 1.'>JSON 对象：{"分组": [最多请求次数, 最多成功次数]}，优先于上面的全局值；请求次数可为 0（不限），成功次数至少为 1。</div>
+                        </div>
+                    </div>
+                    <div class="admin-card-actions">
+                        <button type="submit" class="btn-action" id="ratelimit-submit" data-i18n-zh="保存速率限制" data-i18n-en="Save rate limits">保存速率限制</button>
+                        <button type="button" class="btn-secondary" data-action="option-reload" data-i18n-zh="放弃修改并重新加载" data-i18n-en="Discard and reload">放弃修改并重新加载</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- 运维与系统 -->
+        <div class="admin-tab-panel" id="options-panel-ops">
+            <div class="settings-card">
+                <h3 class="card-title" data-i18n-zh="渠道运维" data-i18n-en="Channel operations">渠道运维</h3>
+                <div class="form-group checkbox-inline">
+                    <label for="option-key-auto-disable">
+                        <input type="checkbox" id="option-key-auto-disable">
+                        <div>
+                            <div class="checkbox-title" data-i18n-zh="多密钥渠道按密钥自动禁用" data-i18n-en="Auto-disable individual keys in multi-key channels">多密钥渠道按密钥自动禁用</div>
+                            <div class="checkbox-desc" data-i18n-zh="上游返回 401 / 额度不足等可禁用错误时，只禁用出错的那一个密钥；密钥全部不可用后渠道才转为自动禁用。" data-i18n-en="On a disable-worthy upstream fault (401, quota exhausted…) only the failing key is disabled; the channel is auto-disabled once no key is left.">上游返回 401 / 额度不足等可禁用错误时，只禁用出错的那一个密钥；密钥全部不可用后渠道才转为自动禁用。</div>
+                        </div>
+                    </label>
+                </div>
+                <div class="admin-card-actions">
+                    <button type="button" class="btn-action" data-action="option-save-ops" data-i18n-zh="保存" data-i18n-en="Save">保存</button>
+                </div>
+            </div>
+            <div class="settings-card">
+                <h3 class="card-title" data-i18n-zh="系统信息" data-i18n-en="System information">系统信息</h3>
+                <div class="info-row">
+                    <span class="info-label" data-i18n-zh="版本" data-i18n-en="Version">版本</span>
+                    <span class="info-value" id="status-version">--</span>
+                </div>
+                <div class="info-row">
+                    <span class="info-label" data-i18n-zh="运行环境" data-i18n-en="Engine">运行环境</span>
+                    <span class="info-value" id="status-engine">--</span>
+                </div>
+                <div class="info-row">
+                    <span class="info-label" data-i18n-zh="用户数" data-i18n-en="Users">用户数</span>
+                    <span class="info-value" id="status-users">--</span>
+                </div>
+                <div class="info-row">
+                    <span class="info-label" data-i18n-zh="模型数" data-i18n-en="Models">模型数</span>
+                    <span class="info-value" id="status-models">--</span>
+                </div>
+            </div>
+        </div>
+
+        <!-- 审计日志 -->
+        <div class="admin-tab-panel" id="options-panel-audit">
+            <div class="table-scroll">
+                <table class="data-table admin-table">
+                    <thead>
+                        <tr>
+                            <th>ID</th>
+                            <th data-i18n-zh="时间" data-i18n-en="Time">时间</th>
+                            <th data-i18n-zh="操作人 ID" data-i18n-en="Operator">操作人 ID</th>
+                            <th data-i18n-zh="动作" data-i18n-en="Action">动作</th>
+                            <th data-i18n-zh="对象 ID" data-i18n-en="Target">对象 ID</th>
+                            <th data-i18n-zh="详情" data-i18n-en="Detail">详情</th>
+                        </tr>
+                    </thead>
+                    <tbody id="audit-list-body"></tbody>
+                </table>
+            </div>
+            <div class="pagination-controls is-hidden" id="audit-pagination"></div>
+        </div>
+    </section>
+
+    <!-- 页面：系统设置（认证、支付、额度、站点、内容、日志、请求策略） -->
+    <section id="view-settings" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="系统设置" data-i18n-en="System Settings">系统设置</h2>
+            <div class="section-desc" data-i18n-zh="认证、支付、额度、站点、内容、日志与请求策略" data-i18n-en="Authentication, payments, quota, site, content, logs and request policy.">认证、支付、额度、站点、内容、日志与请求策略</div>
+        </div>
+        <div class="topup-tabs admin-tabs" id="settings-section-nav"></div>
+        <div id="settings-sections"></div>
+    </section>
+
+    <!-- 页面：模型元数据 / 倍率同步 -->
+    <section id="view-models" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="模型元数据" data-i18n-en="Model Metadata">模型元数据</h2>
+            <div class="section-desc" data-i18n-zh="维护模型展示元数据、厂商与倍率同步，并检测缺失模型" data-i18n-en="Maintain model metadata, vendors, ratio sync and missing-model detection.">维护模型展示元数据、厂商与倍率同步，并检测缺失模型</div>
+        </div>
+        <div class="admin-toolbar">
+            <form data-submit="models-search">
+                <input type="text" id="model-keyword" class="admin-input" placeholder="模型名称 / 描述" data-i18n-placeholder-zh="模型名称 / 描述" data-i18n-placeholder-en="Model name / description">
+                <select id="model-vendor-filter" class="admin-select" data-change="models-filter"><option value="" data-i18n-zh="全部厂商" data-i18n-en="All vendors">全部厂商</option></select>
+                <button type="submit" class="btn-secondary" data-i18n-zh="搜索" data-i18n-en="Search">搜索</button>
+            </form>
+            <span class="admin-toolbar-spacer"></span>
+            <button type="button" class="btn-secondary" data-action="models-reload" data-i18n-zh="刷新" data-i18n-en="Reload">刷新</button>
+            <button type="button" class="btn-secondary" data-action="models-missing" data-i18n-zh="缺失模型" data-i18n-en="Missing models">缺失模型</button>
+            <button type="button" class="btn-secondary" data-action="models-vendors" data-i18n-zh="厂商目录" data-i18n-en="Vendors">厂商目录</button>
+            <button type="button" class="btn-secondary" data-action="models-prefill" data-i18n-zh="预填分组" data-i18n-en="Prefill groups">预填分组</button>
+            <button type="button" class="btn-secondary" data-action="models-pricing-preview" data-i18n-zh="预览倍率更新" data-i18n-en="Preview ratio sync">预览倍率更新</button>
+            <button type="button" class="btn-secondary" data-action="models-pricing-convert" data-i18n-zh="转换上游倍率" data-i18n-en="Convert upstream ratios">转换上游倍率</button>
+            <button type="button" class="btn-secondary" data-action="models-pricing-issues" data-i18n-zh="定价问题" data-i18n-en="Pricing issues">定价问题</button>
+            <button type="button" class="btn-secondary" data-action="models-pricing-config" data-i18n-zh="同步配置" data-i18n-en="Sync config">同步配置</button>
+            <button type="button" class="btn-secondary" data-action="models-pricing-fetch" data-i18n-zh="拉取上游定价" data-i18n-en="Fetch upstream pricing">拉取上游定价</button>
+            <button type="button" class="btn-secondary" data-action="models-pricing-apply" data-i18n-zh="应用定价同步" data-i18n-en="Apply pricing sync">应用定价同步</button>
+            <button type="button" class="btn-secondary" data-action="models-sync-preview" data-i18n-zh="检测官方模型" data-i18n-en="Detect upstream models">检测官方模型</button>
+            <button type="button" class="btn-action btn-compact" data-action="model-add">
+                <span class="btn-icon">+</span><span class="btn-label" data-i18n-zh="新增模型" data-i18n-en="Add model">新增模型</span>
+            </button>
+        </div>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th>ID</th>
+                    <th data-i18n-zh="模型" data-i18n-en="Model">模型</th>
+                    <th data-i18n-zh="厂商" data-i18n-en="Vendor">厂商</th>
+                    <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                    <th data-i18n-zh="标签" data-i18n-en="Tags">标签</th>
+                    <th data-i18n-zh="官方同步" data-i18n-en="Official sync">官方同步</th>
+                    <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                </tr></thead>
+                <tbody id="model-list-body"></tbody>
+            </table>
+        </div>
+        <div class="pagination-controls is-hidden" id="model-pagination"></div>
+        <h3 class="section-title" style="margin-top:20px;" data-i18n-zh="模型倍率（PATCH /api/option/model_pricing）" data-i18n-en="Model ratios (PATCH /api/option/model_pricing)">模型倍率</h3>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th data-i18n-zh="模型" data-i18n-en="Model">模型</th>
+                    <th data-i18n-zh="倍率" data-i18n-en="Ratio">倍率</th>
+                    <th data-i18n-zh="版本" data-i18n-en="Version">版本</th>
+                </tr></thead>
+                <tbody id="pricing-list-body"></tbody>
+            </table>
+        </div>
+        <div class="admin-toolbar" style="margin-top:12px;">
+            <button type="button" class="btn-secondary" data-action="pricing-reload" data-i18n-zh="重新加载倍率" data-i18n-en="Reload ratios">重新加载倍率</button>
+            <button type="button" class="btn-action btn-compact" data-action="pricing-save" data-i18n-zh="保存倍率" data-i18n-en="Save ratios">保存倍率</button>
+        </div>
+        <div id="model-output" class="admin-panel-body" style="white-space:pre-wrap; max-height:320px; overflow:auto;"></div>
+    </section>
+
+    <!-- 页面：订阅管理（P0-2） -->
+    <section id="view-subscriptions" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="订阅管理" data-i18n-en="Subscriptions">订阅管理</h2>
+            <div class="section-desc" data-i18n-zh="维护订阅计划，并查看/绑定/重置指定用户的订阅" data-i18n-en="Maintain subscription plans and inspect, bind or reset a user's subscriptions.">维护订阅计划，并查看/绑定/重置指定用户的订阅</div>
+        </div>
+
+        <div class="admin-toolbar">
+            <span class="admin-toolbar-spacer"></span>
+            <button type="button" class="btn-secondary" data-action="subplan-reload" data-i18n-zh="刷新" data-i18n-en="Reload">刷新</button>
+            <button type="button" class="btn-action btn-compact" data-action="subplan-add">
+                <span class="btn-icon">+</span><span class="btn-label" data-i18n-zh="新建计划" data-i18n-en="New plan">新建计划</span>
+            </button>
+        </div>
+
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th data-i18n-zh="计划" data-i18n-en="Plan">计划</th>
+                    <th data-i18n-zh="价格" data-i18n-en="Price">价格</th>
+                    <th data-i18n-zh="时长" data-i18n-en="Duration">时长</th>
+                    <th data-i18n-zh="总额度" data-i18n-en="Quota">总额度</th>
+                    <th data-i18n-zh="额度重置" data-i18n-en="Quota reset">额度重置</th>
+                    <th data-i18n-zh="分组变更" data-i18n-en="Group change">分组变更</th>
+                    <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                    <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                </tr></thead>
+                <tbody id="subplan-table-body"></tbody>
+            </table>
+        </div>
+
+        <div class="admin-toolbar" style="margin-top:20px;">
+            <form data-submit="subuser-load">
+                <input type="number" id="subuser-id" class="admin-input" min="1" step="1" placeholder="用户 ID" data-i18n-placeholder-zh="用户 ID" data-i18n-placeholder-en="User ID">
+                <button type="submit" class="btn-secondary" data-i18n-zh="查询订阅" data-i18n-en="Look up">查询订阅</button>
+            </form>
+            <span class="admin-toolbar-spacer"></span>
+            <select id="subuser-plan" class="admin-select"></select>
+            <button type="button" class="btn-secondary" data-action="subuser-bind" data-i18n-zh="绑定计划" data-i18n-en="Bind plan">绑定计划</button>
+        </div>
+
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th data-i18n-zh="计划" data-i18n-en="Plan">计划</th>
+                    <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                    <th data-i18n-zh="用量" data-i18n-en="Usage">用量</th>
+                    <th data-i18n-zh="开始" data-i18n-en="Start">开始</th>
+                    <th data-i18n-zh="到期" data-i18n-en="Expires">到期</th>
+                    <th data-i18n-zh="下次重置" data-i18n-en="Next reset">下次重置</th>
+                    <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                </tr></thead>
+                <tbody id="subuser-table-body"></tbody>
+            </table>
+        </div>
+    </section>
+
+    <!-- 页面：数据看板 -->
+    <section id="view-dashboard" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="数据看板" data-i18n-en="Analytics">数据看板</h2>
+            <div class="section-desc" data-i18n-zh="只读聚合：按模型 / 用户 / 明细查看用量与消费" data-i18n-en="Read-only aggregates: usage and spend by model, user and flow.">只读聚合：按模型 / 用户 / 明细查看用量与消费</div>
+        </div>
+        <div class="admin-toolbar">
+            <form data-submit="dashboard-search">
+                <label data-i18n-zh="用户名" data-i18n-en="Username">用户名</label>
+                <input type="text" id="dashboard-username" class="admin-input" placeholder="用户名 / username">
+                <label data-i18n-zh="天数" data-i18n-en="Days">天数</label>
+                <input type="number" id="dashboard-days" class="admin-input" min="1" max="31" value="30">
+                <button type="submit" class="btn-secondary" data-i18n-zh="刷新数据" data-i18n-en="Refresh">刷新数据</button>
+            </form>
+        </div>
+        <div id="dashboard-stream-status" class="stream-status" role="status" aria-live="polite">
+            <span class="stream-indicator" aria-hidden="true"></span>
+            <span class="stream-message" data-i18n-key="Live updates">Live updates</span>
+            <button type="button" class="btn-secondary" data-action="dashboard-stream-refresh"
+                    data-i18n-key="Manual refresh">Manual refresh</button>
+        </div>
+        <div id="dashboard-summary" class="admin-dashboard-summary"></div>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th data-i18n-zh="维度" data-i18n-en="Dimension">维度</th>
+                    <th data-i18n-zh="名称" data-i18n-en="Name">名称</th>
+                    <th data-i18n-zh="请求数" data-i18n-en="Requests">请求数</th>
+                    <th data-i18n-zh="Token" data-i18n-en="Tokens">Token</th>
+                    <th data-i18n-zh="消费（USD）" data-i18n-en="Spend (USD)">消费（USD）</th>
+                </tr></thead>
+                <tbody id="dashboard-model-body"></tbody>
+            </table>
+        </div>
+        <h3 class="section-title" style="margin-top:20px;" data-i18n-zh="按用户" data-i18n-en="By user">按用户</h3>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th data-i18n-zh="用户" data-i18n-en="User">用户</th>
+                    <th data-i18n-zh="请求数" data-i18n-en="Requests">请求数</th>
+                    <th data-i18n-zh="Token" data-i18n-en="Tokens">Token</th>
+                    <th data-i18n-zh="消费（USD）" data-i18n-en="Spend (USD)">消费（USD）</th>
+                </tr></thead>
+                <tbody id="dashboard-user-body"></tbody>
+            </table>
+        </div>
+        <h3 class="section-title" style="margin-top:20px;" data-i18n-zh="消费明细" data-i18n-en="Flow">消费明细</h3>
+        <div class="table-scroll">
+            <table class="data-table admin-table">
+                <thead><tr>
+                    <th data-i18n-zh="用户" data-i18n-en="User">用户</th>
+                    <th data-i18n-zh="令牌" data-i18n-en="Token">令牌</th>
+                    <th data-i18n-zh="渠道" data-i18n-en="Channel">渠道</th>
+                    <th data-i18n-zh="模型" data-i18n-en="Model">模型</th>
+                    <th data-i18n-zh="请求数" data-i18n-en="Requests">请求数</th>
+                    <th data-i18n-zh="Token" data-i18n-en="Tokens">Token</th>
+                    <th data-i18n-zh="消费（USD）" data-i18n-en="Spend (USD)">消费（USD）</th>
+                </tr></thead>
+                <tbody id="dashboard-flow-body"></tbody>
+            </table>
+        </div>
+    </section>
+
+</main>
+
+<script src="js/i18n.js"></script>
+<script src="js/preferences.js"></script>
+<script src="js/utils.js"></script>
+<script src="js/admin-logic.js"></script>
+<script src="js/admin-subscriptions-logic.js"></script>
+<script src="js/admin-core.js"></script>
+<script src="js/admin-channels.js"></script>
+<script src="js/admin-users.js"></script>
+<script src="js/admin-redemptions.js"></script>
+<script src="js/admin-options.js"></script>
+<script src="js/admin-settings-schema.js"></script>
+<script src="js/admin-settings-logic.js"></script>
+<script src="js/admin-settings.js"></script>
+<script src="js/admin-channel-ops.js"></script>
+<script src="js/admin-models.js"></script>
+<script src="js/admin-subscriptions.js"></script>
+<script src="js/dashboard-stream.js"></script>
+<script src="js/admin-dashboard.js"></script>
+
+</body>
+</html>

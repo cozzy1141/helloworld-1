@@ -1,0 +1,23 @@
+# CKPT lane: NQ02-⑥ reasoning.effort upstream constant fix
+lane: nq02effortconst
+branch: migration/nq02-effort-upstream-const-20261202
+baseline_main: migration/colab-20261126
+baseline_sha_lsremote: 314bb5c8afc0b7ade644483516f43d942eb69891
+workdir: /work/newapi/lane-nq02effortconst-20261202T0603Z
+clone: independent, --filter=tree:0 --sparse (no blob:none), not the dirty /work/newapi tree
+start_utc: 2026-12-02T06:03Z
+scope: F1 constant single-point fix (M1 percent-derived mapping + M2 cap 1280 + empty-effort 80% fallback), F2 test suite + ablation + two-sided chain regression, F3 package.json registration
+upstream_ref: QuantumNous/new-api @ 185e1e51a0110b09098f466cebbdf4633cea2855 (/work/upstream-nq02-effort-0612)
+ruling: user 2026-12-02 13:51 #15 — adopt upstream constants (M1 percent / M2 1280 / empty-effort 80%)
+files: src/protocol_convert.js, tests/test_reasoning_effort.mjs, tests/test_reasoning_effort_upstream_const.mjs
+commits: 179199b (start proof) a3847d7 (F1+F2) 0954f8a (Responses carry-path effort typing)
+tests: new 25/25, reasoning_effort 25/25, protocol_convert 35/35
+chain: 144 segs both sides, FAIL set {115}, symmetric diff empty (also {115,119,121} without a dev server)
+backtest: 1004/1004 both sides, per-case name diff = 0 lines
+ablation: A1 16/9, A2 19/6, A3 19/6, A4 19/6 (all red)
+forbidden: src/index.js untouched (file-identical to base; guard line :6189 sha256 2ff3c180… same both sides)
+package.json: unchanged (144 segs); new suite registered for the R4 serial lane only
+main_head_at_start: 314bb5c; main_head_at_delivery: 743530e (cred-guard r2, other lane); not merged by this lane
+merge_tree_check: 743530e + 0954f8a -> 5534ffd4, no conflicts
+report: reports/newapi-nq02-effort-upstream-const-20261202.md
+status: done (branch-only, awaiting merge ordering after guard / R2R3 / flaky)

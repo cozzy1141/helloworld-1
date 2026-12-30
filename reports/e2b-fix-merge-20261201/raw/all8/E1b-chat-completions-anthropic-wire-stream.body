@@ -1,0 +1,8 @@
+data: {"id":"chatcmpl-197179a7-e9fd-45df-9a8b-4bb3b8c6613c","object":"chat.completion.chunk","created":1796140244,"model":"claude-sonnet-4-20250514","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-197179a7-e9fd-45df-9a8b-4bb3b8c6613c","object":"chat.completion.chunk","created":1796140244,"model":"claude-sonnet-4-20250514","choices":[{"index":0,"delta":{"content":"ANTH_STREAM_OK"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-197179a7-e9fd-45df-9a8b-4bb3b8c6613c","object":"chat.completion.chunk","created":1796140244,"model":"claude-sonnet-4-20250514","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

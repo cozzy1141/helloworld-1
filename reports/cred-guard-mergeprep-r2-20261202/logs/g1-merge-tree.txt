@@ -1,0 +1,14 @@
+# G1 · merge-tree 预测树 vs 真合并树（产品提交 750dd41）
+## UTC: 2026-12-02T05:36:15Z
+$ git merge-tree --write-tree 314bb5c 750dd41
+1baccf095f8c9097b28cc9bb2374530a4a34df16
+predict_rc=0
+$ git rev-parse 750dd41^{tree}
+1baccf095f8c9097b28cc9bb2374530a4a34df16
+
+## 真合并: 临时 worktree /tmp/cgprep/realmerge, 主头 314bb5c 为第一父, git merge --no-ff --no-commit <分支>
+merge_rc=0
+Automatic merge went well; stopped before committing as requested
+real_merge_tree=1baccf095f8c9097b28cc9bb2374530a4a34df16
+conflicts=0
+## 结论: predict_tree == real_merge_tree == 1baccf095f8c9097b28cc9bb2374530a4a34df16 ; 冲突 0

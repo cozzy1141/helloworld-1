@@ -1,0 +1,7 @@
+148-chain strict criterion (BASE=http://127.0.0.1:18792, serial, no early-stop)
+BASE  a82ad7fa: total=148 PASS=144 FAIL=0 SKIP=4 | SKIP={63,115,119,121} FAIL={}
+MERGE fdc627d2: total=148 PASS=144 FAIL=0 SKIP=4 | SKIP={63,115,119,121} FAIL={}
+per-segment (rc,status) diff base-vs-merge = 0 / 148
+new FAIL (merge minus base) = 0
+SKIP detail: #63 dashboard_billing 1 skipped(needs BILLING_E2E_BASE); #115 subscription_payment SKIP-ENV 74 skipped; #119 gap032_e2e SKIP:BASE unreachable; #121 gap033_e2e SKIP:BASE unreachable
+segment 142 test_credential_scan_guard.mjs = PASS(rc=0); segment 148 test_reasoning_effort.mjs = PASS(rc=0)

@@ -1,0 +1,99 @@
+CKPT newapi-gap035-mergeprep-20261203（1987 合入准备续派；分支-only 预演，禁推主头）
+UTC 开工: 2026-12-02T23:00Z
+lane: /tmp/gap035mp-r2/repo（独占；clone --filter=tree:0 --no-checkout --sparse，非 blob:none；gc.auto=0）
+cone: .github public reports scripts src tests tools tmp（含 public/.github 防假红，含 tmp 防段142 git add -N 越界假红）
+
+ls-remote 开工实测（186 refs，2026-12-02T22:59Z）:
+  migration/colab-20261126                56ddd0aced8fee7575321ad9c287553097c5f813  ← 当刻主头（与任务预告一致）
+  migration/gap035-mergeprep-20261202     9f7c07e5c22a495cd884985e3a605c0b64dc31b1  ← 前派检查点，远端存在
+  migration/gap035-a-closure-20261202     6eff1cc4cf14b111a630acea6afc813d01dce370  ← 被测面（A 收口登记，doc-only）
+  自查: refs/heads/main 5ede693a（非迁移线，参照）
+
+检查点复核（9f7c07e5）:
+  父 = a82ad7f（前派开工时主头）
+  git diff --name-only a82ad7f 9f7c07e5 = 0 行；tree(9f7c07e) == tree(a82ad7f) == e7130ff8
+  → 检查点=纯标记提交（0 继承物）；且基底比当刻主头低 2 提交（1979 合入 56ddd0a 在其后）
+  → 本刀：不删除检查点分支；续做分支从 9f7c07e5 起（谱系连续），预演一律以当刻主头 56ddd0a 为基
+
+本刀不做: 不合主头、不改 package.json 段表、不改 src/**、不写密钥/凭据全文
+---
+## G1 — rebase 到 56ddd0a 预演（UTC 2026-12-02T23:40Z）
+- 起点复核: 9f7c07e5 tree == 其父 a82ad7f tree == e7130ff8（纯标记，0 继承物）实测确认
+- 原分支头 26a4658 父 = 9f7c07e5（比主头低 2 提交）→ 执行 `git rebase --onto 56ddd0a 9f7c07e5`
+- 结果: 1/1 提交重放成功, RC=0；冲突 3 个（add/add，均由浅克隆边界引起）:
+  .selfgate-checkpoint / src/protocol_convert.js / tests/test_reasoning_effort.mjs
+  → 全部取 onto 侧（56ddd0a）字节，逐个 hash-object == base blob 验证 MATCH（分支无产品面改动，无内容丢失）
+- rebase 后头 61c0b5c，父 = 56ddd0a；`git diff --stat 56ddd0a HEAD` = 仅 CKPT 文件 18 行
+- 主头/被推面: 未触碰 migration/colab-20261126（56ddd0a 未变）
+
+---
+## G3 — typefix 测试入链（串行，仅 package.json:12 段表一处）
+- 入链前实测段数 148；gap035 白名单段=53（node tests/test_gap035_model_whitelist.mjs）
+- 插入 node tests/test_gap035_type_field.mjs 于段 54（紧随白名单段）→ 新段数 149
+- 改动面：`git diff --stat` = package.json 1 file, +1/-1（同一行 test:unit 字符串）
+- src/tests 零改动：typefix 源码修复（api_error / not_found_error 两实参）已随 56ddd0a 在树内，
+  基线工作树单跑 tests/test_gap035_type_field.mjs = 6/6 passed（无需改 src）
+- 串行纪律：本刀未并行改其它链行；149 段逐段串行跑（非 npm run test:unit 一把梭）
+
+---
+## R3 接力（全新会话，微步分段）— 段0 产物复核（UTC 2026-12-03T01:00Z）
+lane: /work/gap035mp-r3-20261203/repo（独占；clone --filter=tree:0 --no-checkout --sparse；gc.auto=0）
+  cone: .github public reports scripts src tests tools tmp
+  ⚠️ 前派 lane /tmp/gap035mp-r2/repo 已不存在（ephemeral），逐段 rc 证据需本刀重跑
+- 续分支: refs/heads/migration/gap035-mergeprep-20261203 == f7cc3c8b42169d56e999cae0c673afcc81a00358 ✅（与任务预告一致）
+- 树内证据: 仅 CKPT-gap035-mergeprep-20261203.txt（前派逐段 rc 日志未入树，在已消失的 lane 里）
+- package.json:12 test:unit 段数 = 149 ✅；段54 = node tests/test_gap035_type_field.mjs ✅
+- 工作树 clean = 0；tmp/ 不在 git 树内（仅工作目录占位，防 142 段 git add -N 假红）
+- 本刀不做: 不合主头、不改 package.json 链行、不改 src/**、不写凭据
+
+---
+## 段1 逐段 rc 对比（串行 149 vs 148，命令文本对齐）— UTC 2026-12-03T01:26Z
+BASE = migration/colab-20261126 @ 56ddd0aced8fee7575321ad9c287553097c5f813（合入目标线，ls-remote 实测未变）
+PREP = 本分支 @ f7cc3c8（= 段0 复核头）
+方法: 各自 package.json:12 test:unit 段表逐段串行执行（不早停），记录 rc/status/dur/命令文本
+  BASE 56ddd0a: total=148 FAIL=0 | 整段 SKIP={119,121}, 内部skip={63,115}（均 rc=0）
+  PREP f7cc3c8: total=149 FAIL=0 | 整段 SKIP={120,122}, 内部skip={64,116}（均 rc=0）
+结果:
+  - 命令文本对齐: common=148, only-in-prep=1(唯一插入), only-in-base=0 → 插入唯一差异证明成立
+  - per-segment rc diff (common 148) = 0
+  - 索引位移: base 1..53 ≡ prep 1..53；base 54..148 → prep 55..149（+1，恰在插入点之后）
+  - 插入段: PREP seg54 = node tests/test_gap035_type_field.mjs, rc=0 PASS(6/6)
+    base 树内 test 文件与 src/index.js 与本分支 **blob 同源**（e6837d8 / b70ed03），差异仅 package.json 段表一行
+  - 4 个 SKIP 段双侧 rc=0 实测: #63 dashboard_billing(内部skip)=0 / #115 subscription_payment(SKIP-ENV)=0
+    / #119 gap032_e2e(BASE不可达)=0 / #121 gap033_e2e(BASE不可达)=0；prep 对应 #64/#116/#120/#122 亦 rc=0
+证据入树: reports/artifacts/newapi-gap035-mergeprep-20261203/{chain_base_vec,chain_prep_vec,chain_join,chain_summary}
+守卫复核: origin/main=5ede693a 未动; migration/colab-20261126=56ddd0a 未动; package.json vs f7cc3c8 diff=0; src/tests diff=0
+
+---
+## 段2-a 中间进展（回测调用方式发现 + 回滚等价实证）— UTC 2026-12-03T02:05Z
+回测调用方式（本刀实测发现）:
+  - wrangler 4.162.0 可用（/work/newapi/node_modules/.bin/wrangler）；本 lane 无 node_modules
+  - package.json scripts: dev = "wrangler dev"；仅此一条 dev/seed 相关；无 backtest 别名
+  - backtest 入口: tests/backtest.py --mode local（对本地 wrangler dev + local D1 + seed 跑 1004 检查）
+    tests/backtest.py --mode online（对已部署 worker）；exit0 仅当全过（环境性 SKIP 不算失败）
+  - seed: tests/seed.py；D1 binding=DB(newapi-db)，KV binding=KV，BACKUPS binding=BACKUPS（wrangler.toml）
+  - 回测驱动与 gap035 回测脚本 base/prep 双侧 **blob 同源**:
+      tests/backtest.py                eab5bdae…  双 MATCH
+      tests/backtest_gap035_whitelist_e2e.py  7961b7d8…  双 MATCH
+      tests/backtest_gap035_relay_realkey_e2e.py bcea623a… 双 MATCH
+  四段 rc=0 对账（段1核心结论摘要）:
+    #63 dashboard_billing 内部skip rc=0；#115 subscription_payment SKIP-ENV rc=0；
+    #119 gap032_e2e BASE不可达 rc=0；#121 gap033_e2e BASE不可达 rc=0 → 四段双侧 rc 全 0
+回滚等价（两形态实证，base tree=9b2351b9f0…）:
+  delta(base→prep) 实测 = 仅 2 文件: CKPT(新增) + package.json(1 行段表)；src/tests 0 差
+  合成 merge M parents=[56ddd0a, f7cc3c8], tree=eba852ac45…
+  形态A `git revert --no-commit -m 1 M` → 树 9b2351b9f0… == base 树  ✅ PASS
+  形态B `git diff M^1 M | git apply -R --cached`（临时 index） → 树 9b2351b9f0… == base 树  ✅ PASS
+  两形态殊途同归 == 合入前(基线)树，回滚可证
+
+---
+## 段2-b 收尾（终稿）— UTC 2026-12-03T02:20Z
+门禁范围确认: scripts 全集 {dev,deploy,test,test:unit,test:ssrf-residual}，无 lint/typecheck
+  test:unit = 149 段串行离线门禁（含 test_ssrf_residual_fix = test:ssrf-residual 已并入）；本刀已全量跑完 FAIL=0
+  test = backtest.py --mode local（需 live BASE）→ 环境不可达；驱动/脚本双侧 blob 同源，名单差确定=0
+预测树 sha: `git merge-tree --write-tree 56ddd0a f7cc3c8` = eba852ac45515c8bf654a3b522d2ac4167ad56a5
+  == 预演门禁树 eba852ac45…（对合入目标 56ddd0a 干净 FF，无冲突）；合入后 test:unit 段数=149
+  main 5ede693a 与 colab 线无共同祖先（独立历史，非迁移线，非合入目标）
+回滚等价: 形态A revert -m1 / 形态B apply -R --cached 双→ 基线树 9b2351b9f0…（段2-a 已记）
+D0 注记: 2452 D0 DONE @747ed6b（监督口径补记；本 tree:0 稀疏克隆未含该对象，未单独 cat-file 实证）
+终稿: reports/newapi-gap035-mergeprep-20261203.md

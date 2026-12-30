@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "api-testing": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@cocaxcode/api-testing-mcp@0.14.3"],
+      "env": {
+        "API_TESTING_DIR": "${NEWAPI_API_TESTING_DIR}",
+        "NEWAPI_BASE_URL": "${NEWAPI_BASE_URL}",
+        "NEWAPI_ADMIN_USER": "${NEWAPI_ADMIN_USER}",
+        "NEWAPI_ADMIN_PASSWORD": "${NEWAPI_ADMIN_PASSWORD}",
+        "NEWAPI_DEMO_USER": "${NEWAPI_DEMO_USER}",
+        "NEWAPI_DEMO_PASSWORD": "${NEWAPI_DEMO_PASSWORD}"
+      }
+    }
+  }
+}

@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n-title-zh="控制台" data-i18n-title-en="Console">控制台</title>
+    <link rel="stylesheet" href="styles/shared.css">
+    <link rel="stylesheet" href="styles/dashboard.css">
+    <link rel="stylesheet" href="styles/upstream-theme.css">
+    <link rel="stylesheet" href="styles/theme-tokens.css">
+</head>
+<body>
+
+<div class="ui-controls">
+    <button class="ui-control" type="button" data-lang-toggle data-lang-label-zh="zn" data-lang-label-en="en" data-lang-label-system-zh="系统" data-lang-label-system-en="System">en</button>
+    <select class="ui-control ui-lang-select" data-lang-select aria-label="Language"></select>
+    <button class="ui-control" type="button" data-theme-toggle data-theme-label-light-zh="日间" data-theme-label-light-en="Light" data-theme-label-dark-zh="夜间" data-theme-label-dark-en="Dark" data-theme-label-system-zh="系统" data-theme-label-system-en="System">Dark</button>
+</div>
+
+<!-- Mobile Toggle -->
+<button type="button" class="mobile-menu-toggle" id="mobile-menu-toggle" data-action="toggle-sidebar" aria-controls="sidebar" aria-expanded="false" title="菜单" data-i18n-title-zh="菜单" data-i18n-title-en="Menu" data-i18n-aria-label-zh="菜单" data-i18n-aria-label-en="Menu">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="3" y1="7" x2="21" y2="7"></line>
+        <line x1="3" y1="12" x2="21" y2="12"></line>
+        <line x1="3" y1="17" x2="21" y2="17"></line>
+    </svg>
+</button>
+
+<!-- 消息提示组件 -->
+<div class="toast-container" id="toast-container"></div>
+
+<!-- 新建令牌模态框 -->
+<div id="token-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-token-modal"></div>
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3 data-i18n-zh="新建令牌" data-i18n-en="Create Token">新建令牌</h3>
+            <button class="modal-close" data-action="close-token-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="token-form">
+                <div class="form-group">
+                    <label data-i18n-zh="令牌名称 *" data-i18n-en="Token name *">令牌名称 *</label>
+                    <input type="text" id="token-name" name="name" placeholder="例如：我的生产令牌" required maxlength="50" data-i18n-placeholder-zh="例如：我的生产令牌" data-i18n-placeholder-en="e.g. Production token">
+                </div>
+
+                <div class="form-group checkbox-inline">
+                    <label for="token-unlimited-quota">
+                        <input type="checkbox" id="token-unlimited-quota" name="unlimited_quota" onchange="toggleQuotaInput()" aria-describedby="unlimited-help">
+                        <div>
+                            <div class="checkbox-title" data-i18n-zh="无限额度" data-i18n-en="Unlimited quota">无限额度</div>
+                            <div id="unlimited-help" class="checkbox-desc" data-i18n-zh="勾选后无需设置额度上限" data-i18n-en="No quota limit required when enabled">勾选后无需设置额度上限</div>
+                        </div>
+                    </label>
+                </div>
+
+                <div class="form-group" id="quota-input-group">
+                    <label data-i18n-zh="额度上限（USD）" data-i18n-en="Quota limit (USD)">额度上限（USD）</label>
+                    <input type="number" step="0.01" id="token-remain-usd" name="remain_usd" placeholder="例如：5.00" min="0" value="0.00" oninput="updateQuotaDisplay()" onfocus="this.select()" onmouseup="return false;">
+                    <div id="token-quota-display" class="quota-display" data-i18n-zh="等于 0 额度（1 USD = 500,000 额度）" data-i18n-en="Equals 0 credits (1 USD = 500,000 credits)">等于 0 额度（1 USD = 500,000 额度）</div>
+                </div>
+
+                <div class="form-group">
+                    <label data-i18n-zh="过期时间" data-i18n-en="Expiration">过期时间</label>
+                    <select id="token-expired-time" name="expired_time">
+                        <option value="-1" data-i18n-zh="永不过期" data-i18n-en="Never">永不过期</option>
+                        <option value="7" data-i18n-zh="7天后" data-i18n-en="In 7 days">7天后</option>
+                        <option value="30" data-i18n-zh="30天后" data-i18n-en="In 30 days">30天后</option>
+                        <option value="90" data-i18n-zh="90天后" data-i18n-en="In 90 days">90天后</option>
+                        <option value="365" data-i18n-zh="1年后" data-i18n-en="In 1 year">1年后</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="token-group" data-i18n-zh="令牌分组" data-i18n-en="Token group">令牌分组</label>
+                    <select id="token-group" name="group">
+                        <option value="" data-i18n-zh="跟随账号分组（默认）" data-i18n-en="Follow account group (default)">跟随账号分组（默认）</option>
+                    </select>
+                </div>
+
+                <!-- 简化：默认隐藏模型限制与IP限制输入（保留代码以便恢复）
+                <div class="form-group">
+                    <label>启用模型限制</label>
+                    <input type="checkbox" id="token-model-limits-enabled" name="model_limits_enabled" onchange="toggleModelLimitsInput()">
+                    <span class="form-help-text">限制令牌可用的模型</span>
+                </div>
+
+                <div class="form-group is-hidden" id="model-limits-input-group">
+                    <label>模型限制 (JSON格式)</label>
+                    <textarea id="token-model-limits" name="model_limits" class="token-limits-input" placeholder='例如: {"gpt-4": 100000, "gpt-3.5-turbo": 50000}'></textarea>
+                </div>
+
+                <div class="form-group">
+                    <label>允许的IP地址</label>
+                    <textarea id="token-allow-ips" name="allow_ips" placeholder="每行一个IP地址或IP段（CIDR格式）&#10;例如：192.168.1.1&#10;10.0.0.0/8"></textarea>
+                </div>
+                -->
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button class="btn-modal-cancel" data-action="close-token-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button class="btn-modal-primary" data-action="submit-token-form" data-i18n-zh="创建令牌" data-i18n-en="Create">创建令牌</button>
+        </div>
+    </div>
+</div>
+
+<!-- 充值模态框 -->
+<div id="topup-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-topup-modal"></div>
+    <div class="modal-content">
+        <div class="modal-header">
+            <h3 data-i18n-zh="充值额度" data-i18n-en="Top up">充值额度</h3>
+            <button class="modal-close" data-action="close-topup-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <form id="topup-form">
+                <!-- 充值方式选项卡 -->
+                <div class="topup-tabs">
+                    <button type="button" class="topup-tab-btn active" data-tab="pay" data-i18n-zh="在线支付" data-i18n-en="Pay online">在线支付</button>
+                    <button type="button" class="topup-tab-btn" data-tab="redeem" data-i18n-zh="兑换充值码" data-i18n-en="Redeem code">兑换充值码</button>
+                </div>
+
+                <!-- 在线支付标签 -->
+                <div id="tab-pay" class="topup-tab-content">
+                    <div class="form-group">
+                        <label data-i18n-zh="充值金额 *" data-i18n-en="Amount *">充值金额 *</label>
+                        <div class="topup-amount-grid">
+                            <button type="button" class="topup-amount-btn" data-amount="5">HKD 5</button>
+                            <button type="button" class="topup-amount-btn" data-amount="10">HKD 10</button>
+                            <button type="button" class="topup-amount-btn" data-amount="20">HKD 20</button>
+                            <button type="button" class="topup-amount-btn" data-amount="50">HKD 50</button>
+                            <button type="button" class="topup-amount-btn" data-amount="100">HKD 100</button>
+                            <button type="button" class="topup-amount-btn" data-amount="200">HKD 200</button>
+                            <button type="button" class="topup-amount-btn" data-amount="500">HKD 500</button>
+                        </div>
+                        <input type="number" id="topup-amount" name="amount" class="topup-amount-input" placeholder="或输入自定义金额（必须是5的倍数）" min="5" step="5" data-i18n-placeholder-zh="或输入自定义金额（必须是5的倍数）" data-i18n-placeholder-en="Or enter a custom amount (multiple of 5)">
+                        <div id="topup-discount-info" class="topup-discount-info"></div>
+                    </div>
+
+                    <div class="form-group">
+                        <label data-i18n-zh="支付方式 *" data-i18n-en="Payment method *">支付方式 *</label>
+                        <div id="topup-payment-methods" class="topup-payment-methods">
+                            <!-- 动态生成支付方式按钮 -->
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label data-i18n-zh="优惠码（可选）" data-i18n-en="Coupon (optional)">优惠码（可选）</label>
+                        <input type="text" id="topup-coupon" name="coupon" placeholder="输入优惠码" data-i18n-placeholder-zh="输入优惠码" data-i18n-placeholder-en="Enter coupon code">
+                    </div>
+
+                    <div class="topup-summary">
+                        <div class="topup-summary-row">
+                            <span data-i18n-zh="需支付金额:" data-i18n-en="Total due:">需支付金额:</span>
+                            <span id="topup-pay-amount" class="topup-pay-amount">HKD 0.00</span>
+                        </div>
+                        <div class="topup-summary-note">
+                            <span id="topup-exchange-rate"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 兑换充值码标签 -->
+                <div id="tab-redeem" class="topup-tab-content is-hidden">
+                    <div class="form-group">
+                        <label data-i18n-zh="充值码 *" data-i18n-en="Redeem code *">充值码 *</label>
+                        <input type="text" id="topup-code" name="code" class="topup-code-input" placeholder="输入充值码" data-i18n-placeholder-zh="输入充值码" data-i18n-placeholder-en="Enter redeem code">
+                    </div>
+                </div>
+            </form>
+        </div>
+        <div class="modal-footer">
+            <button class="btn-modal-cancel" data-action="close-topup-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button class="btn-modal-primary" id="topup-submit-btn" data-action="submit-topup-form" data-i18n-zh="下一步" data-i18n-en="Next">下一步</button>
+        </div>
+    </div>
+</div>
+
+<!-- 确认模态框（自定义，替代浏览器 confirm） -->
+<div id="confirm-modal" class="modal is-hidden">
+    <div class="modal-backdrop" data-action="close-confirm-modal"></div>
+    <div class="modal-content confirm-modal">
+        <div class="modal-header">
+            <h3 id="confirm-modal-title" data-i18n-zh="请确认" data-i18n-en="Please confirm">请确认</h3>
+            <button class="modal-close" data-action="close-confirm-modal">×</button>
+        </div>
+        <div class="modal-body">
+            <div id="confirm-modal-message" class="confirm-modal-message">确认内容</div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn-modal-cancel" data-action="close-confirm-modal" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+            <button class="btn-modal-primary btn-confirm" data-i18n-zh="确认" data-i18n-en="Confirm">确认</button>
+        </div>
+    </div>
+</div>
+
+<!-- 侧边栏组件 -->
+<aside class="sidebar" id="sidebar">
+    <div class="logo-area">
+        <h1></h1>
+    </div>
+
+    <!-- 包装导航项，使其在小屏幕下可滚动 -->
+    <div class="nav-container">
+        <!-- 导航分组 1 -->
+        <div class="nav-group">
+            <a class="nav-item" data-nav="models" data-i18n-zh="模型广场" data-i18n-en="Model Hub">模型广场</a>
+        </div>
+
+        <!-- 导航分组 2：控制台 -->
+        <div class="nav-group">
+            <div class="nav-label" data-i18n-zh="控制台" data-i18n-en="Console">控制台</div>
+            <a class="nav-item" data-nav="playground" data-i18n-zh="Playground" data-i18n-en="Playground">Playground</a>
+            <a class="nav-item" data-nav="tokens" data-i18n-zh="令牌管理" data-i18n-en="Token Management">令牌管理</a>
+            <a class="nav-item" data-nav="logs" data-i18n-zh="使用日志" data-i18n-en="Usage Logs">使用日志</a>
+            <a class="nav-item" data-nav="midjourney" data-i18n-zh="Midjourney 任务" data-i18n-en="Midjourney Tasks">Midjourney 任务</a>
+            <a class="nav-item" data-nav="balance" data-i18n-zh="余额管理" data-i18n-en="Balance">余额管理</a>
+            <a class="nav-item" data-nav="subscription" data-i18n-zh="订阅" data-i18n-en="Subscriptions">订阅</a>
+            <a class="nav-item" data-nav="aff" data-i18n-zh="邀请管理" data-i18n-en="Referrals">邀请管理</a>
+        </div>
+
+        <!-- 导航分组 3：账户 -->
+        <div class="nav-group">
+            <div class="nav-label" data-i18n-zh="账户" data-i18n-en="Account">账户</div>
+            <a class="nav-item" data-nav="settings" data-i18n-zh="个人设置" data-i18n-en="Profile Settings">个人设置</a>
+            <a class="nav-item" data-nav="security" data-i18n-zh="安全中心" data-i18n-en="Security">安全中心</a>
+        </div>
+    </div>
+    <!-- 用户信息底部 -->
+    <div class="user-profile">
+        <div class="user-info">
+            <span class="user-name" id="display-username">Loading...</span>
+            <span class="user-quota" id="display-quota">--</span>
+        </div>
+        <button class="logout-btn" data-action="logout" title="退出登录" data-i18n-title-zh="退出登录" data-i18n-title-en="Sign out">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+        </button>
+    </div>
+</aside>
+
+<main class="main-content">
+    
+    <!-- 页面：模型广场 -->
+    <section id="view-models" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="模型广场" data-i18n-en="Model Hub">模型广场</h2>
+            <div class="section-desc" data-i18n-zh="查看平台支持的所有 AI 模型及服务" data-i18n-en="Browse every AI model and service available.">查看平台支持的所有 AI 模型及服务</div>
+        </div>
+        <div id="model-list-container" class="model-grid">
+            <div class="empty-state" data-i18n-zh="正在加载模型列表..." data-i18n-en="Loading models...">正在加载模型列表...</div>
+        </div>
+    </section>
+
+    <!-- 页面：令牌管理 -->
+    <section id="view-tokens" class="view-section">
+        <div class="section-header">
+            <div class="section-header-row">
+                <div>
+                    <h2 class="section-title" data-i18n-zh="令牌管理" data-i18n-en="Token Management">令牌管理</h2>
+                    <div class="section-desc" data-i18n-zh="管理您的 API 访问密钥" data-i18n-en="Manage your API access keys.">管理您的 API 访问密钥</div>
+                </div>
+                <button class="btn-action btn-compact" data-action="open-token-modal" aria-label="新建令牌" data-i18n-aria-label-zh="新建令牌" data-i18n-aria-label-en="Create token">
+                    <span class="btn-icon">+</span>
+                    <span class="btn-label" data-i18n-zh="新建令牌" data-i18n-en="Create Token">新建令牌</span>
+                </button>
+            </div>
+        </div>
+        <div class="table-scroll">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th data-i18n-zh="名称" data-i18n-en="Name">名称</th>
+                        <th>KEY</th>
+                        <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                        <th data-i18n-zh="分组" data-i18n-en="Group">分组</th>
+                        <th data-i18n-zh="已用额度" data-i18n-en="Used">已用额度</th>
+                        <th data-i18n-zh="剩余额度" data-i18n-en="Remaining">剩余额度</th>
+                        <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                    </tr>
+                </thead>
+                <tbody id="token-list-body">
+                    <!-- 通过 JS 注入 -->
+                </tbody>
+            </table>
+        </div>
+        <div id="token-loading" class="empty-state" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</div>
+    </section>
+
+    <!-- 页面：使用日志 -->
+    <section id="view-logs" class="view-section">
+        <div class="section-header">
+            <div class="section-header-row">
+                <div>
+                    <h2 class="section-title" data-i18n-zh="使用日志" data-i18n-en="Usage Logs">使用日志</h2>
+                    <div class="section-desc" data-i18n-zh="查看最近100条调用记录" data-i18n-en="Review the latest 100 calls.">查看最近100条调用记录</div>
+                </div>
+                <button class="btn-action" data-action="log-export" data-i18n-zh="导出 NDJSON" data-i18n-en="Export NDJSON">导出 NDJSON</button>
+            </div>
+        </div>
+        <div class="table-scroll">
+            <table class="data-table">
+                <thead>
+                    <tr>
+                        <th data-i18n-zh="时间" data-i18n-en="Time">时间</th>
+                        <th data-i18n-zh="模型" data-i18n-en="Model">模型</th>
+                        <th data-i18n-zh="令牌" data-i18n-en="Token">令牌</th>
+                        <th data-i18n-zh="输入Token" data-i18n-en="Input Tokens">输入Token</th>
+                        <th data-i18n-zh="输出Token" data-i18n-en="Output Tokens">输出Token</th>
+                        <th data-i18n-zh="消耗" data-i18n-en="Cost">消耗</th>
+                    </tr>
+                </thead>
+                <tbody id="log-list-body">
+                    <!-- 通过 JS 注入 -->
+                </tbody>
+            </table>
+        </div>
+        <div id="log-loading" class="empty-state" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</div>
+
+        <!-- 分页控制 -->
+        <div class="pagination-controls is-hidden" id="log-pagination">
+            <button class="btn-page" id="log-prev-btn" data-action="log-prev" data-i18n-zh="上一页" data-i18n-en="Prev">上一页</button>
+            <span class="page-info" id="log-page-info">第 1 页</span>
+            <button class="btn-page" id="log-next-btn" data-action="log-next" data-i18n-zh="下一页" data-i18n-en="Next">下一页</button>
+        </div>
+    </section>
+
+    <!-- 页面：余额管理 -->
+    <section id="view-balance" class="view-section">
+        <div class="section-header">
+            <h2 class="section-title" data-i18n-zh="余额管理" data-i18n-en="Balance">余额管理</h2>
+            <div class="section-desc" data-i18n-zh="查看账户余额与充值记录" data-i18n-en="Review balance and top-up history.">查看账户余额与充值记录</div>
+        </div>
+        
+        <div class="balance-summary">
+            <div class="balance-label" data-i18n-zh="当前可用余额" data-i18n-en="Available balance">当前可用余额</div>
+            <div class="balance-value" id="balance-big-display">$0.00</div>
+            <div class="balance-actions">
+                <button class="btn-action balance-action" data-action="open-topup-modal" data-i18n-zh="立即充值" data-i18n-en="Top up now">立即充值</button>
+                <button class="btn-text btn-text-outline" data-action="show-topup-history" data-i18n-zh="充值记录" data-i18n-en="Top-up history">充值记录</button>
+            </div>
+        </div>
+
+        <!-- 充值记录表格 -->
+        <div id="topup-history-container" class="topup-history is-hidden">
+            <h3 class="history-title" data-i18n-zh="充值记录" data-i18n-en="Top-up history">充值记录</h3>
+            <div class="table-scroll">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n-zh="时间" data-i18n-en="Time">时间</th>
+                            <th data-i18n-zh="充值额度" data-i18n-en="Credits">充值额度</th>
+                            <th data-i18n-zh="支付金额" data-i18n-en="Amount">支付金额</th>
+                            <th data-i18n-zh="支付方式" data-i18n-en="Method">支付方式</th>
+                            <th data-i18n-zh="交易号" data-i18n-en="Reference">交易号</th>
+                            <th data-i18n-zh="状态" data-i18n-en="Status">状态</th>
+                        </tr>
+                    </thead>
+                    <tbody id="topup-history-body">
+                        <tr><td colspan="6" class="table-empty-cell" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="pagination-controls is-hidden" id="topup-pagination">
+                <button class="btn-page" id="topup-prev-btn" data-action="topup-prev" data-i18n-zh="上一页" data-i18n-en="Prev">上一页</button>
+                <span class="page-info" id="topup-page-info">第 1 / 1 页</span>
+                <button class="btn-page" id="topup-next-btn" data-action="topup-next" data-i18n-zh="下一页" data-i18n-en="Next">下一页</button>
+            </div>
+        </div>
+    </section>
+
+    <!-- 页面：个人设置 -->
+    <div id="settings-page-placeholder"></div>
+
+</main>
+
+<!-- 引入所有脚本文件 -->
+<script src="js/i18n.js"></script>
+<script src="js/preferences.js"></script>
+<script src="js/utils.js"></script>
+<script src="js/api.js"></script>
+<script src="js/ui.js"></script>
+<script src="js/router.js"></script>
+<script src="js/app.js"></script>
+<script src="js/account.js"></script>
+<script src="js/security.js"></script>
+<script src="js/subscription.js"></script>
+<script src="js/playground.js"></script>
+<script src="js/mj-tasks.js"></script>
+
+<script src="js/dashboard.js"></script>
+
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!-- 使用日志页面 -->
+<section id="view-logs" class="view-section">
+    <div class="section-header">
+        <div class="section-header-row">
+            <div>
+                <h2 class="section-title" data-i18n-zh="使用日志" data-i18n-en="Usage Logs">使用日志</h2>
+                <div class="section-desc" data-i18n-zh="查看最近100条调用记录" data-i18n-en="Review the latest 100 calls.">查看最近100条调用记录</div>
+            </div>
+            <button class="btn-action" data-action="log-export" data-i18n-zh="导出 NDJSON" data-i18n-en="Export NDJSON">导出 NDJSON</button>
+        </div>
+    </div>
+    <table class="data-table">
+        <thead>
+            <tr>
+                <th data-i18n-zh="时间" data-i18n-en="Time">时间</th>
+                <th data-i18n-zh="模型" data-i18n-en="Model">模型</th>
+                <th data-i18n-zh="令牌" data-i18n-en="Token">令牌</th>
+                <th data-i18n-zh="输入Token" data-i18n-en="Input Tokens">输入Token</th>
+                <th data-i18n-zh="输出Token" data-i18n-en="Output Tokens">输出Token</th>
+                <th data-i18n-zh="消耗" data-i18n-en="Cost">消耗</th>
+            </tr>
+        </thead>
+        <tbody id="log-list-body">
+            <!-- 通过 JS 注入 -->
+        </tbody>
+    </table>
+    <div id="log-loading" class="empty-state" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</div>
+
+    <!-- 分页控制 -->
+    <div class="pagination-controls is-hidden" id="log-pagination">
+        <button class="btn-page" id="log-prev-btn" data-action="log-prev" data-i18n-zh="上一页" data-i18n-en="Prev">上一页</button>
+        <span class="page-info" id="log-page-info">第 1 页</span>
+        <button class="btn-page" id="log-next-btn" data-action="log-next" data-i18n-zh="下一页" data-i18n-en="Next">下一页</button>
+    </div>
+</section>

@@ -1,0 +1,10 @@
+CKPT cred-guard-tighten start
+utc=2026-12-02T03:26Z
+baseline_main_ref=refs/heads/migration/colab-20261126
+baseline_main_sha=314bb5c8afc0b7ade644483516f43d942eb69891
+baseline_main_sha_short=314bb5c
+expected_sha_from_brief=98a54c7
+drift=YES (+3 commits after 98a54c7; canonical head measured via ls-remote at 2026-12-02T03:22Z)
+lane=/work/newapi/lane-credtighten-20261202T0310Z
+work_branch=migration/cred-guard-tighten-20261202
+clone_mode=--filter=tree:0 --no-checkout --sparse

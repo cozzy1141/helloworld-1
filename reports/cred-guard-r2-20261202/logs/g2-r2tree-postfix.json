@@ -1,0 +1,77 @@
+{
+  "root": "/tmp/r2-g2",
+  "sut": "/tmp/r2-g2/tools/scan-credentials.mjs",
+  "tracked": 710,
+  "scanned": 710,
+  "bytes": 9468915,
+  "hitFiles": 191,
+  "allHits": 1459,
+  "trueHits": 0,
+  "reasons": [
+    [
+      "false-positive:hex-blob",
+      562
+    ],
+    [
+      "false-positive:git-sha1-length",
+      523
+    ],
+    [
+      "false-positive:sri-integrity-hash",
+      149
+    ],
+    [
+      "false-positive:hash-context",
+      91
+    ],
+    [
+      "false-positive:identifier-or-path-run",
+      48
+    ],
+    [
+      "false-positive:url-path-fragment",
+      26
+    ],
+    [
+      "false-positive:placeholder",
+      15
+    ],
+    [
+      "false-positive:inline-asset",
+      9
+    ],
+    [
+      "false-positive:alphabet-constant",
+      8
+    ],
+    [
+      "false-positive:placeholder-password",
+      7
+    ],
+    [
+      "false-positive:pem-header-only",
+      6
+    ],
+    [
+      "false-positive:low-entropy",
+      6
+    ],
+    [
+      "false-positive:resource-id-binding",
+      4
+    ],
+    [
+      "false-positive:code-identifier",
+      3
+    ],
+    [
+      "false-positive:implausibly-short-sk",
+      1
+    ],
+    [
+      "false-positive:invalid-pat-format",
+      1
+    ]
+  ],
+  "reals": []
+}

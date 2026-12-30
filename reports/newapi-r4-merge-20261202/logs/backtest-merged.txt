@@ -1,0 +1,1022 @@
+==> auto-reseed local D1 (idempotent)
+== newapi backtest [local] base=http://127.0.0.1:8791
+  PASS GET /config 200 :: 200
+  PASS config apiName present :: {"apiName": "NewAPI", "defaultName": "NewAPI", "hasApiName": true, "githubClientId": "Ov23liyewC84QxEW67z1", "quotaPerDo
+  PASS GET /api/status ok :: {'success': True, 'data': {'status': 'ok', 'version': '1.41.0-cloudflare', 'engine': 'cloudflare-workers', 'users': 2, 'models': 40, 'time': 1796211905, 'log_ex
+  PASS status engine=cloudflare-workers
+  PASS GET /api/pricing 200
+  PASS pricing has models :: count=40
+  PASS pricing.data is top-level array :: list
+  PASS pricing has group_ratio + vendors
+  PASS pricing CORS header present :: *
+  PASS models require auth (401) :: 401
+  PASS wrong password rejected :: {'success': False, 'message': '用户名或密码错误'}
+  PASS admin login success :: {'success': True, 'message': '登录成功', 'data': {'id': 1, 'username': 'admin'}}
+  PASS session cookie issued :: newapi_session=REDACTED
+  PASS oracle verifies session signature :: {"uid": 1, "iat": 1796211905, "exp": 1798803905, "sid": "REDACTED", "av": 1}
+  PASS GET /api/user/self 200 :: {'success': True, 'message': '', 'data': {'id': 1, 'username': 'admin', 'display_name': 'admin', 'has_password': True, '
+  PASS self uid == oracle uid :: self=1
+  PASS GET /api/user/models list
+  PASS ratelimit: disposable user registered :: {'success': True, 'message': '注册成功', 'data': {'id': 3, 'username': 'rlaa0eaa'}}
+  PASS ratelimit: failures below limit are ordinary auth errors :: [200, 200, 200]
+  PASS ratelimit: successful login clears the failure counter :: {'success': True, 'message': '登录成功', 'data': {'id': 3, 'username': 'rlaa0eaa'}}
+  PASS ratelimit: 20th failure is still a normal auth error :: {'success': False, 'message': '用户名或密码错误'}
+  PASS ratelimit: 21st failure -> 429 :: 429
+  PASS ratelimit: 429 carries Retry-After :: 1197
+  PASS ratelimit: 429 body is the standard failure envelope :: {'success': False, 'message': '尝试过于频繁，请 1197 秒后再试'}
+  PASS ratelimit: correct password also blocked during active window :: 429
+  PASS ratelimit: other identifiers unaffected :: {'success': True, 'message': '登录成功', 'data': {'id': 1, 'username': 'admin'}}
+  PASS ratelimit: same identifier from another IP unaffected :: {'success': True, 'message': '登录成功', 'data': {'id': 3, 'username': 'rlaa0eaa'}}
+  PASS ratelimit: reset-token guessing blocked after 20 failures :: 429
+  PASS ratelimit: reset 429 carries Retry-After :: 1199
+  PASS create token success :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 1, 'name': 'bt-token', 'status': 1, 'key': 'sk-REDACTED', 'remain_
+  PASS token appears in list :: n=1
+  PASS /v1/models with key :: {'object': 'list', 'data': [{'id': 'bge-reranker-v2-m3', 'object': 'model', 'created': 1626777600, 'owned_by': 'BAAI'}, 
+  PASS /v1/models rejects bad key :: 401
+  PASS /v1/chat/completions 200 :: {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211912, 'model': 'gpt-4o-mini', 'choices': [{'index': 0, 'me
+  PASS completion has usage :: {"prompt_tokens": 12, "completion_tokens": 11, "total_tokens": 23}
+  PASS stream response 200 :: 200
+  PASS stream content-type is text/event-stream :: text/event-stream; charset=utf-8
+  PASS stream cache-control no-cache :: no-cache, no-transform
+  PASS stream CORS header present :: *
+  PASS stream has multiple data frames :: frames=10
+  PASS stream ends with [DONE] :: [DONE]
+  PASS all frames are chat.completion.chunk :: n=9
+  PASS first frame carries delta.role=assistant :: {"id": "REDACTED", "object": "chat.completion.chunk", "created": 1796211912, "model
+  PASS streamed content frames present :: content_frames=6
+  PASS reassembled stream content echoes prompt :: [newapi cloudflare] echo: stream from backtest
+  PASS a frame has finish_reason=stop :: [None, None, None, None, None, None, None, 'stop', None]
+  PASS include_usage emits a usage frame :: usage_frames=1
+  PASS usage frame has empty choices :: []
+  PASS usage frame totals > 0 :: {"prompt_tokens": 13, "completion_tokens": 12, "total_tokens": 25}
+  PASS quota decreased after stream :: 49999996 -> 49999991
+  PASS stream unknown-model returns JSON error, not SSE :: 400 None
+  PASS usage log recorded :: n=2
+  PASS quota decreased after use :: 50000000 -> 49999991
+  PASS redeem welcome code :: {'success': True, 'message': '兑换成功', 'data': {'quota': 500000}}
+  PASS redeem code single-use :: {'success': False, 'message': '兑换码已被使用'}
+  PASS redeem via key alias :: {'success': True, 'message': '兑换成功', 'data': {'quota': 100000}}
+  PASS pwtest user registered :: {'success': True, 'message': '注册成功', 'data': {'id': 4, 'username': 'btpw64719'}}
+  PASS password change via PUT /api/user/self :: {'success': True, 'message': '密码修改成功', 'data': {}}
+  PASS password change rejects wrong old password :: {'success': False, 'message': '原密码错误'}
+  PASS login with new password works :: {'success': True, 'message': '登录成功', 'data': {'id': 4, 'username': 'btpw64719'}}
+  PASS config exposes checkinEnabled :: True
+  PASS checkin requires auth (401) :: 401
+  PASS GET checkin status 200 :: {'success': True, 'message': '', 'data': {'enabled': True, 'min_quota': 1000, 'max_quota': 10000, 'checked_in_today': Fa
+  PASS checkin settings enabled + quota range :: {"enabled": true, "min_quota": 1000, "max_quota": 10000}
+  PASS checkin stats shape
+  PASS fresh user not checked in today :: False
+  PASS POST checkin success :: {'success': True, 'message': '签到成功', 'data': {'quota_awarded': 3061, 'checkin_date': '2026-12-02'}}
+  PASS checkin award within [min,max] (oracle) :: awarded=3061 range=[1000,10000]
+  PASS checkin_date is today (UTC, oracle) :: 2026-12-02 vs 2026-12-02
+  PASS checkin quota credited exactly (oracle) :: 500000 -> 503061, awarded=3061
+  PASS duplicate checkin same day refused :: {'success': False, 'message': '今日已签到，明天再来吧'}
+  PASS duplicate checkin did not double-credit (oracle) :: 503061 -> 503061
+  PASS checked_in_today after checkin :: True
+  PASS monthly record contains today with award :: [{"checkin_date": "2026-12-02", "quota_awarded": 3061}]
+  PASS checkin totals >= 1 / award :: total_checkins=1 total_quota=3061
+  PASS checkin records hide user_id :: [{"checkin_date": "2026-12-02", "quota_awarded": 3061}]
+  PASS checkin system log recorded :: n=1
+  PASS checkin invalid month falls back :: 200
+  PASS log stat requires auth (401) :: 401
+  PASS stat: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 2, 'name': 'stat-tok', 'status': 1, 'key': 'sk-2910318fc59a169a1dd
+  PASS stat: consume call ok :: {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211916, 'model': 'gp
+  PASS stat oracle has consume + checkin logs :: consume=1 checkin_quota=3061 total=2
+  PASS log stat 200 + success :: {'success': True, 'message': '', 'data': {'quota': 3, 'rpm': 1, 'tpm': 19}}
+  PASS log stat shape quota/rpm/tpm ints :: {"quota": 3, "rpm": 1, "tpm": 19}
+  PASS stat.quota = oracle (type=2 only) :: 3 vs 3
+  PASS stat.rpm = oracle recent count :: 1 vs 1
+  PASS stat.tpm = oracle recent token sum :: 19 vs 19
+  PASS stat excludes checkin (type=1) quota :: checkin=3061 stat=3
+  PASS stat filter model_name exact :: {'success': True, 'message': '', 'data': {'quota': 3, 'rpm': 1, 'tpm': 19}}
+  PASS stat filter unknown model -> 0 :: {'success': True, 'message': '', 'data': {'quota': 0, 'rpm': 0, 'tpm': 0}}
+  PASS stat filter token_name exact :: {'success': True, 'message': '', 'data': {'quota': 3, 'rpm': 1, 'tpm': 19}}
+  PASS stat filter group default :: {'success': True, 'message': '', 'data': {'quota': 3, 'rpm': 1, 'tpm': 19}}
+  PASS stat filter unknown group -> 0 :: {'success': True, 'message': '', 'data': {'quota': 0, 'rpm': 0, 'tpm': 0}}
+  PASS stat filter % LIKE pattern :: {'success': True, 'message': '', 'data': {'quota': 3, 'rpm': 1, 'tpm': 19}}
+  PASS stat future start_timestamp -> quota 0 :: {'quota': 0, 'rpm': 1, 'tpm': 19}
+  PASS stat rpm/tpm ignore start/end (rolling 60s) :: {'quota': 0, 'rpm': 1, 'tpm': 19}
+  PASS stat zero-state all zero :: {'quota': 0, 'rpm': 0, 'tpm': 0}
+  PASS non-admin cannot list users (403) :: 403 {'success': False, 'message': '需要权限: user:read'}
+  PASS admin GET /api/user/ list :: total=4
+  PASS admin list omits password_hash :: {'id': 4, 'username': 'btpw64719', 'email': '', 'role': 1, 'status': 1, 'group': 'default', 'quota': 503058, 'used_quota
+  PASS admin search users by keyword :: n=1
+  PASS admin GET /api/user/:id :: {'success': True, 'message': '', 'data': {'id': 1, 'username': 'admin', 'email': 'admin@newapi.local', 'role': 10, 'stat
+  PASS admin create user :: {'success': True, 'message': '用户创建成功', 'data': {'id': 5, 'username': 'adm50596', 'email': 'created@newapi.local', 'role': 1, 'status': 1, 'g
+  PASS created user status=1 & quota=1234 (column-order regression) :: status=1 quota=1234
+  PASS created user has no password_hash :: {'id': 5, 'username': 'adm50596', 'email': 'created@newapi.local', 'role': 1, 'status': 1, 'group': 'default', 'quota': 
+  PASS admin cannot create peer admin :: {'success': False, 'message': '不能创建与自己同级或更高权限的用户'}
+  PASS manage add_quota add :: {'success': True, 'message': '额度调整成功', 'data': {'id': 5, 'quota': 6234}}
+  PASS manage add_quota subtract :: {'success': True, 'message': '额度调整成功', 'data': {'id': 5, 'quota': 6000}}
+  PASS manage add_quota override :: {'success': True, 'message': '额度调整成功', 'data': {'id': 5, 'quota': 777}}
+  PASS manage rejects non-positive delta :: {'success': False, 'message': '额度变动值必须大于 0'}
+  PASS quota change persisted :: {'success': True, 'message': '', 'data': {'id': 5, 'username': 'adm50596', 'email': 'created@newapi.
+  PASS manage disable user :: {'success': True, 'message': '用户已禁用', 'data': {}}
+  PASS disabled user cannot login :: {'success': False, 'message': '账号已被禁用'}
+  PASS manage enable user :: {'success': True, 'message': '用户已启用', 'data': {}}
+  PASS re-enabled user can login :: {'success': True, 'message': '登录成功', 'data': {'id': 5, 'username': 'adm50596'}}
+  PASS admin PUT /api/user/ update :: {'success': True, 'message': '用户更新成功', 'data': {'id': 5, 'username': 'adm50596', 'email': 'updated@n
+  PASS updated email persisted :: {'success': True, 'message': '', 'data': {'id': 5, 'username': 'adm50596', 'email': 'updated@newapi.
+  PASS admin audit trail recorded actions :: actions=['add_quota', 'create', 'disable', 'enable', 'token.create', 'update']
+  PASS admin cannot manage peer admin :: {'success': False, 'message': '无权操作该用户'}
+  PASS admin delete user :: {'success': True, 'message': '用户已删除', 'data': {}}
+  PASS deleted user not found :: {'success': False, 'message': '用户不存在'}
+  PASS redemption: non-admin list forbidden (403) :: 403 {'success': False, 'message': '需要权限: redemption:read'}
+  PASS redemption: non-admin create forbidden (403) :: 403 {'success': False, 'message': '需要权限: redemption:write'}
+  PASS redemption: admin list envelope :: {'success': True, 'message': '', 'data': {'page': 1, 'page_size': 100, 'total': 2, 'items': [{'id': 2, 'name': 'alias-test', 'key': 'ALIAS-2
+  PASS redemption: seeded codes visible :: codes_count=2
+  PASS redemption: reject empty name :: {'success': False, 'message': '兑换码名称长度需为 1-20 个字符'}
+  PASS redemption: reject name >20 runes :: {'success': False, 'message': '兑换码名称长度需为 1-20 个字符'}
+  PASS redemption: reject count <=0 :: {'success': False, 'message': '生成数量必须大于 0'}
+  PASS redemption: reject count >100 :: {'success': False, 'message': '一次最多生成 100 个兑换码'}
+  PASS redemption: reject non-positive quota :: {'success': False, 'message': '兑换额度必须为正数'}
+  PASS redemption: reject past expiry :: {'success': False, 'message': '过期时间不能早于当前时间'}
+  PASS redemption: batch create returns 3 keys :: {'success': True, 'message': '', 'data': ['REDACTED', 'REDACTED', '738dfec3f442794684fcc780d
+  PASS redemption: keys are unique 32-hex :: ['REDACTED', 'REDACTED', 'REDACTED']
+  PASS redemption: search by keyword finds batch :: n=3
+  PASS redemption: status=1 filter includes enabled codes :: enabled=3
+  PASS redemption: detail by id :: {'success': True, 'message': '', 'data': {'id': 5, 'name': 'bt94742', 'key': 'REDACTED', 'quota': 12345, 'status': 1
+  PASS redemption: detail exposes key not hash :: {'id': 5, 'name': 'bt94742', 'key': 'REDACTED', 'quota': 12345, 'status': 1, 'expired_time': 0, 
+  PASS redemption: full update :: {'success': True, 'message': '', 'data': {'id': 5, 'name': 'bt94742u', 'key': 'REDACTED', 'quota': 22222, 'status': 
+  PASS redemption: status_only disable :: {'success': True, 'message': '', 'data': {'id': 5, 'name': 'bt94742u', 'key': 'REDACTED', 'quota
+  PASS redemption: disabled code cannot redeem :: {'success': False, 'message': '兑换码已被使用'}
+  PASS redemption: status_only re-enable :: {'success': True, 'message': '', 'data': {'id': 5, 'name': 'bt94742u', 'key': 'REDACTED', 'quota
+  PASS redemption: enabled code redeems :: {'success': True, 'message': '兑换成功', 'data': {'quota': 22222}}
+  PASS redemption: quota credited (oracle +22222) :: 50599991->50622213
+  PASS redemption: single-use enforced (status 3) :: {'success': False, 'message': '兑换码已被使用'}
+  PASS redemption: status=3 filter lists used code :: used=3
+  PASS redemption: expired code rejected at redeem :: {'success': False, 'message': '兑换码已过期'}
+  PASS redemption: status=expired filter lists it :: expired=1
+  PASS redemption: batch delete :: {'success': True, 'message': '', 'data': 3} ids=[5, 4, 3]
+  PASS redemption: batch-deleted codes gone :: 0
+  PASS redemption: delete-invalid returns count :: {'success': True, 'message': '', 'data': 3}
+  PASS redemption: audit trail recorded :: actions=['add_quota', 'create', 'delete', 'disable', 'enable', 'redemption.create', 'redemption.delete_batch', 'redemption.delete_invalid', 'redemption.update', 'token.create', 'update']
+  PASS exp-token never created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 3, 'name': 'bt-exp-never', 'status': 1, 'key': 'sk-e03715721533278
+  PASS exp-token future created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 4, 'name': 'bt-exp-future', 'status': 1, 'key': 'sk-34aacb5c0169c2
+  PASS exp-token past created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 5, 'name': 'bt-exp-past', 'status': 1, 'key': 'sk-b91f91b09a421b53
+  PASS exp-token never exposes expired_time :: want=-1 got=-1
+  PASS exp-token future exposes expired_time :: want=1796298324 got=1796298324
+  PASS exp-token past exposes expired_time :: want=1796125524 got=1796125524
+  PASS token default expired_time == -1 :: -1
+  PASS valid exp-token never: /v1/models 200 :: 200
+  PASS valid exp-token never: completions 200 :: 200
+  PASS valid exp-token future: /v1/models 200 :: 200
+  PASS valid exp-token future: completions 200 :: 200
+  PASS expired exp-token past: /v1/models 401 :: 401
+  PASS expired exp-token past: completions 401 :: 401
+  PASS expired exp-token past: error code ACCESS_TOKEN_EXPIRED :: {"message": "Unauthorized, the access token has expired (request id: REDACTED)", "type": "invalid_request_err
+  PASS expired exp-token past: error message mentions expired :: Unauthorized, the access token has expired (request id: REDACTED)
+  PASS ip oracle: 10.20.30.40 in 10.20.30.0/24 == True :: got=True
+  PASS ip oracle: 10.20.31.40 in 10.20.30.0/24 == False :: got=False
+  PASS ip oracle: 203.0.113.9 in 203.0.113.9 == True :: got=True
+  PASS ip oracle: 203.0.113.8 in 203.0.113.9 == False :: got=False
+  PASS ip oracle: 2001:db8::5 in 2001:db8::/32 == True :: got=True
+  PASS ip oracle: 2001:db9::5 in 2001:db8::/32 == False :: got=False
+  PASS edge detector: Cloudflare 1xxx page is an edge block :: sample
+  PASS edge detector: Worker 403 JSON envelope is not an edge block :: sample
+  PASS edge detector: 401/429 never count as edge block :: sample
+  PASS ip-token-0 created with key :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 6, 'name': 'ip-token-0', 'status': 1, 'key': '
+  PASS ip-token-0 allow_ips echoed :: ["10.20.30.0/24"]
+  PASS ip-token-0: /v1/models 200 (expect_allow=True) :: cip=10.20.30.40 entry=10.20.30.0/24 st=200 {'object': 'list', 'data': [{'id': 'bge-reranker-v2-m3', 'object': 'model', 'created': 162
+  PASS ip-token-0: completions 200 :: cip=10.20.30.40 entry=10.20.30.0/24 st=200 {'id': 'REDACTED', 'object': 'chat.completion', 'crea
+  PASS ip-token-0: messages 200 :: cip=10.20.30.40 entry=10.20.30.0/24 st=200 {'id': 'REDACTED', 'type': 'message', 'role': 'assistant',
+  PASS ip-token-0: responses 200 :: cip=10.20.30.40 entry=10.20.30.0/24 st=200 {'id': 'REDACTED', 'object': 'response', 'created_at': 17
+  PASS ip-token-1 created with key :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 7, 'name': 'ip-token-1', 'status': 1, 'key': '
+  PASS ip-token-1 allow_ips echoed :: ["10.20.30.0/24"]
+  PASS ip-token-1: /v1/models 403 (expect_allow=False) :: cip=10.20.31.40 entry=10.20.30.0/24 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145259307
+  PASS ip-token-1: completions 403 :: cip=10.20.31.40 entry=10.20.30.0/24 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145260238
+  PASS ip-token-1: messages 403 :: cip=10.20.31.40 entry=10.20.30.0/24 st=403 {'type': 'error', 'error': {'type': 'permission_error', 'message': 'This token has no acce
+  PASS ip-token-1: responses 403 :: cip=10.20.31.40 entry=10.20.30.0/24 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145261113
+  PASS ip-token-1: denial is access_denied/permission :: {"message": "This token has no access to this IP (request id: REDACTED)", "type": "access
+  PASS ip-token-2 created with key :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 8, 'name': 'ip-token-2', 'status': 1, 'key': '
+  PASS ip-token-2 allow_ips echoed :: ["203.0.113.9"]
+  PASS ip-token-2: /v1/models 200 (expect_allow=True) :: cip=203.0.113.9 entry=203.0.113.9 st=200 {'object': 'list', 'data': [{'id': 'bge-reranker-v2-m3', 'object': 'model', 'created': 162
+  PASS ip-token-2: completions 200 :: cip=203.0.113.9 entry=203.0.113.9 st=200 {'id': 'REDACTED', 'object': 'chat.completion', 'crea
+  PASS ip-token-2: messages 200 :: cip=203.0.113.9 entry=203.0.113.9 st=200 {'id': 'REDACTED', 'type': 'message', 'role': 'assistant',
+  PASS ip-token-2: responses 200 :: cip=203.0.113.9 entry=203.0.113.9 st=200 {'id': 'REDACTED', 'object': 'response', 'created_at': 17
+  PASS ip-token-3 created with key :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 9, 'name': 'ip-token-3', 'status': 1, 'key': '
+  PASS ip-token-3 allow_ips echoed :: ["203.0.113.9"]
+  PASS ip-token-3: /v1/models 403 (expect_allow=False) :: cip=203.0.113.8 entry=203.0.113.9 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145269746
+  PASS ip-token-3: completions 403 :: cip=203.0.113.8 entry=203.0.113.9 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145270243
+  PASS ip-token-3: messages 403 :: cip=203.0.113.8 entry=203.0.113.9 st=403 {'type': 'error', 'error': {'type': 'permission_error', 'message': 'This token has no acce
+  PASS ip-token-3: responses 403 :: cip=203.0.113.8 entry=203.0.113.9 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145270948
+  PASS ip-token-3: denial is access_denied/permission :: {"message": "This token has no access to this IP (request id: REDACTED)", "type": "access
+  PASS ip-token-4 created with key :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 10, 'name': 'ip-token-4', 'status': 1, 'key': 
+  PASS ip-token-4 allow_ips echoed :: ["2001:db8::/32"]
+  PASS ip-token-4: /v1/models 200 (expect_allow=True) :: cip=2001:db8::5 entry=2001:db8::/32 st=200 {'object': 'list', 'data': [{'id': 'bge-reranker-v2-m3', 'object': 'model', 'created': 162
+  PASS ip-token-4: completions 200 :: cip=2001:db8::5 entry=2001:db8::/32 st=200 {'id': 'REDACTED', 'object': 'chat.completion', 'crea
+  PASS ip-token-4: messages 200 :: cip=2001:db8::5 entry=2001:db8::/32 st=200 {'id': 'REDACTED', 'type': 'message', 'role': 'assistant',
+  PASS ip-token-4: responses 200 :: cip=2001:db8::5 entry=2001:db8::/32 st=200 {'id': 'REDACTED', 'object': 'response', 'created_at': 17
+  PASS ip-token-5 created with key :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 11, 'name': 'ip-token-5', 'status': 1, 'key': 
+  PASS ip-token-5 allow_ips echoed :: ["2001:db8::/32"]
+  PASS ip-token-5: /v1/models 403 (expect_allow=False) :: cip=2001:db9::5 entry=2001:db8::/32 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145278578
+  PASS ip-token-5: completions 403 :: cip=2001:db9::5 entry=2001:db8::/32 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145279117
+  PASS ip-token-5: messages 403 :: cip=2001:db9::5 entry=2001:db8::/32 st=403 {'type': 'error', 'error': {'type': 'permission_error', 'message': 'This token has no acce
+  PASS ip-token-5: responses 403 :: cip=2001:db9::5 entry=2001:db8::/32 st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145279932
+  PASS ip-token-5: denial is access_denied/permission :: {"message": "This token has no access to this IP (request id: REDACTED)", "type": "access
+  PASS ip-token-nohdr: unresolvable client IP -> 403 (fail closed) :: st=403 {'error': {'message': 'This token has no access to this IP (request id: 202612021145281561
+  PASS ip-token-nohdr: reason mentions IP :: This token has no access to this IP (request id: REDACTED)
+  PASS ip-token-open: no allowlist -> 200 regardless of IP :: 200
+  PASS ip-token-open: PUT allow_ips accepted :: {'success': True, 'message': '已更新', 'data': {}}
+  PASS ip-token-open: after PUT, allowed IP -> 200 :: 200
+  PASS ip-token-open: after PUT, other IP -> 403 :: 403
+  PASS delete token success :: {'success': True, 'message': '令牌已删除', 'data': {}}
+  PASS 2fa: create throwaway user :: {'success': True, 'message': '用户创建成功', 'data': {'id': 6, 'username': 'bt2faa0c905', 'email': '', 'role': 1, 'status': 1,
+  PASS 2fa: pre-enroll password login succeeds :: {'success': True, 'message': '登录成功', 'data': {'id': 6, 'username': 'bt2faa0c905'}}
+  PASS 2fa: pre-enroll session issued :: newapi_session=REDACTED
+  PASS 2fa: status endpoint 200 :: {'success': True, 'message': '', 'data': {'enabled': False, 'backup_codes_remaining': 0, 'locked': F
+  PASS 2fa: initially disabled :: {'enabled': False, 'backup_codes_remaining': 0, 'locked': False}
+  PASS 2fa: initially 0 backup codes :: {'enabled': False, 'backup_codes_remaining': 0, 'locked': False}
+  PASS 2fa: setup rejects wrong password :: {'success': False, 'message': '密码错误'}
+  PASS 2fa: setup succeeds :: {'success': True, 'message': '请妥善保存密钥与备用码', 'data': {'secret': 'REDACTED', 'otpauth_uri': 'otpau
+  PASS 2fa: secret is base32 (32 chars) :: REDACTED
+  PASS 2fa: otpauth uri has params :: otpauth://totp/NewAPI:bt2faa0c905?secret=REDACTED&issuer=NewAPI&digits=6&period=30
+  PASS 2fa: 4 backup codes XXXX-XXXX :: ['7SCI-HJBS', 'YQ11-7EDN', '1ZQC-YU10', '4X10-USIN']
+  PASS 2fa: backup codes unique :: ['7SCI-HJBS', 'YQ11-7EDN', '1ZQC-YU10', '4X10-USIN']
+  PASS 2fa: enable rejects wrong code :: {'success': False, 'message': '验证码错误'}
+  PASS 2fa: not enabled after wrong code :: {'success': True, 'message': '', 'data': {'enabled': False, 'backup_codes_remaining': 0, 'locked': F
+  PASS 2fa: enable with oracle TOTP succeeds :: {'success': True, 'message': '两步验证已启用', 'data': {'enabled': True}}
+  PASS 2fa: enabled after confirmation :: {'enabled': True, 'backup_codes_remaining': 4, 'locked': False}
+  PASS 2fa: 4 unused backup codes after enable :: {'enabled': True, 'backup_codes_remaining': 4, 'locked': False}
+  PASS 2fa: login requires second factor :: {'success': True, 'message': '需要两步验证', 'data': {'twofa_required': True, 'challenge': 'REDACTED
+  PASS 2fa: login challenge issued :: chal=True cookie=
+  PASS 2fa: login/2fa rejects wrong code :: {'success': False, 'message': '验证码错误'}
+  PASS 2fa: login/2fa with oracle TOTP succeeds :: {'success': True, 'message': '登录成功', 'data': {'id': 6, 'username': 'bt2faa0c905'}}
+  PASS 2fa: login/2fa issues session :: newapi_session=REDACTED
+  PASS 2fa: issued session is valid :: {'success': True, 'message': '', 'data': {'id': 6, 'username': 'bt2faa0c905', 'display_name': 'bt2fa
+  PASS 2fa: login with backup code succeeds :: {'success': True, 'message': '登录成功', 'data': {'id': 6, 'username': 'bt2faa0c905'}}
+  PASS 2fa: backup code consumption reduces count :: {'success': True, 'message': '', 'data': {'enabled': True, 'backup_codes_remaining': 3, 'locked': Fa
+  PASS 2fa: reused backup code rejected :: {'success': False, 'message': '验证码错误'}
+  PASS 2fa: locked after repeated failures :: {'success': True, 'message': '', 'data': {'enabled': True, 'backup_codes_remaining': 3, 'locked': True}}
+  PASS 2fa: correct code refused while locked :: {'success': False, 'message': '验证失败次数过多，请稍后再试'}
+  PASS 2fa: lockout message mentions too many attempts :: 验证失败次数过多，请稍后再试
+  PASS 2fa: regenerate backup codes :: {'success': True, 'message': '备用码已重新生成', 'data': {'backup_codes': ['H1NZ-LZB4', 'JV6G-ADNT', 'NX8P-KV18', 'VQOP-3R1L']}}
+  PASS 2fa: count reset after regenerate :: {'success': True, 'message': '', 'data': {'enabled': True, 'backup_codes_remaining': 4, 'locked': Fa
+  PASS 2fa: status never leaks secret :: secret leaked!
+  PASS 2fa: disable rejects wrong password :: {'success': False, 'message': '密码错误'}
+  PASS 2fa: disable succeeds :: {'success': True, 'message': '两步验证已关闭', 'data': {'enabled': False}}
+  PASS 2fa: disabled after removal :: {'success': True, 'message': '', 'data': {'enabled': False, 'backup_codes_remaining': 0, 'locked': F
+  PASS 2fa: password-only login restored after disable :: {'success': True, 'message': '登录成功', 'data': {'id': 6, 'username': 'bt2faa0c905'}}
+  PASS 2fa: status requires auth (401) :: 401
+  PASS channels: list requires auth (401) :: 401
+  PASS channels: normal user forbidden (403) :: {'success': False, 'message': '需要权限: channel:read'}
+  PASS channels: create high channel :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 1, 'name': 'bt-high-097f06', 'type': 1, 'status': 1, 'key': 'sk-SUP…3456', 'is_multi_key': False, 'multi_k
+  PASS channels: plaintext key masked on create :: sk-SUP…3456
+  PASS channels: models/group/weight/priority round-trip :: {"id": 1, "name": "bt-high-097f06", "type": 1, "status": 1, "key": "sk-SUP…3456", "is_multi_key": false, "multi_key_size": 1, "multi_key_mode": "random", "multi_key_enabled": 1, "multi_key_status": {}
+  PASS channels: create low channel :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 2, 'name': 'bt-low-097f06', 'type': 1, 'status': 1, 'key': 'sk-low
+  PASS channels: unknown fields ignored (whitelist) :: {'id': 3, 'name': 'bt-evil-097f06', 'type': 1, 'status': 1, 'key': '', 'is_multi_key': False, 'multi_key_size': 0, 'mult
+  PASS channels: empty name rejected :: {'success': False, 'message': '渠道名称不能为空'}
+  PASS channels: list contains created channels :: n=3
+  PASS channels: list masks every key :: plaintext leaked
+  PASS channels: search by keyword :: n=3
+  PASS channels: detail returns channel :: {'success': True, 'message': '', 'data': {'id': 1, 'name': 'bt-high-097f06', 'type': 1, 'status': 1,
+  PASS channels: routing fixtures raised to max priority :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 1, 'na {'success': True, 'message': '渠道更新成功', 'data': {'id': 2, 'na
+  PASS channels: oracle top tier is high-priority channel :: fixture
+  PASS channels: gpt-4o-mini routed to oracle-predicted tier :: picked=1 expected=[1]
+  PASS channels: model_mapping applied on upstream model :: picked=1 upstream=mapped-model expected=mapped-model
+  PASS channels: gpt-4o routed to oracle-predicted tier :: picked=2 expected=[2]
+  PASS channels: disable channel :: {'success': True, 'message': '渠道已禁用', 'data': {'id': 1, 'name': 'bt-high-097f06', 'type': 1, 'status
+  PASS channels: oracle excludes disabled channel :: [2]
+  PASS channels: disabled channel no longer selected :: picked=2 expected=[2]
+  PASS channels: batch disable :: {'success': True, 'message': '渠道已批量禁用', 'data': {'updated': 2}}
+  PASS channels: update channel :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 1, 'name': 'bt-high-097f06', 'type': 1, 'status': 2, 'key': 'sk-SU
+  PASS channels: admin audit records channel ops :: n=8
+  PASS multi-key: create pool with 3 keys :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': True, 'multi_key_size': 3, '
+  PASS multi-key: mode round-trips as polling :: {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': True, 'multi_key_size': 3, 'multi_k
+  PASS multi-key: response previews every key (no plaintext) :: sk-mk-…xxxx
+sk-mk-…xxxx
+sk-mk-…xxxx
+  PASS multi-key: status lists all keys :: {'success': True, 'message': '', 'data': {'keys': [{'index': 0, 'status': 1, 'disabled_time': 0, 'reason': '', 'key_preview': 'sk-mk-…xxxx'}, {'index': 1, 'status': 1, 'disabled_time': 0, 'reason': ''
+  PASS multi-key: status previews are masked snapshots :: [{'index': 0, 'status': 1, 'disabled_time': 0, 'reason': '', 'key_preview': 'sk-mk-…xxxx'}, {'index': 1, 'status': 1, 'disabled_time': 0, 'reason': '', 'key_preview': 'sk-mk-…xxxx'}, {'index': 2, 'status': 1, 'disabled_time': 0, 'reason': '
+  PASS multi-key: relay exposes x-newapi-key-index :: [(200, 0), (200, 1), (200, 2), (200, 0), (200, 1), (200, 2)]
+  PASS multi-key: polling indices stay inside the pool :: [0, 1, 2, 0, 1, 2]
+  PASS multi-key: polling actually rotates keys :: [0, 1, 2, 0, 1, 2]
+  PASS multi-key: disable one key :: {'success': True, 'message': '密钥已禁用', 'data': {'channel': {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': True, 'multi_key_
+  PASS multi-key: disabled key is never selected :: [0, 2, 0, 2, 0, 2, 0, 2]
+  PASS multi-key: disable all keys :: {'success': True, 'message': '已禁用 2 个密钥', 'data': {'channel': {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': True, 'multi_
+  PASS multi-key: exhausted pool yields to lower priority :: low=200 picked=5 expected=[5] leaked=False
+  PASS multi-key: drained pool never served the request :: picked=5
+  PASS multi-key: exhausted pool fails closed with 503 :: [(503, None)]
+  PASS multi-key: enable all keys :: {'success': True, 'message': '已启用 3 个密钥', 'data': {'channel': {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': True, 'multi_
+  PASS multi-key: delete one key shrinks the pool :: {'success': True, 'message': '密钥已删除', 'data': {'channel': {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': True, 'multi_key_size': 2, 'mu
+  PASS multi-key: update mode to random :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 4, 'name': 'bt-multi-097f06', 'type': 1, 'status': 1, 'key': 'sk-mk-…xxxx\nsk-mk-…xxxx', 'is_multi_key': T
+  PASS multi-key: 101 keys rejected :: {'success': False, 'message': '单渠道最多 100 个密钥'}
+  PASS multi-key: unknown mode rejected :: {'success': False, 'message': '无效的多密钥模式（random|polling）'}
+  PASS multi-key: key operations are audited :: n=4
+  PASS autokey: option is exposed through /api/option/ :: {'success': True, 'message': '', 'data': [{'key': 'About', 'value': ''}, {'key': 'AudioCompletionRatio', 'value': '{}'}, {'key': 'AudioRatio', 'value': '{}'}, {
+  PASS autokey: admin can enable the switch :: {'success': True, 'message': '密钥自动禁用配置已更新', 'data': {'key': 'AutomaticDisableKeyEnabled', 'value': 'true'}}
+  .. autokey: fixture model = gpt-4o
+  PASS autokey: fixture pool created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 6, 'name': 'bt-autokey-097f06', 'type': 1, 'status': 1, 'key': 'sk-aut…yyyy\nsk-aut…yyyy\nsk-aut…yyyy', 'i
+  PASS autokey: 401 disables only the used key :: {'keys': [{'index': 0, 'status': 3, 'disabled_time': 1796211944, 'reason': 'HTTP 401: {"message":"invalid API key (request id: REDACTED)","type":"authentication_error","request_id":"20261202114544154345776df43
+  PASS autokey: pool keeps serving on the remaining keys :: {'id': 6, 'name': 'bt-autokey-097f06', 'type': 1, 'status': 1, 'key': 'sk-aut…yyyy\nsk-aut…yyyy\nsk-aut…yyyy', 'is_multi_key': True, 'multi_key_size': 3, 'multi_key_mode': 'polling', 'multi_key_enable
+  PASS autokey: last key disables the channel :: {'keys': [{'index': 0, 'status': 3, 'disabled_time': 1796211944, 'reason': 'HTTP 401: {"message":"invalid API key (request id: REDACTED channel={'id': 6, 'name': 'bt-autokey-097f06', 'type': 1, 'status': 3, 'key': 'sk-aut…yyyy\nsk-aut…yyyy\nsk-aut…yyyy', 'is_multi
+  PASS autokey: switch restored after the test :: false -> false
+  PASS channels: delete removes channel :: {'success': False, 'message': '渠道不存在'}
+  PASS group ratio: admin reset config :: {'success': True, 'message': '分组倍率已更新', 'data': {'group_ratio': {'default': 1, 'vip': 1, 'svip': 1}, 'group_group_ratio'
+  PASS pricing group_ratio stays numeric (backward compat) :: 1
+  PASS pricing group_ratio_map is per-group dict (oracle) :: {'default': 1, 'svip': 1, 'vip': 1}
+  PASS pricing usable_group lists selectable groups :: {'default': {'ratio': 1, 'desc': 'default'}, 'svip': {'ratio': 1, 'desc': 'user group'}, 'vip': {'ratio': 1, 'desc': 'user group'}}
+  PASS user/groups requires auth (401) :: 401
+  PASS user/groups returns {group:{ratio,desc}} map :: {'success': True, 'message': '', 'data': {'default': {'ratio': 1, 'desc': 'default'}, 'svip': {'ratio': 1, 'desc': 'user group'}, 'vip': {'ratio': 1, 'desc': 'u
+  PASS group list requires auth (401) :: 401
+  PASS group list rejects non-admin (403) :: 403
+  PASS GET group list includes default/vip/svip :: {'success': True, 'message': '', 'data': ['default', 'svip', 'vip']}
+  PASS GET group ratio has both maps :: {'success': True, 'message': '', 'data': {'group_ratio': {'default': 1, 'vip': 1, 'svip': 1}, 'group_group_ratio': {}}}
+  PASS group ratio rejects negative value :: {'success': False, 'message': '分组 vip 的倍率必须为非负数'}
+  PASS rejected ratio did not change config :: {'success': True, 'message': '', 'data': {'group_ratio': {'default': 1, 'vip': 1, 'svip': 1}, 'group_group_ratio': {}}}
+  PASS group ratio: set discounts :: {'success': True, 'message': '分组倍率已更新', 'data': {'group_ratio': {'default': 1, 'vip': 0.5, 'svip': 0.3}, 'group_group_ra
+  PASS pricing reflects new ratios :: {'default': 1, 'svip': 0.3, 'vip': 0.5}
+  PASS group users created with assigned groups :: d=7 v=8
+  PASS vip user group persisted :: vip
+  PASS default-group billing matches oracle (1x) :: spent=2795 exp=2795 usage={'prompt_tokens': 2008, 'completion_tokens': 57, 'total_tokens': 2065}
+  PASS vip-group billing matches oracle (0.5x) :: spent=1398 exp=1398 usage={'prompt_tokens': 2008, 'completion_tokens': 57, 'total_tokens': 2065}
+  PASS vip costs less than default at same usage (oracle) :: vip=1398/1398 default=2795/2795
+  PASS relay exposes x-newapi-group=default/vip :: d=default v=vip
+  PASS relay exposes x-newapi-group-ratio 1 / 0.5 (oracle) :: d=1 v=0.5
+  PASS token group: vip token created and returned :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 17, 'name': 'tokgrp-vip', 'status': 1, 'key': 'sk-REDACTED', 'rema
+  PASS token group overrides default user group for billing (0.5x oracle) :: spent=1398 exp=1398 hdr=vip/0.5
+  PASS token group: legacy auto stored as inherit :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 18, 'name': 'tokgrp-auto', 'status': 1, 'key': 'sk-REDACTED', 'rem
+  PASS token group: unknown group rejected at create :: {'success': False, 'message': '令牌分组不可用: no-such-group'}
+  PASS token group: PUT group succeeds :: {'success': True, 'message': '已更新', 'data': {}}
+  PASS token group: PUT group keeps disabled status + new group :: {'id': 17, 'name': 'tokgrp-vip', 'status': 2, 'key': 'sk-8e73bd5…95b4', 'remain_quota': -1, 'used_quota': 1398, 'unlimited_quota': True, 'model_limits': [], 'group': 'svip', 'allow_ips': [], 'expired_
+  PASS token group: invalid PUT rejected without changing group :: {'id': 17, 'name': 'tokgrp-vip', 'status': 2, 'key': 'sk-8e73bd5…95b4', 'remain_quota': -1, 'used_quota': 1398, 'unlimited_quota': True, 'model_limits': [], 'group': 'svip', 'allow_ips': [], 'expired_
+  PASS group_group_ratio accepted :: {'success': True, 'message': '分组倍率已更新', 'data': {'group_ratio': {'default': 1, 'vip': 0.5, 'svip': 0.3}, 'group_group_ra
+  PASS group_group_ratio persisted (nested map) :: {'vip': {'vip': 0.2}}
+  PASS group_group_ratio override applied to vip viewer :: {'default': 1, 'svip': 0.3, 'vip': 0.2}
+  PASS override billing matches oracle (0.2x) :: spent=559 exp=559
+  PASS group ratio updates audited :: n=81
+  PASS options: list requires auth (401) :: 401
+  PASS options: normal user forbidden (403) :: 403
+  PASS options: lists the five upstream ratio maps :: {'request_plugin_setting.instances', 'payment_setting.compliance_confirmed', 'task_pricing_setting.sora_size_ratio', 'StripeUnitPrice', 'ImageDownloadPermission', 'gemini.supported_imagine_models', 'ModelPrice', 'REDACTED', 'TaskPluginMarketplaceSources', 'SMTPSSLEnabled', 'TurnstileCheckEnabled', 'WaffoReturnUrl', 'monitor_setting.auto_test_channel_enabled', 'StripeMinTopUp', 'billing_setting.plugin_billing_expr', 'billing_setting.billing_mode', 'fetch_setting.ip_filter_mode', 'WaffoPublicCert', 'channel_affinity_setting.session_mode', 'performance_setting.monitor_enabled', 'passkey.enabled', 'quota_setting.trust_quota_usd', 'GroupRatio', 'ModelRatio', 'group_ratio_setting.group_ratio', 'passkey.legacy_rp_ids', 'TopupGroupRatio', 'GroupGroupRatio', 'CustomCallbackAddress', 'DisplayInCurrencyEnabled', 'EmailDomainWhitelist', 'CreemProducts', 'ServerAddress', 'SMTPStartTLSEnabled', 'channel_affinity_setting.rules', 'console_setting.faq', 'oidc.well_known', 'quota_setting.pre_consume_multiplier', 'oidc.display_name', 'WaffoPayMethods', 'performance_setting.monitor_disk_threshold', 'AutomaticDisableKeyEnabled', 'SystemName', 'USDExchangeRate', 'group_ratio_setting.group_group_ratio', 'DataExportDefaultTime', 'LinuxDOOAuthEnabled', 'QuotaForInvitee', 'WaffoPancakeMinTopUp', 'AudioRatio', 'monitor_setting.channel_test_mode', 'PreConsumedQuota', 'fetch_setting.allow_private_ip', 'performance_setting.disk_cache_enabled', 'log_setting.user_export_enabled', 'GitHubOAuthEnabled', 'fetch_setting.domain_filter_mode', 'gemini.version_settings', 'general_setting.custom_currency_symbol', 'TelegramBotName', 'performance_setting.disk_cache_threshold_mb', 'MjAccountFilterEnabled', 'console_setting.announcements_enabled', 'general_setting.custom_currency_exchange_rate', 'AudioCompletionRatio', 'console_setting.uptime_kuma_enabled', 'FileUploadPermission', 'legal.user_agreement', 'PayMethods', 'TelegramOAuthEnabled', 'QuotaPerUnit', 'global.REDACTED', 'payment_setting.compliance_confirmed_by', 'checkin_setting.max_quota', 'monitor_setting.channel_test_concurrency', 'task_pricing_setting.vertex_resolution_4k_ratio', 'Price', 'general_setting.ping_interval_seconds', 'MjForwardUrlEnabled', 'REDACTED', 'claude.thinking_adapter_enabled', 'RetryTimes', 'grok.violation_deduction_amount', 'passkey.origins', 'checkin_setting.enabled', 'telegram.client_id', 'GitHubClientId', 'DataExportInterval', 'gemini.REDACTED', 'general_setting.quota_display_type', 'oidc.enabled', 'token_setting.max_user_tokens', 'gemini.safety_settings', 'WaffoNotifyUrl', 'perf_metrics_setting.retention_days', 'console_setting.api_info_enabled', 'fetch_setting.ip_list', 'payment_setting.compliance_confirmed_at', 'SMTPAccount', 'claude.model_headers_settings', 'RegisterEnabled', 'fetch_setting.domain_list', 'QuotaForInviter', 'WaffoEnabled', 'UserUsableGroups', 'About', 'QuotaForNewUser', 'ResendKeyConfigured', 'HomePageContent', 'global.pass_through_request_enabled', 'PasswordRegisterEnabled', 'performance_setting.disk_cache_path', 'channel_affinity_setting.max_entries', 'WaffoSandboxPublicCert', 'EmailAliasRestrictionEnabled', 'WorkerUrl', 'performance_setting.monitor_memory_threshold', 'WaffoPancakeUnitPrice', 'AutoGroups', 'console_setting.faq_enabled', 'oidc.token_endpoint', 'EmailProvider', 'CreemTestMode', 'tool_price_setting.prices', 'fetch_setting.allowed_ports', 'WaffoPancakeReturnURL', 'DataExportEnabled', 'AutomaticDisableChannelEnabled', 'group_ratio_setting.group_special_usable_group', 'ImageUploadPermission', 'FileDownloadPermission', 'legal.privacy_policy', 'passkey.rp_display_name', 'passkey.rp_id', 'MaxTokenAutoGroups', 'AutomaticRetryStatusCodes', 'global.effort_tail_model_ids', 'payment_setting.amount_discount', 'channel_affinity_setting.keep_on_channel_disabled', 'ModelRequestRateLimitCount', 'oidc.authorization_endpoint', 'oidc.user_info_endpoint', 'system_task_setting.retention_days', 'ExposeRatioEnabled', 'fetch_setting.apply_ip_filter_for_domain', 'DemoSiteEnabled', 'grok.violation_deduction_enabled', 'CompletionRatioMeta', 'EpayId', 'ChannelDisableThreshold', 'MjActionCheckSuccessEnabled', 'WaffoMinTopUp', 'global.thinking_model_blacklist', 'payment_setting.compliance_terms_version', 'DrawingEnabled', 'model_deployment.ionet.enabled', 'PasswordLoginEnabled', 'perf_metrics_setting.enabled', 'WaffoMerchantId', 'ResendFrom', 'checkin_setting.min_quota', 'console_setting.uptime_kuma_groups', 'ModelRequestRateLimitGroup', 'PayAddress', 'TaskPluginEnabled', 'WaffoSubscriptionReturnUrl', 'Notice', 'payment_setting.compliance_confirmed_ip', 'quota_setting.enable_free_model_pre_consume', 'CacheRatio', 'TaskPublicAddress', 'console_setting.api_info', 'DisplayTokenStatEnabled', 'performance_setting.monitor_cpu_threshold', 'perf_metrics_setting.bucket_time', 'WaffoPancakeProductID', 'console_setting.announcements', 'gemini.thinking_adapter_enabled', 'perf_metrics_setting.flush_interval', 'Logo', 'CreateCacheRatio', 'QuotaRemindThreshold', 'Chats', 'SMTPFrom', 'gemini.REDACTED', 'EmailDomainRestrictionEnabled', 'CompletionRatio', 'oidc.client_id', 'TopUpLink', 'MinTopUp', 'EmailVerificationEnabled', 'SMTPServer', 'WaffoCurrency', 'StripePromotionCodesEnabled', 'channel_affinity_setting.enabled', 'fetch_setting.enable_ssrf_protection', 'REDACTED', 'claude.default_max_tokens', 'passkey.user_verification', 'TaskEnabled', 'MjModeClearEnabled', 'Footer', 'SMTPPort', 'discord.client_id', 'discord.enabled', 'QuotaRemindEnabled', 'LogConsumeEnabled', 'TaskPluginDisabledFactoryKeys', 'claude.REDACTED', 'payment_setting.amount_options', 'DefaultUseAutoGroup', 'ModelRequestRateLimitEnabled', 'WeChatServerAddress', 'gemini.REDACTED', 'SMTPForceAuthLogin', 'log_setting.max_range_days', 'AutomaticDisableStatusCodes', 'StripePriceId', 'performance_setting.disk_cache_max_size_mb', 'AutomaticEnableChannelEnabled', 'WaffoUnitPrice', 'WaffoSandbox', 'WaffoPancakeStoreID', 'general_setting.docs_link', 'WaffoPancakeMerchantID', 'AutomaticDisableKeywords', 'monitor_setting.auto_test_channel_minutes', 'payment_setting.epay_platform_public_key', 'general_setting.ping_interval_enabled', 'channel_affinity_setting.switch_on_success', 'MjNotifyEnabled', 'payment_setting.epay_sign_type', 'passkey.allow_insecure_origin', 'ImageRatio', 'channel_affinity_setting.default_ttl_seconds', 'billing_setting.billing_expr', 'SelfUseModeEnabled', 'WeChatAuthEnabled', 'SMTPInsecureSkipVerify', 'DefaultCollapseSidebar', 'passkey.attachment_preference', 'WeChatAccountQRCodeImageURL'}
+  PASS options: unknown key rejected :: {'success': False, 'message': '不支持的配置项: NotAnOption'}
+  PASS options: negative ratio rejected :: {'success': False, 'message': '模型 gpt-4o 的数值必须为非负数'}
+  PASS options: update ModelRatio :: {'success': True, 'message': '模型价格配置已更新', 'data': {'key': 'ModelRatio', 'value': {'gpt-4o': 2, 'gpt-4o-mini': 0.075, 'gp
+  PASS options: override persists and merges with catalog defaults :: {'gpt-4o': 2, 'gpt-4o-mini': 0.075, 'gpt-3.5-turbo-instruct': 0.75, 'davinci': 10, 'text-curie-001': 1, 'text-babbage-001': 0.25, 'text-moderation-stable': 0.1,
+  PASS pricing: reflects live ModelRatio override (2) :: {'model_name': 'gpt-4o', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 2, 'completion_ratio': 4, 'cache_ratio': 0.5, 'create_cache_ratio': 1.25, 'model_price'
+  PASS pricing: exposes completion/cache/create ratios (upstream fields) :: {'model_name': 'gpt-4o', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 2, 'completion_ratio': 4, 'cache_ratio': 0.5, 'create_cache_ratio': 1.25, 'model_price': 0, 'description': 'OpenAI GPT-4o', 'ta
+  PASS options: relay bills with configured ModelRatio (oracle) :: spent=4472 exp=4472 usage={'prompt_tokens': 2008, 'completion_tokens': 57, 'total_tokens': 2065}
+  PASS options: update ModelPrice :: {'success': True, 'message': '模型价格配置已更新', 'data': {'key': 'ModelPrice', 'value': {'dall-e-3': 0.04, 'imagen-3.0-generate
+  PASS pricing: ModelPrice switches quota_type to fixed price :: {'model_name': 'gpt-4o', 'vendor_id': 1, 'quota_type': 1, 'model_ratio': 2, 'completion_ratio': 4, 'cache_ratio': 0.5, 'create_cache_ratio': 1.25, 'model_price'
+  PASS options: fixed ModelPrice bills 5000 quota per request (oracle) :: spent=5000 exp=5000
+  PASS options: rest_model_ratio succeeds :: {'success': True, 'message': '模型倍率已重置', 'data': {'ModelRatio': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 'gpt-3.5-turbo-ins
+  PASS options: reset restores catalog ratio + ratio billing :: {'model_name': 'gpt-4o', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 1.25, 'completion_ratio': 4, 'cache_ratio': 0.5, 'create_cache_ratio': 1.25, 'model_pri
+  PASS messages: missing key 401 :: 401
+  PASS messages: missing key Anthropic envelope :: {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'missing API key (request id: REDACTED
+  PASS messages: bad key 401 + authentication_error :: {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'invalid API key (request id: REDACTED
+  PASS messages: non-stream 200 :: 200
+  PASS messages: id has msg_ prefix :: REDACTED
+  PASS messages: type=message role=assistant :: {'id': 'REDACTED', 'type': 'message', 'role': 'assistant', 'model': 'claude-sonnet-4-202
+  PASS messages: model echoed :: claude-sonnet-4-20250514
+  PASS messages: content is one text block :: [{'type': 'text', 'text': '[newapi cloudflare] anthropic echo: anthropic oracle probe'}]
+  PASS messages: text echoes prompt (oracle) :: [{'type': 'text', 'text': '[newapi cloudflare] anthropic echo: anthropic oracle probe'}]
+  PASS messages: stop_reason=end_turn stop_sequence=null :: end_turn
+  PASS messages: usage input_tokens/output_tokens are ints > 0 :: {'input_tokens': 6, 'output_tokens': 15}
+  PASS messages: quota delta matches oracle (1x) :: spent=122 exp=122 usage={'input_tokens': 6, 'output_tokens': 15}
+  PASS messages: usage log records anthropic protocol :: n=20
+  PASS messages: model not allowed 403 + permission_error :: {'type': 'error', 'error': {'type': 'permission_error', 'message': 'model not allowed for this token (request id: 20261202114550658034371df4
+  PASS messages: unknown model 400 + not_found_error :: {'type': 'error', 'error': {'type': 'not_found_error', 'message': 'unknown model: no-such-model (request id: 20261202114550734454690df43070d
+  PASS limits: whitespace-padded entry admitted :: st=200 {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211950, 'model': 'gp
+  PASS limits: token view echo is normalized :: ['gpt-4o', 'gpt-4o-mini']
+  PASS limits: usage map agrees with enforcement :: {'gpt-4o': True, 'gpt-4o-mini': True}
+  PASS limits: unlisted model still 403 :: st=403 {'error': {'message': 'model not allowed for this token (request id: REDACTED)', 'type': 
+  PASS limits: blank non-empty config fails closed (403) :: st=403 {'error': {'message': 'model not allowed for this token (request id: REDACTED)', 'type': 
+  PASS limits: empty config unrestricted :: st=200 {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211951, 'model': 'gp
+  PASS messages stream: 200 + text/event-stream :: st=200 ct=text/event-stream; charset=utf-8
+  PASS messages stream: CORS header present :: *
+  PASS messages stream: has event: lines :: events=['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: message_start first :: ['message_start', 'content_block_start', 'content_block_delta']
+  PASS messages stream: has content_block_start :: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: has content_block_delta :: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: has content_block_stop :: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: has message_delta :: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: has message_stop :: ['message_start', 'content_block_start', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: ends with message_stop (no [DONE]) :: ['content_block_stop', 'message_delta', 'message_stop']
+  PASS messages stream: text deltas reassemble prompt (oracle) :: [newapi cloudflare] anthropic echo: anthropic oracle probe
+  PASS messages stream: message_start carries input_tokens :: {'type': 'message_start', 'message': {'id': 'REDACTED', 'type': 'message', 'role': 'assistant', 'model': 'claude-sonnet-4-202505
+  PASS messages stream: message_delta carries output_tokens + stop_reason :: {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 15}}
+  PASS responses: missing key 401 :: 401
+  PASS responses: missing key OpenAI envelope :: {'error': {'message': 'missing API key (request id: REDACTED)', 'type': 'invalid_request_error'}}
+  PASS responses: bad key 401 + authentication_error :: {'error': {'message': 'invalid API key (request id: REDACTED)', 'type': 'authentication_error'}}
+  PASS responses: non-stream 200 :: 200
+  PASS responses: id has resp_ prefix :: REDACTED
+  PASS responses: object=response status=completed :: {'id': 'REDACTED', 'object': 'response', 'created_at': 1796211952, 'status': 'completed
+  PASS responses: model echoed :: gpt-4o
+  PASS responses: output is one message item :: [{'id': 'REDACTED', 'type': 'message', 'status': 'completed', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': '
+  PASS responses: content is output_text block :: [{'type': 'output_text', 'text': '[newapi cloudflare] responses echo: responses oracle probe', 'annotations': []}]
+  PASS responses: output_text echoes prompt (oracle) :: [{'type': 'output_text', 'text': '[newapi cloudflare] responses echo: responses oracle probe', 'annotations': []}]
+  PASS responses: top-level output_text consistent :: [newapi cloudflare] responses echo: responses oracle probe
+  PASS responses: usage input/output/total are ints > 0 :: {'input_tokens': 6, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 15, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 21}
+  PASS responses: usage details cached_tokens/reasoning_tokens present :: {'input_tokens': 6, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 15, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 21}
+  PASS responses: total_tokens == input+output (oracle) :: {'input_tokens': 6, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 15, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 21}
+  PASS responses: quota delta matches oracle (1x) :: spent=83 exp=83 usage={'input_tokens': 6, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 15, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 21}
+  PASS responses: usage log records responses protocol :: n=20
+  PASS responses: model not allowed 403 + permission_error :: {'error': {'message': 'model not allowed for this token (request id: REDACTED)', 'type': 'permission_error', 
+  PASS responses: unknown model 400 + invalid_request_error :: {'error': {'message': 'unknown model: no-such-model (request id: REDACTED)', 'type': 'invalid_request_error',
+  PASS responses stream: 200 + text/event-stream :: st=200 ct=text/event-stream; charset=utf-8
+  PASS responses stream: CORS header present :: *
+  PASS responses stream: has event: lines :: events=['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: response.created first :: ['response.created', 'response.in_progress', 'response.output_item.added']
+  PASS responses stream: has response.in_progress :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.output_item.added :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.content_part.added :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.output_text.delta :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.output_text.done :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.content_part.done :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.output_item.done :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: has response.completed :: ['response.created', 'response.in_progress', 'response.output_item.added', 'response.content_part.added', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.delta', 'response.output_text.done', 'response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: ends with response.completed (no [DONE]) :: ['response.content_part.done', 'response.output_item.done', 'response.completed']
+  PASS responses stream: text deltas reassemble prompt (oracle) :: [newapi cloudflare] responses echo: responses oracle probe
+  PASS responses stream: output_text.done matches reassembled (oracle) :: {'type': 'response.output_text.done', 'item_id': 'REDACTED', 'output_index': 0, 'content_index': 0, 'text': '[newapi cloudflare]
+  PASS responses stream: response.completed carries usage + completed status :: {'input_tokens': 6, 'input_tokens_details': {'cached_tokens': 0}, 'output_tokens': 15, 'output_tokens_details': {'reasoning_tokens': 0}, 'total_tokens': 21}
+  PASS oauth: config exposes githubClientId :: Ov23liyewC84QxEW67z1
+  PASS oauth state: 200 + success :: {'success': True, 'message': '', 'data': 'REDACTED
+  PASS oauth state: data is raw string (frontend contract) :: 'REDACTED
+  PASS oauth state: oracle verifies HMAC signature :: {"purpose": "oauth-state", "nonce": "UQGXbWmAxsJfzIYx1vCYsQ", "aff": "ADMINTEST", "redirect_uri": "https://newapi.stickland.top/oauth/callback", "iat": 1796211952, "exp": 1796212552}
+  PASS oauth state: purpose bound :: {'purpose': 'oauth-state', 'nonce': 'UQGXbWmAxsJfzIYx1vCYsQ', 'aff': 'ADMINTEST', 'redirect_uri': 'https://newapi.stickl
+  PASS oauth state: carries aff + redirect_uri :: {'purpose': 'oauth-state', 'nonce': 'UQGXbWmAxsJfzIYx1vCYsQ', 'aff': 'ADMINTEST', 'redirect_uri': 'https://newapi.stickland.top/oauth/callback', 'iat': 17962119
+  PASS oauth state: nonce unique :: {'purpose': 'oauth-state', 'nonce': 'UQGXbWmAxsJfzIYx1vCYsQ', 'aff': 'ADMINTEST', 'redirect_uri': 'https://newapi.stickl
+  PASS oauth state: nonce makes states unique :: states identical
+  PASS oauth callback: 200 + success :: {'success': True, 'message': '注册并登录成功', 'data': {'id': 9, 'username': 'oauthuser211952', 'created': 1}}
+  PASS oauth callback: created=1 on first login :: {'id': 9, 'username': 'oauthuser211952', 'created': 1}
+  PASS oauth callback: returns new user id :: {'id': 9, 'username': 'oauthuser211952', 'created': 1}
+  PASS oauth callback: session cookie issued :: newapi_session=REDACTED.nAAzk8
+  PASS oauth callback: oracle verifies session :: {"uid": 9, "iat": 1796211953, "exp": 1798803953}
+  PASS oauth user: self accessible with cookie :: {'success': True, 'message': '', 'data': {'id': 9, 'username': 'oauthuser211952', 'display_name': 'oauthuser211952', 'ha
+  PASS oauth user: github_id linked :: 99211952
+  PASS oauth callback: repeat login created=0 :: {'id': 9, 'username': 'oauthuser211952', 'created': 0}
+  PASS oauth callback: repeat login same user id :: {'id': 9, 'username': 'oauthuser211952', 'created': 0}
+  PASS oaff: admin has aff_code :: ADMIN960951
+  PASS oauth aff: inviter aff_count +1 :: before=0 after=1
+  PASS oauth aff: inviter aff_quota +100000 :: before=0 after=100000
+  PASS oauth callback: bad state rejected (400) :: 400 {'success': False, 'message': 'OAuth state 无效或已过期，请重新发起登录'}
+  PASS oauth callback: missing code rejected (400) :: 400 {'success': False, 'message': '缺少授权 code'}
+  PASS oauth state: oracle rejects tampered signature :: tamper accepted
+  PASS email: config exposes verification flags :: {'apiName': 'NewAPI', 'defaultName': 'NewAPI', 'hasApiName': True, 'githubClientId': 'Ov23liyewC84QxEW67z1', 'quotaPerDollar': 500000, 'checkinEnabled': True, 'emailVerificationEnabled': True, 'passwo
+  PASS email: config verification enabled locally :: True
+  PASS email: send code rejects invalid email :: {'success': False, 'message': '请输入有效的邮箱地址'}
+  PASS email: reset rejects invalid email :: {'success': False, 'message': '请输入有效的邮箱地址'}
+  PASS email: send code success :: {'success': True, 'message': '验证码已发送', 'data': {'email': 'verify11953376@example.com', 'expires_in': 600, 'code': '05400
+  PASS email: code is 6 numeric digits :: '054006'
+  PASS email: expires_in default 600 :: 600
+  PASS email: code email echoed :: verify11953376@example.com
+  PASS email: register without code rejected :: {'success': False, 'message': '请输入邮箱验证码'}
+  PASS email: register with wrong code rejected :: {'success': False, 'message': '验证码错误'}
+  PASS email: register with valid code succeeds :: {'success': True, 'message': '注册成功', 'data': {'id': 11, 'username': 'vuser11953376'}}
+  PASS email: verified user can log in :: {'success': True, 'message': '登录成功', 'data': {'id': 11, 'username': 'vuser11953376'}}
+  PASS email: code single-use (reuse rejected) :: {'success': False, 'message': '验证码错误'}
+  PASS email: duplicate email rejected :: {'success': False, 'message': '邮箱已被注册'}
+  PASS email: reset unknown email returns success (anti-enumeration) :: {'success': True, 'message': '如果邮箱已注册，重置链接已发送', 'data': {'expires_in': 600, 'token': ''}}
+  PASS email: reset unknown email leaks no token :: {'expires_in': 600, 'token': ''}
+  PASS email: reset token is 32 hex chars :: 'REDACTED'
+  PASS email: reset with wrong token rejected :: {'success': False, 'message': '重置链接非法或已过期'}
+  PASS email: reset success returns new password :: {'success': True, 'message': '密码重置成功', 'data': 'PMLun6g9kP7R'}
+  PASS email: old password no longer works after reset :: {'success': False, 'message': '用户名或密码错误'}
+  PASS email: new password works after reset :: {'success': True, 'message': '登录成功', 'data': {'id': 11, 'username': 'vuser11953376'}}
+  PASS email: reset token single-use (reuse rejected) :: {'success': False, 'message': '重置链接非法或已过期'}
+  PASS email: expired code rejected :: {'success': False, 'message': '验证码已过期'}
+  PASS email: send code rate-limited (429) :: 429
+  PASS usage: create bounded token ok :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 27, 'name': 'usage-84FB8E', 'status': 1, 'key': 'sk-REDACTED
+  PASS usage: tokenView exposes allow_user_quota_query (new token default on) :: {'id': 27, 'name': 'usage-84FB8E', 'status': 1, 'key': 'sk-REDACTED', 'remain_quota': 4321, 'used_quota': 0, 'unlimited_
+  PASS usage: 200 with code:true ok envelope :: {'code': True, 'message': 'ok', 'data': {'object': 'token_usage', 'name': 'usage-84FB8E', 'total_granted': 4321, 'total_
+  PASS usage: object=token_usage :: token_usage
+  PASS usage: name echoed :: usage-84FB8E
+  PASS usage: total_available == 4321 (oracle) :: 4321
+  PASS usage: total_used == 0 (fresh token, oracle) :: 0
+  PASS usage: total_granted == available+used (oracle) :: 4321
+  PASS usage: unlimited_quota false :: False
+  PASS usage: model_limits map has both models (oracle) :: {'gpt-4o': True, 'gpt-4o-mini': True}
+  PASS usage: model_limits_enabled true (oracle) :: True
+  PASS usage: expires_at 0 for never-expire (oracle) :: 0
+  PASS usage: user_quota present for new token (oracle) :: {'total_available': 50711955, 'total_used': 10267}
+  PASS usage: user_quota values are ints :: {'total_available': 50711955, 'total_used': 10267}
+  PASS usage: CORS header present :: *
+  PASS usage: missing key 401 :: 401 {'success': False, 'message': 'No Authorization header'}
+  PASS usage: bad key 401 :: 401
+  PASS usage: wrong auth scheme 401 :: 401
+  PASS usage: malformed (two spaces) 401 :: 401
+  PASS usage: user_quota omitted when token opted out (oracle) :: dict_keys(['object', 'name', 'total_granted', 'total_used', 'total_available', 'unlimited_quota', 'model_limits', 'model_limits_enabled', 'expires_at'])
+  PASS usage: unlimited token total_available -1 (oracle) :: -1
+  PASS usage: unlimited token unlimited_quota true :: True
+  PASS usage: unlimited token empty model_limits map :: {}
+  PASS usage: unlimited token model_limits_enabled false :: False
+  PASS usage: PUT allow_user_quota_query ok :: {'success': True, 'message': '已更新', 'data': {}}
+  PASS usage: user_quota appears after opt-in toggle (oracle) :: dict_keys(['object', 'name', 'total_granted', 'total_used', 'total_available', 'unlimited_quota', 'model_limits', 'model_limits_enabled', 'expires_at', 'user_quota'])
+  PASS usage: disabled token 401 (oracle) :: 401
+  PASS usage: expired token still readable (read-only, oracle) :: 200
+  PASS usage: expired token expires_at surfaced (oracle) :: 1
+  PASS logaudit: admin list requires auth (401) :: 401
+  PASS logaudit: normal user cannot list all logs (403) :: 403 {'success': False, 'message': '需要权限: log:read'}
+  PASS logaudit: normal user cannot read global stat (403) :: 403
+  PASS logaudit: normal user cannot clean logs (403) :: 403
+  PASS logaudit: self range >365d refused (upstream limitLogTimeRange) :: {'success': False, 'message': '时间范围不能超过 365 天'}
+  PASS logaudit: dedicated channel for the audit consume call :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 7, 'name': 'bt-logch-6ea5f2', 'type': 1, 'status': 1, 'key': 'sk…ch', 'is_multi_key': False, 'multi_key_si
+  PASS logaudit: consume call for audit log ok :: {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796
+  PASS logaudit: audit consume call attributed to a live channel :: audit_chan=7 fixture=7
+  PASS logaudit: admin list 200 with page/total/items :: {'page': 1, 'page_size': 20, 'total': 47}
+  PASS logaudit: list rows carry username (join) and channel (upstream field) :: [{'id': 54, 'user_id': 1, 'token_id': 31, 'token_name': 'log-audit-6ea5f2', 'model_name': 'gpt-4o-mini', 'type': 2, 'content': '模型: gpt-4o-mini | 渠道: bt-logch-6ea5f2#7 | 分组: default(x1)', 'quota': 3, 
+  PASS logaudit: list ordered by id desc :: [54, 53, 52, 51, 50]
+  PASS logaudit: token_name filter :: 1
+  PASS logaudit: model_name exact filter :: 34
+  PASS logaudit: % value becomes a LIKE pattern (upstream) :: 43
+  PASS logaudit: username filter (subquery) :: 45
+  PASS logaudit: group filter :: 47
+  PASS logaudit: type filter keeps consume log :: 1
+  PASS logaudit: type filter excludes wrong type :: 0
+  PASS logaudit: channel filter returns only that channel :: ch=7 total=1 channels=[7]
+  PASS logaudit: future start_timestamp -> empty page :: 0
+  PASS logaudit: page_size capped at 100 :: 100
+  PASS logaudit: page 2 offset returns one row :: {'page': 2, 'page_size': 1, 'total': 47}
+  PASS logaudit: global stat quota == oracle sum :: stat=3 oracle=3
+  PASS logaudit: global stat shape :: {'quota': 3, 'rpm': 1, 'tpm': 19}
+  PASS logaudit: global stat username filter :: {'quota': 10270, 'rpm': 45, 'tpm': 2898}
+  PASS logaudit: token logs 200 with upstream envelope :: {'success': True, 'message': '', 'data': [{'id': 54, 'user_id': 1, 'token_id': 31, 'token_name': 'log-audit-6ea5f2', 'mo
+  PASS logaudit: token logs scoped to that token :: n=1
+  PASS logaudit: token logs expose channel field :: [{'id': 54, 'user_id': 1, 'token_id': 31, 'token_name': 'log-audit-6ea5f2', 'model_name': 'gpt-4o-mini', 'type': 2, 'con
+  PASS logaudit: token logs missing key 401 :: 401
+  PASS logaudit: token logs bad key 401 :: 401
+  PASS logaudit: token logs wrong scheme 401 :: 401
+  PASS logaudit: disabled token logs 401 (TokenAuthReadOnly) :: 401
+  PASS logexport: /config advertises export flags :: {'logExportEnabled': True, 'logExportMaxRangeDays': 365}
+  PASS logexport: /api/status advertises export flags :: {'log_export_enabled': True, 'log_max_range_days': 365}
+  PASS reqid: token for correlation probe created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 32, 'name': 'log-rid-1a4d8f', 'status': 1, 'key': 'sk-58beb5cbd33d
+  PASS reqid: relay response carries 39-char X-Oneapi-Request-Id :: 200 rid='REDACTED'
+  PASS reqid: /api/status response carries an id :: 'REDACTED'
+  PASS reqid: ids differ per request :: REDACTED vs REDACTED
+  PASS reqid: 401 error response carries an id :: 401 'REDACTED'
+  PASS reqid: 401 body repeats the header id (openai envelope) :: 401 header='REDACTED' body='REDACTED' msg='missing API key (request id: REDACTED)'
+  PASS reqid: 401 body id is a well-formed correlation id :: 'REDACTED'
+  PASS reqid: unknown-model 400 body carries the id :: 400 {'error': {'message': 'unknown model: no-such-model-1a4d8f (request id: REDACTED)', 'type': 'invalid_request_error', 'request_id': 'REDACTED'}}
+  PASS reqid: anthropic 401 body carries the id :: 401 {'type': 'error', 'error': {'type': 'authentication_error', 'message': 'missing API key (request id: REDACTED)', 'request_id': 'REDACTED'}}
+  PASS reqid: gemini 401 body carries the id :: 401 {'error': {'code': 401, 'message': 'missing API key (request id: REDACTED)', 'status': 'UNAUTHENTICATED', 'request_id': 'REDACTED'}}
+  PASS reqid: client-supplied id is ignored :: 'REDACTED'
+  PASS reqid: admin log lookup by request_id -> exactly one row :: total=1 rows=['REDACTED']
+  PASS reqid: correlated row carries token/model/channel :: [{'id': 55, 'user_id': 1, 'token_id': 32, 'token_name': 'log-rid-1a4d8f', 'model_name': 'gpt-4o-mini', 'type': 2, 'content': '模型: gpt-4o-mini | 渠道: direct | 分组: default(x1)', 'quot
+  PASS reqid: self log view also filters by request_id :: [{'id': 55, 'user_id': 1, 'token_id': 32, 'token_name': 'log-rid-1a4d8f', 'model_name': 'gpt-4o-mini', 'type': 2, 'content': '模型: gpt-4o-min
+  PASS reqid: global stat filters by request_id :: {'quota': 4, 'rpm': 1, 'tpm': 23}
+  PASS reqid: unknown id -> empty result :: 0
+  PASS logexport: self export content-type is NDJSON :: 200 'application/x-ndjson; charset=utf-8'
+  PASS logexport: self export is a download (content-disposition) :: 'attachment; filename="logs-self-20261202114603.ndjson"'
+  PASS logexport: self export ends with an envelope carrying the count :: {'success': True, 'message': '', 'data': {'count': 1, 'truncated': False}}
+  PASS logexport: self export rows match the filter :: [{'id': 55, 'user_id': 1, 'username': 'admin', 'token_id': 32, 'token_name': 'log-rid-1a4d8f', 'model_name': 'gpt-4o-mini', 'type': 2, 'content': '模型: gpt-4o-mi
+  PASS logexport: admin export NDJSON + trailer count matches rows :: {'success': True, 'message': '', 'data': {'count': 1, 'truncated': False}}
+  PASS logexport: admin export rows are newest-first :: [55]
+  PASS logexport: admin export rows expose username + request_id :: [{'id': 55, 'user_id': 1, 'username': 'admin', 'token_id': 32, 'token_name': 'log-rid-1a4d8f', 'model_name': 'gpt-4o-mini', 'type': 2, 'content': '模型: gpt-4o-mi
+  PASS logexport: lock is released after a completed export :: 200
+  PASS logexport: range beyond LOG_MAX_RANGE_DAYS refused :: {'success': False, 'message': '时间范围不能超过 365 天'}
+  PASS logexport: self range beyond LOG_MAX_RANGE_DAYS refused :: {'success': False, 'message': '时间范围不能超过 365 天'}
+  PASS logexport: self export requires a session (401) :: 401
+  PASS logexport: admin export requires a session (401) :: 401
+  PASS logexport: disposable user registered :: {'success': True, 'message': '注册成功', 'data': {'id': 12, 'username': 'btlex798992'}}
+  PASS logexport: disposable user produced a log :: 200
+  PASS logexport: self export only returns the caller rows :: rows=2 users=[12]
+  PASS logexport: foreign username filter cannot widen a self export :: rows=0
+  PASS logexport: normal user cannot use the admin export (403) :: 403
+  PASS logaudit: cleanup preview 200 with target+count :: {'target_timestamp': 1796125565, 'retention_days': 1, 'count': 0}
+  PASS logaudit: preview target = now - 1 day (oracle) :: target=1796125565
+  PASS logaudit: preview rejects retention_days=0 :: {'success': False, 'message': '保留天数必须为正整数'}
+  PASS logaudit: preview requires a target :: {'success': False, 'message': '缺少 target_timestamp 或 retention_days'}
+  PASS logaudit: preview rejects future target :: {'success': False, 'message': 'target_timestamp 不能晚于当前时间'}
+  PASS logaudit: cleanup rejects negative retention :: {'success': False, 'message': '保留天数必须为正整数'}
+  PASS logaudit: cleanup deletes old rows :: {'target_timestamp': 1796211965, 'deleted': 49, 'remaining': 0, 'batches': 1, 'done': True}
+  PASS logaudit: cleanup is idempotent / converges to 0 :: {'target_timestamp': 1796211966, 'deleted': 0, 'remaining': 0, 'batches': 1, 'done': True}
+  PASS logaudit: admin list empty after cleanup :: 0
+  PASS logaudit: cleanup recorded in admin audit :: ['add_quota', 'channel_create', 'channel_delete', 'create', 'group_ratio.update', 'log_cleanup', 'model_ratio.reset', 'model_ratio.update', 'token.create', 'tok
+  PASS quota reserve: disposable user registered :: {'success': True, 'message': '注册成功', 'data': {'id': 13, 'username': 'btpcd5bd37'}}
+  PASS quota reserve: admin sets wallet to zero :: {'success': True, 'message': '额度调整成功', 'data': {'id': 13, 'quota': 0}}
+  PASS quota reserve: unlimited token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 35, 'name': 'bt-reserve-unlimited', 'status': 1, 'key': 'sk-a7d0a1
+  PASS quota reserve: zero wallet + unlimited token -> 429 user quota :: 429 {'error': {'message': 'insufficient user quota (request id: REDACTED)', 'type': 'insufficient_quota', 'reques
+  PASS quota reserve: rejected request leaves token used_quota at 0 (rollback) :: {'id': 35, 'name': 'bt-reserve-unlimited', 'status': 1, 'key': 'sk-a7d0a14…a90d', 'remain_quota': -1, 'used_quota': 0, 'unlimited_quota': True, 'model_limits': 
+  PASS quota reserve: rejected request leaves wallet at 0 :: {'success': True, 'message': '', 'data': {'id': 13, 'username': 'btpcd5bd37', 'display_name': 'btpcd5bd37', 'has_password': True, 'role': 1,
+  PASS quota reserve: wallet funded :: {'success': True, 'message': '额度调整成功', 'data': {'id': 13, 'quota': 1000000}}
+  PASS quota reserve: bounded token below reservation -> 429 :: 429 {'error': {'message': 'insufficient quota (request id: REDACTED)', 'type': 'insufficient_quota', 'request_id'
+  PASS quota reserve: rejected request does not debit the bounded token :: {'id': 36, 'name': 'bt-reserve-bounded', 'status': 1, 'key': 'sk-295d713…7a3b', 'remain_quota': 5, 'used_quota': 0, 'unlimited_quota': False, 'model_limits': []
+  PASS quota reserve: /v1/messages rejects below reservation :: 429 {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': 'insufficient quota (request id: REDACTED)
+  PASS quota reserve: /v1/responses rejects below reservation :: 429 {'error': {'message': 'insufficient quota (request id: REDACTED)', 'type': 'insufficient_quota', 'request_id'
+  PASS quota reserve: exact-settlement request succeeds :: 200 {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211968, 'model': 'gpt-4o', 'choices': [{
+  PASS quota reserve: local usage matches oracle :: usage={'prompt_tokens': 33, 'completion_tokens': 32, 'total_tokens': 65} exp=(33,32)
+  PASS quota reserve: refund leaves exactly reserve-1 quota :: row={'id': 37, 'name': 'bt-reserve-exact-a39d', 'status': 1, 'key': 'sk-7226ae8…56b0', 'remain_quota': 49, 'used_quota': 201, 'unlimited_quota': False, 'model_limits': [], 'group': '', 'allow_ips': [], 'expired_time': -1, 'allow_user_quota_query': True, 'created_at': 1796211967, 'accessed_time': 1796211968, 'model_limits_enabled': False, 'cross_group_retry': False} reserve=50
+  PASS quota reserve: token used_quota equals actual cost :: row={'id': 37, 'name': 'bt-reserve-exact-a39d', 'status': 1, 'key': 'sk-7226ae8…56b0', 'remain_quota': 49, 'used_quota': 201, 'unlimited_quota': False, 'model_limits': [], 'group': '', 'allow_ips': [], 'expired_time': -1, 'allow_user_quota_query': True, 'created_at': 1796211967, 'accessed_time': 1796211968, 'model_limits_enabled': False, 'cross_group_retry': False} actual=201
+  PASS quota reserve: wallet debited exactly the actual cost :: spent=201 exp=201
+  PASS quota reserve: consumption log records actual cost :: {'id': 61, 'user_id': 13, 'token_id': 37, 'token_name': 'bt-reserve-exact-a39d', 'model_name': 'gpt-4o', 'type': 2, 'content': '模型: gpt-4o | 渠道: direct | 分组: default(x1)', 'quota': 201, 'prompt_tokens
+  PASS quota reserve: follow-up request rejected before overdraft :: 429 {'error': {'message': 'insufficient quota (request id: REDACTED)', 'type': 'insufficient_quota', 'request_id'
+  PASS quota reserve: rejected follow-up leaves balance non-negative :: {'id': 37, 'name': 'bt-reserve-exact-a39d', 'status': 1, 'key': 'sk-7226ae8…56b0', 'remain_quota': 49, 'used_quota': 201, 'unlimited_quota': False, 'model_limit
+  PASS quota reserve: rejected follow-up is not billed :: {'success': True, 'message': '', 'data': {'id': 13, 'username': 'btpcd5bd37', 'display_name': 'btpcd5bd37', 'has_password': True, 'role': 1,
+  PASS quota reserve: upstream network failure returns 502 :: 502 {'error': {'message': 'upstream error: Network connection lost. (request id: REDACTED)', 'type': 'api_error',
+  PASS quota reserve: upstream failure releases the token hold :: {'id': 37, 'name': 'bt-reserve-exact-a39d', 'status': 1, 'key': 'sk-7226ae8…56b0', 'remain_quota': 49, 'used_quota': 201, 'unlimited_quota': False, 'model_limits': [], 'group': '',
+  PASS quota reserve: upstream failure does not debit the wallet :: {'success': True, 'message': '', 'data': {'id': 13, 'username': 'btpcd5bd37', 'display_name': 'btpcd5bd37', 'has_password': True, 'role': 1,
+  PASS mrl: anonymous GET rejected :: {'success': False, 'message': 'unauthorized'}
+  PASS mrl: non-admin GET rejected :: 403 {'success': False, 'message': '需要权限: option:read'}
+  PASS mrl: config endpoint returns effective values + defaults :: {'enabled': False, 'duration_minutes': 1, 'total_count': 0, 'success_count': 1000, 'group': {}, 'defaults': {'enabled': False, 'duration_minutes': 1, 'total_count': 0, 'success_cou
+  PASS mrl: /api/option/ exposes all five upstream keys :: ['About', 'AudioCompletionRatio', 'AudioRatio', 'AutoGroups', 'AutomaticDisableChannelEnabled', 'AutomaticDisableKeyEnabled', 'AutomaticDisableKeywords', 'AutomaticDisableStatusCodes', 'AutomaticEnabl
+  PASS mrl: option values are strings (upstream encoding) :: {'About': '', 'AudioCompletionRatio': '{}', 'AudioRatio': '{}', 'AutoGroups': '[]', 'AutomaticDisableChannelEnabled': 'false', 'AutomaticDisableKeyEnabled': 'fa
+  PASS mrl: rejects invalid REDACTED=0 :: {'success': False, 'message': '请求限流窗口必须是 1-1440 分钟的整数'}
+  PASS mrl: rejects invalid REDACTED=1.5 :: {'success': False, 'message': '请求限流窗口必须是 1-1440 分钟的整数'}
+  PASS mrl: rejects invalid ModelRequestRateLimitCount=-1 :: {'success': False, 'message': '请求数限制必须是 0-1000000000 的整数'}
+  PASS mrl: rejects invalid REDACTED=abc :: {'success': False, 'message': '成功数限制必须是 0-1000000000 的整数'}
+  PASS mrl: rejects invalid ModelRequestRateLimitEnabled=maybe :: {'success': False, 'message': '请求限流开关必须是 true 或 false'}
+  PASS mrl: rejects invalid ModelRequestRateLimitGroup={'vip': [1]} :: {'success': False, 'message': '分组 vip 的限流配置必须是 [请求数, 成功数]'}
+  PASS mrl: rejects invalid ModelRequestRateLimitGroup={'vip': [1, 0]} :: {'success': False, 'message': '分组 vip 的成功数必须是 1-1000000000 的整数'}
+  PASS mrl: disposable groups registered :: {'success': True, 'message': '分组倍率已更新', 'data': {'group_ratio': {'default': 1, 'vip': 1, 'svip': 1, 'mrl22s': 1, 'mrl22t
+  PASS mrl: enable persists :: {'success': True, 'message': '请求限流配置已更新', 'data': {'key': 'ModelRequestRateLimitEnabled', 'value': 'true'}}
+  PASS mrl: duration persists :: {'success': True, 'message': '请求限流配置已更新', 'data': {'key': 'REDACTED', 'value': '1'}}
+  PASS mrl: global count persists :: {'success': True, 'message': '请求限流配置已更新', 'data': {'key': 'ModelRequestRateLimitCount', 'value': '100000'}}
+  PASS mrl: global success persists :: {'success': True, 'message': '请求限流配置已更新', 'data': {'key': 'REDACTED', 'value': '100000'}}
+  PASS mrl: group overrides persist :: {'success': True, 'message': '请求限流配置已更新', 'data': {'key': 'ModelRequestRateLimitGroup', 'value': '{"mrl22s":[9,2],"mrl22
+  PASS mrl: effective config round-trips :: {'enabled': True, 'duration_minutes': 1, 'total_count': 100000, 'success_count': 100000, 'group': {'mrl22s': [9, 2], 'mrl22t': [2, 9], 'mrl22f': [5, 1], 'mrl22u': [2, 1], 'mrl22p': [2, 1]}, 'defaults'
+  PASS mrl: scoped group allows first two successes :: 200/200
+  PASS mrl: third success is blocked with 429 + rate_limit_error :: 429 {'error': {'message': '请求速率限制：每 1 分钟最多 2 次成功请求 (request id: REDACTED)', 'type': 'rate_limit_error', 'code': '
+  PASS mrl: 429 carries Retry-After + reason=success :: {'content-length': '245', 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store', 'retry-after': '60
+  PASS mrl: total limit blocks the third attempt :: 200/200/429 {'error': {'message': '请求速率限制：每 1 分钟最多 2 次请求 (request id: REDACTED)', 'type': 'rate_limit
+  PASS mrl: total 429 reason=total :: {'content-length': '239', 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store', 'retry-after': '60
+  PASS mrl: zero-wallet attempt fails on quota, not rate limit :: 429 {'error': {'message': 'insufficient user quota (request id: REDACTED)', 'type': 'insufficient_quota', 'reques
+  PASS mrl: quota failure releases the success reservation :: 200 {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211974, 'model': 'gpt-4o-mini', 'choices
+  PASS mrl: the released slot is still a real success limit :: 429 {'error': {'message': '请求速率限制：每 1 分钟最多 1 次成功请求 (request id: REDACTED)', 'type': 'rate_lim
+  PASS mrl: unknown model returns 400 (but consumes a total attempt) :: 400 {'error': {'message': 'unknown model: model-does-not-exist (request id: REDACTED)', 'type
+  PASS mrl: validation failure does not consume the success slot :: 200 {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211974, 'model': 'gpt-4o-mini', 'choices
+  PASS mrl: total still counts the rejected attempt :: 429 {'error': {'message': '请求速率限制：每 1 分钟最多 2 次请求 (request id: REDACTED)', 'type': 'rate_limit
+  PASS mrl: /v1/messages success then 429 with Anthropic envelope :: 200/429 {'type': 'error', 'error': {'type': 'rate_limit_error', 'message': '请求速率限制：每 1 分钟最多 1 次成功请求 (request id: REDACTED
+  PASS mrl: /v1/responses shares the same subject bucket :: 429 {'error': {'message': '请求速率限制：每 1 分钟最多 1 次成功请求 (request id: REDACTED)', 'type': 'rate_limit_error', 'code': '
+  PASS mrl: exhausted group does not throttle the default group :: 200 {'id': 'REDACTED', 'object': 'chat.completion', 'created': 1796211975, 'model': 'gpt-4o-mini', 'choices
+  PASS mrl: global Count applies when no group override exists :: 200/200/429 {'error': {'message': '请求速率限制：每 1 分钟最多 2 次请求 (request id: REDACTED)', 'type': 'rate_limit
+  PASS pxr: probe channel and group token created :: ch=15 tok=(200, {'success': True, 'message': '令牌创建成功', 'data': {'id': 45, 'name': 'btpxrgrp097f06', 'status': 1, 'key': 'sk-REDACTED', 'remain_quota': -1, 'used_quota': 0
+  PASS pxr: previous_response_id reaches a same-wire Responses channel :: 200 ch=15 want=15 msg=resp_pxr_1
+  PASS pxr: Responses object echoes previous_response_id :: resp_pxr_1
+  PASS pxr: chained request is billed once (consume log written) :: 0 -> 1
+  PASS pxr: stateless cross-wire conversion rejects previous_response_id (400) :: 400 {"error": {"code": 400, "message": "previous_response_id cannot be relayed on the stateless Gemini wire (request id: REDACTED)", "status": "INVALID_ARGUMENT", "request_i
+  PASS pxr: the same cross-wire call without the reference reaches the channel :: 200 {"candidates": [{"content": {"role": "model", "parts": [{"text": "x"}]}, "finishReason": "STOP", "index": 0}], "usageMetadata": {"promptTokenCount": 5, "candida
+  PASS pxr: rejected stateful conversion writes no consume log :: 1 -> 2
+  PASS pxr: HTTP-200 soft error on chat is relayed and never charged :: 200 {"error": {"message": "previous_response_id not found", "type": "invalid_request_error"}}
+  PASS pxr: soft error exposes the envelope status header :: 200
+  PASS pxr: soft error writes no consume log :: 2 -> 2
+  PASS pxr: soft error is rendered in the client protocol envelope :: 200 {"type": "error", "error": {"type": "api_error", "message": "previous_response_id not found"}}
+  PASS pxr: converted soft error writes no consume log :: 2 -> 2
+  PASS pxr: unpriced model admitted when its channel names it (no offline echo) :: 200 {"id": "REDACTED", "type": "message", "role": "assistant", "model": "claude-unpriced-bt", "content": [{"type": "text", "text": "None"}], "stop_reason": "end_turn", "sto
+  PASS pxr: unpriced model request is billed :: 2 -> 3
+  PASS gemini-stream: fragmented functionCall args reach chat as one call :: [(0, 'pxr_tool', '{"city":"Paris","unit":"c","days":3}')]
+  PASS gemini-stream: converted stream ends with tool_calls finish :: REDACTED","object":"chat.completion.chunk","created":1796211984,"model":"gemini-sse-args","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}', '[DONE]']
+  PASS channel-health: plaintext key still masked after probe :: bt-hea…good
+  PASS channel-health: disabled channel can still be tested :: 2
+  PASS channel-health: bad key fails with the upstream 401 message :: {"ok": false, "http_status": 401, "response_time_ms": 2, "message": "HTTP 401: Incorrect API key provided: sk-***", "local_error": false, "endpoint": "openai", "model": "gpt-4o-mini", "channel": {"id"
+  PASS channel-health: failed probe keeps status when auto-disable is off :: 2
+  PASS channel-health: ?disable=1 moves a 401 channel to auto-disabled (3) :: {"ok": false, "http_status": 401, "response_time_ms": 2, "message": "HTTP 401: Incorrect API key provided: sk-***", "local_error": false, "endpoint": "openai", "model": "gpt-4o-mini", "channel": {"id"
+  PASS channel-health: ?enable=1 restores an auto-disabled channel :: {"ok": true, "http_status": 200, "response_time_ms": 2, "message": "", "local_error": false, "endpoint": "openai", "model": "gpt-4o-mini", "channel": {"id": 17, "name": "bt-health-auto-097f06", "type"
+  PASS channel-health: HTTP 200 + error envelope is a failure :: {"ok": false, "http_status": 200, "response_time_ms": 2, "message": "You exceeded your current quota, please check your plan", "local_error": false, "endpoint": "openai", "model": "gpt-4o-mini", "chan
+  PASS channel-health: type=14 channel probes /v1/messages (x-api-key) :: {"ok": true, "http_status": 200, "response_time_ms": 2, "message": "", "local_error": false, "endpoint": "anthropic", "model": "claude-sonnet-4-20250514", "channel": {"id": 11, "name": "bt-health-anth
+  PASS channel-health: ?endpoint=responses probes /v1/responses :: {"ok": true, "http_status": 200, "response_time_ms": 43, "message": "", "local_error": false, "endpoint": "responses", "model": "gpt-4o-mini", "channel": {"id":
+  PASS channel-health: ?model= overrides and persists the probe model :: {"ok": true, "http_status": 200, "response_time_ms": 3, "message": "", "local_error": false, "endpoint": "openai", "model": "override-model", "channel": {"id": 
+  PASS channel-health: unsupported endpoint is rejected locally :: {"ok": false, "local_error": true, "http_status": 0, "response_time_ms": 0, "message": "不支持的 endpoint，仅支持 openai/anthropic/responses/gemini", "endpoint": "", "m
+  PASS channel-health: channel without models fails with a clear message :: 渠道未配置模型：请先填写 models，或在测试时用 ?model= 指定
+  PASS channel-health: channel without base_url fails locally :: 渠道未配置 base_url，无法测试或查询余额
+  PASS channel-health: unknown channel id is 404 :: 404
+  PASS channel-health: non-admin forbidden (403) :: 403
+  PASS channel-health: batch test summary counts :: {'tested': 5, 'succeeded': 2, 'failed': 3, 'disabled': 0, 'enabled': 0, 'truncated': False, 'limit': 10, 'results': [{'id': 9, 'name': 'bt-health-good-097f06', 'ok': True, 'http_status': 200, 'respons
+  PASS channel-health: batch excludes channel without base_url :: [9, 10, 11, 12, 14]
+  PASS channel-health: batch marks the bad key as failed :: [{'id': 9, 'name': 'bt-health-good-097f06', 'ok': True, 'http_status': 200, 'response_time_ms': 13, 'message': '', 'local_error': False, 'endpoint': 'openai', 'model': 'gpt-4o-mini', 'status': 2, 'sta
+  PASS channel-health: malformed ids rejected :: {'success': False, 'message': 'ids 必须是逗号分隔的渠道 id'}
+  PASS channel-health: batch fan-out is bounded (max 10) :: {'success': False, 'message': '单次最多测试 10 个渠道，请分批请求'}
+  PASS channel-health: balance = hard_limit - usage/100 (42.5) :: {"ok": true, "balance": 42.5, "error": "", "channel": {"id": 9, "name": "bt-health-good-097f06", "type": 1, "status": 2, "key": "bt-hea…good", "is_multi_key": false, "multi_key_size": 1, "multi_key_mo
+  PASS channel-health: balance persisted on the channel :: {"id": 9, "name": "bt-health-good-097f06", "type": 1, "status": 2, "key": "bt-hea…good", "is_multi_key": false, "multi_key_size": 1, "multi_key_mode": "random", "multi_key_enabled": 1, "multi_key_stat
+  PASS channel-health: balance failure records the HTTP error :: {"ok": false, "balance": 0, "error": "订阅接口 HTTP 401", "channel": {"id": 10, "name": "bt-health-badkey-097f06", "type": 1, "status": 2, "key": "sk-wro…-key", "is_multi_key": false, "multi_key_size": 1,
+  PASS channel-health: balance_error persisted for the console :: 订阅接口 HTTP 401
+  PASS channel-health: non-OpenAI channel rejects balance query :: 该渠道类型不支持余额查询（仅 OpenAI 兼容渠道 type=1）
+  PASS channel-health: batch balance refreshes and reports failures :: {'updated': 3, 'succeeded': 1, 'failed': 2, 'truncated': False, 'limit': 5, 'results': [{'id': 9, 'name': 'bt-health-good-097f06', 'ok': True, 'balance': 42.5, 'error': ''}, {'id': 10, 'name': 'bt-hea
+  PASS channel-health: balance endpoint admin-only (403) :: 403
+  PASS channel-health: probe and balance are audited :: ['channel_balance_batch', 'channel_balance_batch', 'channel_balance_batch', 'channel_balance_batch', 'channel_balance', 'channel_balance', 'channel_balance', 'channel_balance']
+  PASS embeddings: pricing catalogue exposes ratio + embedding tag :: {'model_name': 'text-embedding-3-small', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 0.01, 'completion_ratio': 1, 'cache_ratio': 1, 'create_cache_ratio': 1.25, 'model_price': 0, 'description': 'Op
+  PASS embeddings: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 47, 'name': 'emb-backtest-431771', 'status': 1, 'key': 'sk-8b4570f
+  PASS embeddings: /v1/models lists embedding models :: ['gemini-embedding-001', 'text-embedding-004', 'text-embedding-3-large', 'text-embedding-3-small', 'text-embedding-ada-002', 'text-embedding-v1']
+  PASS embeddings: missing API key -> 401 :: 401
+  PASS embeddings: unknown model -> 400 invalid_request_error :: {'error': {'message': 'unknown model: no-such-embedding-model', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects empty string (400) :: 400 {'error': {'message': 'input 不能为空字符串', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects empty array (400) :: 400 {'error': {'message': 'input 不能为空数组', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects mixed array (400) :: 400 {'error': {'message': 'input 必须是字符串、字符串数组、token 数组或 token 数组的数组', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects negative token id (400) :: 400 {'error': {'message': 'input token id 必须是 0..2^31-1 的整数', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects dimensions 0 (400) :: 400 {'error': {'message': 'dimensions 必须是 1..3072 的整数', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects bool dimensions (400) :: 400 {'error': {'message': 'dimensions 必须是 1..3072 的整数', 'type': 'invalid_request_error'}}
+  PASS embeddings: rejects bad encoding (400) :: 400 {'error': {'message': 'encoding_format 仅支持 float 或 base64', 'type': 'invalid_request_error'}}
+  PASS embeddings: ModelRatio override accepted :: {'success': True, 'message': '模型价格配置已更新', 'data': {'key': 'ModelRatio', 'value': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 
+  PASS embeddings: offline echo returns OpenAI list envelope :: {'object': 'list', 'data': [{'object': 'embedding', 'index': 0, 'embedding': [0.037149, 0.028385, 0.039836, 0.012298, 0.017888, 0.032826, -0.012026, -0.001664, -0.011692, 0.007424, -0.00629, 0.020738,
+  PASS embeddings: default vector length is model dimension :: 1536
+  PASS embeddings: offline usage is prompt-only and >= 1 :: {'prompt_tokens': 3, 'total_tokens': 3}
+  PASS embeddings: channel/group observability headers :: direct
+  PASS embeddings: prompt-only billing matches oracle :: spent=30 exp=30
+  PASS embeddings: consume log has prompt tokens, zero completion quota :: {"id": 85, "user_id": 1, "token_id": 47, "token_name": "emb-backtest-431771", "model_name": "text-embedding-3-small", "type": 2, "content": "模型: text-embedding-3-small | 渠道: direct | 分组: default(x1) |
+  PASS embeddings: string batch returns one vector per input in order :: {'object': 'list', 'data': [{'object': 'embedding', 'index': 0, 'embedding': [-0.004384, -0.008851, 0.0207, -0.032492, -0.020172, -0.020803, 0.03494, 0.031267, 
+  PASS embeddings: token-array input bills its length :: {'prompt_tokens': 5, 'total_tokens': 5}
+  PASS embeddings: dimensions reduces vector size :: 8
+  PASS embeddings: base64 encoding is float32 (4 bytes/dim) :: 32
+  PASS embeddings: ada-002 uses its 1536 default dimension :: 200
+  PASS embeddings: dimensions rejected for non-v3 models (offline) :: {'error': {'message': '模型 text-embedding-ada-002 不支持 dimensions 参数（仅 text-embedding-3-* 支持）', 'type': 'invalid_request_error'}}
+  PASS embeddings: channel without base_url falls back to offline echo as direct :: 200 direct
+  PASS embeddings: offline echo log records channel_id=0 :: 0
+  PASS embeddings: token model whitelist enforced (403) :: 403 {'error': {'message': 'model not allowed for this token', 'type': 'permission_error'}}
+  PASS embeddings: insufficient token quota -> 429 and no wallet charge :: 429 spent=0
+  PASS embeddings: mock upstream channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 19, 'name': 'bt-emb-431771', 'type': 1, 'status': 1, 'key': 'bt-em
+  PASS embeddings: upstream request routes to selected channel :: 200 bt-emb-431771#19
+  PASS embeddings: upstream vectors pass through byte-for-byte :: {'object': 'list', 'data': [{'object': 'embedding', 'index': 0, 'embedding': [0.0, 0.5, -0.25]}, {'object': 'embedding', 'index': 1, 'embedding': [1.0, 0.5, -0.25]}], 'model': 'text-embedding-3-small'
+  PASS embeddings: upstream usage.prompt_tokens drives billing (7*10=70) :: spent=70
+  PASS embeddings: consume log records upstream channel id :: {"id": 92, "user_id": 1, "token_id": 47, "token_name": "emb-backtest-431771", "model_name": "text-embedding-3-small", "type": 2, "content": "模型: text-embedding-3-small | 渠道: bt-emb-431771#19 | 分组: def
+  PASS embeddings: channel model_mapping saved :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 19, 'name': 'bt-emb-431771', 'type': 1, 'status': 1, 'key': 'bt-em
+  PASS embeddings: model_mapping rewrites upstream model :: {'object': 'list', 'data': [{'object': 'embedding', 'index': 0, 'embedding': [0.0, 0.5, -0.25]}], 'model': 'emb-mapped', 'usage': {'prompt_tokens': 7, 'total_to
+  PASS embeddings: missing upstream usage falls back to estimate (3*10=30) :: spent=30
+  PASS embeddings: upstream error status/body relayed :: 400 {'error': {'message': 'upstream rejected embedding', 'type': 'invalid_request_error'}}
+  PASS embeddings: upstream error releases the quota reservation :: spent=0
+  PASS embeddings: no consume log for a failed upstream request :: before=14 after=14
+  PASS embeddings: ModelRatio reset after backtest :: {'success': True, 'message': '模型倍率已重置', 'data': {'ModelRatio': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 'gpt-3.5-turbo-ins
+  PASS embeddings: pricing restored to 0.01 :: {'model_name': 'text-embedding-3-small', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 0.01, 'completion_ratio': 1, 'c
+  PASS moderations: pricing catalogue exposes ratio + moderation tag :: {'model_name': 'text-moderation-stable', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 0.1, 'completion_ratio': 1, 'cache_ratio': 1, 'create_cache_ratio': 1.25, 'model_price': 0, 'description': 'Ope
+  PASS moderations: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 50, 'name': 'mod-backtest-ce73b2', 'status': 1, 'key': 'sk-d30436a
+  PASS moderations: /v1/models lists moderation models :: ['omni-moderation-2024-09-26', 'omni-moderation-latest', 'text-moderation-latest', 'text-moderation-stable']
+  PASS moderations: missing API key -> 401 :: 401
+  PASS moderations: unknown model -> 400 invalid_request_error :: {'error': {'message': 'unknown model: no-such-moderation-model', 'type': 'invalid_request_error'}}
+  PASS moderations: rejects empty string (400) :: 400 {'error': {'message': 'input 不能为空字符串', 'type': 'invalid_request_error'}}
+  PASS moderations: rejects empty array (400) :: 400 {'error': {'message': 'input 不能为空数组', 'type': 'invalid_request_error'}}
+  PASS moderations: rejects non-string element (400) :: 400 {'error': {'message': 'input 数组只能包含字符串', 'type': 'invalid_request_error'}}
+  PASS moderations: rejects empty element (400) :: 400 {'error': {'message': 'input 数组不能包含空字符串', 'type': 'invalid_request_error'}}
+  PASS moderations: rejects non-string input (400) :: 400 {'error': {'message': 'input 必须是字符串或字符串数组', 'type': 'invalid_request_error'}}
+  PASS moderations: rejects over 128 inputs (400) :: 400 {'error': {'message': 'input 数量过多（单次最多 128 条）', 'type': 'invalid_request_error'}}
+  PASS moderations: ModelRatio override accepted :: {'success': True, 'message': '模型价格配置已更新', 'data': {'key': 'ModelRatio', 'value': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 
+  PASS moderations: offline echo returns OpenAI envelope with default model :: {'id': 'modr-1hjjhrn', 'model': 'text-moderation-stable', 'results': [{'flagged': False, 'categories': {'hate': False, 'hate/threatening': False, 'harassment': False, 'harassment/threatening': False, 
+  PASS moderations: result has flagged/categories/category_scores :: {"flagged": false, "categories": {"hate": false, "hate/threatening": false, "harassment": false, "harassment/threatening": false, "self-harm": false, "self-harm/intent": false, "self-harm/instructions
+  PASS moderations: offline usage is prompt-only :: {'prompt_tokens': 3, 'total_tokens': 3}
+  PASS moderations: observability headers (channel/flagged/results) :: {'content-length': '676', 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'cache-control': 'no-store', 'vary': 'Origin', 'access-control-allow-headers': 'content
+  PASS moderations: prompt-only billing matches oracle :: spent=30 exp=30
+  PASS moderations: consume log has prompt tokens, zero completion quota :: {"id": 95, "user_id": 1, "token_id": 50, "token_name": "mod-backtest-ce73b2", "model_name": "text-moderation-stable", "type": 2, "content": "模型: text-moderation-stable | 渠道: direct | 分组: default(x1) |
+  PASS moderations: string batch returns one result per input :: {'id': 'modr-1yl5noj', 'model': 'text-moderation-latest', 'results': [{'flagged': False, 'categories': {'hate': False, 'hate/threatening': False, 'harassment': 
+  PASS moderations: omni echo includes category_applied_action (14 categories) :: 14
+  PASS moderations: deterministic offline echo is byte-stable :: identical offline calls produced different results
+  PASS moderations: token model whitelist enforced (403) :: 403 {'error': {'message': 'model not allowed for this token', 'type': 'permission_error'}}
+  PASS moderations: insufficient token quota -> 429 and no wallet charge :: 429 spent=0
+  PASS moderations: mock upstream channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 20, 'name': 'bt-mod-ce73b2', 'type': 1, 'status': 1, 'key': 'bt-mo
+  PASS moderations: upstream request routes to selected channel :: 200 bt-mod-ce73b2#20
+  PASS moderations: upstream results pass through + flagged header :: {'id': 'modr-upstream', 'model': 'text-moderation-stable', 'results': [{'flagged': True, 'categories': {'violence': True}, 'category_scores': {'violence': 0.9}}, {'flagged': False, 'categories': {'vio
+  PASS moderations: upstream usage drives billing (7*10=70) :: spent=70
+  PASS moderations: channel model_mapping saved :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 20, 'name': 'bt-mod-ce73b2', 'type': 1, 'status': 1, 'key': 'bt-mo
+  PASS moderations: model_mapping rewrites upstream model :: {'id': 'modr-upstream', 'model': 'mod-mapped', 'results': [{'flagged': True, 'categories': {'violence': True}, 'category_scores': {'violence': 0.9}}], 'usage': 
+  PASS moderations: missing upstream usage falls back to estimate (3*10=30) :: spent=30
+  PASS moderations: HTTP-200 soft error relayed without settlement :: 200 spent=0
+  PASS moderations: no consume log for a soft-error request :: before=21 after=21
+  PASS moderations: upstream non-2xx status relayed :: 401 {'error': {'message': 'bad upstream key'}}
+  PASS moderations: ModelRatio reset after backtest :: {'success': True, 'message': '模型倍率已重置', 'data': {'ModelRatio': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 'gpt-3.5-turbo-ins
+  PASS moderations: pricing restored to 0.1 :: {'model_name': 'text-moderation-stable', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 0.1, 'completion_ratio': 1, 'ca
+  PASS rerank: pricing catalogue exposes ratio + rerank tag :: {'model_name': 'REDACTED', 'vendor_id': 11, 'quota_type': 0, 'model_ratio': 0.02, 'completion_ratio': 1, 'cache_ratio': 1, 'create_cache_ratio': 1.25, 'model_price': 0, 'desc
+  PASS rerank: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 53, 'name': 'rr-backtest-5339bd', 'status': 1, 'key': 'sk-0e63e281
+  PASS rerank: /v1/models lists rerank models :: ['bge-reranker-v2-m3', 'gte-rerank-v2', 'jina-reranker-m0', 'REDACTED']
+  PASS rerank: missing API key -> 401 :: 401
+  PASS rerank: unknown model -> 400 invalid_request_error :: {'error': {'message': 'unknown model: no-such-rerank-model', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects missing query (400) :: 400 {'error': {'message': '缺少必填参数 query（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects empty query (400) :: 400 {'error': {'message': '缺少必填参数 query（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects missing documents (400) :: 400 {'error': {'message': '缺少必填参数 documents（非空数组）', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects empty documents (400) :: 400 {'error': {'message': '缺少必填参数 documents（非空数组）', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects non-string document (400) :: 400 {'error': {'message': 'documents[0] 必须是字符串或含 text 字段的对象', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects top_n 0 (400) :: 400 {'error': {'message': 'top_n 必须是正整数', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects negative top_n (400) :: 400 {'error': {'message': 'top_n 必须是正整数', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects fractional top_n (400) :: 400 {'error': {'message': 'top_n 必须是正整数', 'type': 'invalid_request_error'}}
+  PASS rerank: rejects bad return_documents (400) :: 400 {'error': {'message': 'return_documents 必须是布尔值', 'type': 'invalid_request_error'}}
+  PASS rerank: ModelRatio override accepted :: {'success': True, 'message': '模型价格配置已更新', 'data': {'key': 'ModelRatio', 'value': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 
+  PASS rerank: offline result envelope matches upstream RerankResponse :: {'results': [{'index': 0, 'relevance_score': 1, 'document': {'text': '云服务器弹性计算服务'}}, {'index': 1, 'relevance_score': 0, 'document': {'text': '今天天气很好'}}], 'model': 'REDACTED',
+  PASS rerank: relevant document ranked above irrelevant one :: [{"index": 0, "relevance_score": 1, "document": {"text": "云服务器弹性计算服务"}}, {"index": 1, "relevance_score": 0, "document": {"text": "今天天气很好"}}]
+  PASS rerank: return_documents includes original text :: {'text': '云服务器弹性计算服务'}
+  PASS rerank: offline usage is prompt-only :: {'prompt_tokens': 6, 'completion_tokens': 0, 'total_tokens': 6}
+  PASS rerank: offline billing matches independent oracle :: spent=60 exp=60 tok=6
+  PASS rerank: channel/group/quota observability headers :: {'x-newapi-channel': 'direct', 'x-newapi-rerank-quota': '60', 'x-newapi-rerank-results': '2'}
+  PASS rerank: consume log has prompt tokens, zero completion :: {"id": 102, "user_id": 1, "token_id": 53, "token_name": "rr-backtest-5339bd", "model_name": "REDACTED", "type": 2, "content": "模型: REDACTED | 渠道: di
+  PASS rerank: top_n truncates results :: {'results': [{'index': 0, 'relevance_score': 1}, {'index': 1, 'relevance_score': 1}], 'model': 'REDACTED', 'usage': {'prompt_tokens': 
+  PASS rerank: token model whitelist enforced (403) :: 403 {'error': {'message': 'model not allowed for this token', 'type': 'permission_error'}}
+  PASS rerank: insufficient token quota -> 429 and no wallet charge :: 429 spent=0
+  PASS rerank: mock upstream channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 21, 'name': 'bt-rr-5339bd', 'type': 1, 'status': 1, 'key': 'bt-rr-
+  PASS rerank: upstream request routes to selected channel :: 200 bt-rr-5339bd#21
+  PASS rerank: upstream results pass through :: {'results': [{'index': 0, 'relevance_score': 1.0, 'document': 'alpha doc'}, {'index': 1, 'relevance_score': 0.9, 'document': 'beta doc'}], 'model': 'REDACTED', 'usage': {'tot
+  PASS rerank: upstream usage.total_tokens drives billing (7*10=70) :: spent=70
+  PASS rerank: channel model_mapping saved :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 21, 'name': 'bt-rr-5339bd', 'type': 1, 'status': 1, 'key': 'bt-rr-
+  PASS rerank: model_mapping rewrites upstream model :: {'results': [{'index': 0, 'relevance_score': 1.0, 'document': 'a'}], 'model': 'rr-mapped', 'usage': {'total_tokens': 7}}
+  PASS rerank: missing upstream usage falls back to estimate :: spent=60 exp=60
+  PASS rerank: upstream error status/body relayed :: 400 {'error': {'message': 'upstream rejected rerank', 'type': 'invalid_request_error'}}
+  PASS rerank: upstream error releases the quota reservation :: spent=0
+  PASS rerank: no consume log for a failed upstream request :: before=26 after=26
+  PASS rerank: ModelRatio reset after backtest :: {'success': True, 'message': '模型倍率已重置', 'data': {'ModelRatio': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 'gpt-3.5-turbo-ins
+  PASS images: pricing catalogue exposes fixed price (quota_type=1) :: {'model_name': 'dall-e-3', 'vendor_id': 1, 'quota_type': 1, 'model_ratio': 0, 'completion_ratio': 1, 'cache_ratio': 1, 'create_cache_ratio': 1.25, 'model_price': 0.04, 'description': 'OpenAI DALL·E 3'
+  PASS images: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 56, 'name': 'img-backtest-95bcb5', 'status': 1, 'key': 'sk-aafff51
+  PASS images: /v1/models lists image models :: ['dall-e-3', 'imagen-3.0-generate-002']
+  PASS images: missing API key -> 401 :: 401
+  PASS images: unknown model -> 400 invalid_request_error :: {'error': {'message': 'unknown model: no-such-image-model', 'type': 'invalid_request_error'}}
+  PASS images: rejects missing prompt (400) :: 400 {'error': {'message': '缺少必填参数 prompt（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS images: rejects blank prompt (400) :: 400 {'error': {'message': '缺少必填参数 prompt（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS images: rejects non-string prompt (400) :: 400 {'error': {'message': '缺少必填参数 prompt（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS images: rejects n above MaxImageN (400) :: 400 {'error': {'message': 'n 必须是 1..128 的整数', 'type': 'invalid_request_error'}}
+  PASS images: rejects negative n (400) :: 400 {'error': {'message': 'n 必须是 1..128 的整数', 'type': 'invalid_request_error'}}
+  PASS images: rejects fractional n (400) :: 400 {'error': {'message': 'n 必须是 1..128 的整数', 'type': 'invalid_request_error'}}
+  PASS images: rejects string n (400) :: 400 {'error': {'message': 'n 必须是 1..128 的整数', 'type': 'invalid_request_error'}}
+  PASS images: rejects malformed size (400) :: 400 {'error': {'message': 'size 格式应为 WIDTHxHEIGHT（例如 1024x1024）或 auto', 'type': 'invalid_request_error'}
+  PASS images: rejects numeric size (400) :: 400 {'error': {'message': 'size 必须是字符串', 'type': 'invalid_request_error'}}
+  PASS images: rejects numeric quality (400) :: 400 {'error': {'message': 'quality 必须是字符串', 'type': 'invalid_request_error'}}
+  PASS images: rejects bad response_format (400) :: 400 {'error': {'message': 'response_format 仅支持 url 或 b64_json', 'type': 'invalid_request_error'}}
+  PASS images: rejects string stream (400) :: 400 {'error': {'message': 'stream 必须是布尔值', 'type': 'invalid_request_error'}}
+  PASS images: non-object body rejected (400) :: 400 {'error': {'message': '请求体必须是 JSON 对象 (request id: REDACTED)', 'type'
+  PASS images: /v1/images/edits JSON body rejected (400 multipart) :: 400 {'error': {'message': '请求体必须是 multipart/form-data (request id: REDACTED)', 'type': 'inval
+  PASS images: /v1/images/edits requires image file (400) :: 400 {'error': {'message': '缺少必填文件 image', 'type': 'invalid_request_error'}}
+  PASS images: /v1/images/variations -> 501 NOT_IMPLEMENTED :: 501 {'error': {'message': '此 Cloudflare 版本暂不支持 /v1/images/variations，请使用 /v1/images/generations (request id: 202612021146438
+  PASS images: ratio-only model -> 400 MODEL_PRICE_NOT_CONFIGURED, no charge :: 400 {'error': {'message': '图像模型 gpt-4o 未配置按次价格（ModelPrice），请管理员在 /api/option/ 设置后再调用', 'type': 'invalid_request_error', 'cod
+  PASS images: offline echo returns OpenAI image envelope :: {'created': 1796212004, 'data': [{'url': 'data:image/png;base64,REDACTED='}]}
+  PASS images: default response_format is a url data payload :: {'url': 'data:image/png;base64,REDACTED
+  PASS images: channel/group observability headers :: direct
+  PASS images: fixed-price billing matches the oracle (20000 quota) :: spent=20000
+  PASS images: consume log records quota, zero completion tokens, image count :: {"id": 107, "user_id": 1, "token_id": 56, "token_name": "img-backtest-95bcb5", "model_name": "dall-e-3", "type": 2, "content": "模型: dall-e-3 | 渠道: direct | 分组: default(x1) | 尺寸: default | 质量: standard
+  PASS images: n=3 b64_json returns three valid PNG payloads :: 200 n=3
+  PASS images: charge = price x 512x512 ratio(0.45) x n(3) :: spent=27000
+  PASS images: dall-e-3 hd + 1792x1024 ratio = 3 (60000 quota) :: 60000
+  PASS images: n=0 falls back to one image and one charge :: 200 spent=20000
+  PASS images: token model whitelist enforced (403) :: 403 {'error': {'message': 'model not allowed for this token', 'type': 'permission_error'}}
+  PASS images: insufficient token quota -> 429 and no wallet charge :: 429 spent=0
+  PASS images: mock upstream channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 22, 'name': 'bt-img-95bcb5', 'type': 1, 'status': 1, 'key': 'bt-im
+  PASS images: upstream request routes to the selected channel :: 200 bt-img-95bcb5#22
+  PASS images: upstream image data passes through unchanged :: [{'url': 'https://mock.local/img-0.png', 'revised_prompt': 'mock 0'}, {'url': 'https://mock.local/img-1.png', 'revised_prompt': 'mock 1'}]
+  PASS images: upstream request still bills price x n (40000) :: spent=40000
+  PASS images: consume log records the upstream channel id :: {"id": 111, "user_id": 1, "token_id": 56, "token_name": "img-backtest-95bcb5", "model_name": "dall-e-3", "type": 2, "content": "模型: dall-e-3 | 渠道: bt-img-95bcb5#22 | 分组: default(x1) | 尺寸: 1024x1024 | 
+  PASS images: channel model_mapping saved :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 22, 'name': 'bt-img-95bcb5', 'type': 1, 'status': 1, 'key': 'bt-im
+  PASS images: model_mapping rewrites the upstream model :: img-mapped-v2 img-mapped-v2
+  PASS images: upstream error status/body relayed :: 400 {'error': {'message': 'upstream rejected image prompt', 'type': 'invalid_request_error'}}
+  PASS images: upstream error releases the quota reservation :: spent=0
+  PASS images: HTTP 200 soft error is relayed without a charge :: 200 spent=0
+  PASS audio: pricing catalogue exposes whisper/tts with audio tag :: whisper={'model_name': 'whisper-1', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 15, 'completion_ratio': 1, 'cache_ratio': 1, tts={'model_name': 'tts-1', 'vendor_id': 1, 'quota_type': 0, 'model_ratio': 7.5, 'completion_ratio': 1, 'cache_ratio': 1, 'c
+  PASS audio: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 59, 'name': 'audio-backtest-86a3bb', 'status': 1, 'key': 'sk-125bf
+  PASS audio: /v1/models lists audio models :: ['tts-1', 'tts-1-hd', 'whisper-1']
+  PASS audio: speech missing API key -> 401 :: 401
+  PASS audio: transcriptions missing API key -> 401 :: 401
+  PASS audio: speech rejects no model (400) :: 400 {'error': {'message': '缺少必填参数 model', 'type': 'invalid_request_error'}}
+  PASS audio: speech rejects no input (400) :: 400 {'error': {'message': '缺少必填参数 input（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS audio: speech rejects empty input (400) :: 400 {'error': {'message': '缺少必填参数 input（非空字符串）', 'type': 'invalid_request_error'}}
+  PASS audio: speech rejects bad format (400) :: 400 {'error': {'message': 'response_format 仅支持 mp3, opus, wav, flac, pcm, aac', 'type': 'inval
+  PASS audio: speech rejects speed out of range (400) :: 400 {'error': {'message': 'speed 必须是 0.25..4 的数值', 'type': 'invalid_request_error'}}
+  PASS audio: speech rejects string speed (400) :: 400 {'error': {'message': 'speed 必须是 0.25..4 的数值', 'type': 'invalid_request_error'}}
+  PASS audio: speech unknown model -> 400 :: 400 {'error': {'message': 'unknown model: no-such-model', 'type': 'invalid_request_error'}}
+  PASS audio: translations rejects verbose_json (400) :: 400 {'error': {'message': 'translations 不支持 verbose_json', 'type': 'invalid_request_error'}}
+  PASS audio: transcriptions rejects bad temperature (400) :: 400 {'error': {'message': 'temperature 必须是 0..1 的数值', 'type': 'invalid_request_error'}}
+  PASS audio: transcriptions requires file (400) :: 400 {'error': {'message': '缺少必填文件字段 file', 'type': 'invalid_request_error'}}
+  PASS audio: speech returns 200 binary audio :: 200 bytes=16044
+  PASS audio: speech observability headers :: kind=speech quota=750
+  PASS audio: speech billing matches oracle (100 chars x 7.5 = 750) :: 50524065 -> 50523315 spent=750
+  PASS audio: transcriptions offline echo returns text :: 200 {'text': '[newapi cloudflare] 离线转写回显'}
+  PASS audio: transcriptions billing matches oracle (min 1 token x 15 = 15) :: 50523315 -> 50523300 spent=15
+  PASS audio: verbose_json echo has task/segments :: 200 {'task': 'transcribe', 'language': 'zh', 'duration': 1, 'text': '[newapi cloudflare] 离线转写回显', 'segments': [{'id': 0, 'seek': 0, 'start': 0, 
+  PASS audio: translations offline echo returns text and bills 15 :: 200 {'text': '[newapi cloudflare] 离线转写回显'} spent=15
+  PASS audio: consume log records audio request :: [{'id': 116, 'user_id': 1, 'token_id': 59, 'token_name': 'audio-backtest-86a3bb', 'model_name': 'whisper-1', 'type': 2, 'content': '模型: whisper-1 | 渠道: direct |
+  PASS audio: token model whitelist enforced (403) :: 403 {'error': {'message': 'model not allowed for this token', 'type': 'permission_error'}}
+  PASS audio: insufficient token quota -> 429 and no wallet charge :: 429 spent=0
+  PASS audio: mock upstream channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 23, 'name': 'au-up-86a3bb', 'type': 1, 'status': 1, 'key': 'sk…up'
+  PASS audio: upstream speech bytes pass through :: 200 b'ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00'
+  PASS audio: upstream speech received model/input :: {"model":"tts-1","input":"upstream test","voice":"alloy","response_format":"mp3","speed":1}
+  PASS audio: upstream STT text passes through :: 200 {'task': 'transcribe', 'text': 'upstream transcript', 'usage': {'prompt_tokens': 10, 'completion_tokens': 2, 'input_toke
+  PASS audio: upstream STT request carries model :: --REDACTED
+Content-Disposition: form-data; name="model"
+
+whisper-1
+--REDACTED
+Content-Disposition: form-dat
+  PASS audio: channel model_mapping saved :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 23, 'name': 'au-up-86a3bb', 'type': 1, 'status': 1, 'key': 'sk…up'
+  PASS audio: model_mapping rewrites upstream model :: --REDACTED
+Content-Disposition: form-data; name="model"
+
+whisper-mapped
+--REDACTED
+Content-Disposition: for
+  PASS gemini: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 62, 'name': 'gem-backtest-b3f285', 'status': 1, 'key': 'sk-829cb6f
+  PASS gemini: /v1beta/models lists Gemini models :: 200 ['bge-reranker-v2-m3', 'black-forest-labs/flux-1.1-pro', 'claude-3-5-haiku-20241022', 'claude-sonnet-4-20250514']
+  PASS gemini: ?key= authentication works :: 200
+  PASS gemini: /v1/models with x-goog-api-key authenticates and returns the Gemini shape :: 200 {'models': [{'name': 'bge-reranker-v2-m3', 'displayName': 'bge-reranker-v2-m3'}, {'name': 'black-forest-labs/flux-1.1-pro', 'displayName': 'black-forest-labs/fl
+  PASS gemini: /v1/models?key= authenticates and returns the Gemini shape :: 200 {'models': [{'name': 'bge-reranker-v2-m3', 'displayName': 'bge-reranker-v2-m3'}, {'name': 'black-forest-labs/flux-1.1-pr
+  PASS gemini: /v1/models with Bearer keeps the OpenAI shape :: 200 {'object': 'list', 'data': [{'id': 'bge-reranker-v2-m3', 'object': 'model', 'created': 1626777600, 'owned_by': 'BAAI'}, 
+  PASS gemini: /v1/models?key= with an invalid key is rejected (401) :: 401
+  PASS gemini: bad key -> 401 Google envelope (UNAUTHENTICATED) :: 401 {'error': {'code': 401, 'message': 'invalid API key (request id: REDACTED)', 'status': 'UNAUTHENTICATED', 're
+  PASS gemini: unknown model -> 404 NOT_FOUND :: 404 {'error': {'code': 404, 'message': 'unknown model: no-such-model (request id: REDACTED)', 'status': 'NOT_FOUN
+  PASS gemini: rejects missing contents (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents must be an array (request id: REDACTED)', 's
+  PASS gemini: rejects empty contents (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents cannot be empty (request id: REDACTED)', 'st
+  PASS gemini: rejects non-array contents (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents must be an array (request id: REDACTED)', 's
+  PASS gemini: rejects bad role (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents[0].role must be user or model (request id: REDACTED
+  PASS gemini: rejects empty parts (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents[0].parts cannot be empty (request id: REDACTED
+  PASS gemini: rejects empty part (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents[0].parts[0] cannot be empty (request id: REDACTED
+  PASS gemini: rejects zero maxOutputTokens (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'generationConfig.maxOutputTokens must be an integer in [1, 1000000] (request id: 202
+  PASS gemini: rejects candidateCount above bound (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'generationConfig.candidateCount must be an integer in [1, 8] (request id: 2026120211
+  PASS gemini: rejects temperature above 2 (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'generationConfig.temperature must be a number in [0, 2] (request id: 202612021146509
+  PASS gemini: rejects non-array tools (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'tools must be an array or object (request id: REDACTED
+  PASS gemini: rejects missing inline mimeType (400 INVALID_ARGUMENT) :: 400 {'error': {'code': 400, 'message': 'contents[0].parts[0].inlineData.mimeType is required (request id: 202612021146510747
+  PASS gemini: countTokens -> 404 NOT_FOUND (upstream parity) :: 404 {'error': {'code': 404, 'message': 'Not implemented: countTokens is not supported (request id: 20261202114651127262757df
+  PASS gemini: embedContent -> 501 UNIMPLEMENTED :: 501 {'error': {'code': 501, 'message': 'embedContent is not implemented by this gateway (request id: 20261202114651168069865
+  PASS gemini: unknown action -> 404 NOT_FOUND :: 404 {'error': {'code': 404, 'message': 'unsupported action: generateAnswer (request id: REDACTED
+  PASS gemini: offline echo returns candidates + usageMetadata :: 200 {'candidates': [{'content': {'role': 'model', 'parts': [{'text': '[newapi cloudflare] echo: hello gemini'}]}, 'finishReason': 'STOP', 'index': 0}], 'usageMetadata': {'promptTokenCo
+  PASS gemini: channel/group observability headers :: direct
+  PASS gemini: billing matches the independent oracle :: spent=52
+  PASS gemini: consume log records model/tokens/group :: {"id": 120, "user_id": 1, "token_id": 62, "token_name": "gem-backtest-b3f285", "model_name": "gemini-2.5-pro", "type": 2, "content": "模型: gemini-2.5-pro | 渠道: direct | 分组: default(x1) | 离线回显", "quota"
+  PASS gemini: streamGenerateContent emits Gemini SSE frames (no [DONE]) :: 200 frames=7
+  PASS gemini: stream response carries SSE + relay headers :: text/event-stream; charset=utf-8
+  PASS gemini: token model whitelist enforced (403 PERMISSION_DENIED) :: 403 {'error': {'code': 403, 'message': 'model not allowed for this token (request id: REDACTED)', 'status': 'PERM
+  PASS gemini: insufficient quota -> 429 RESOURCE_EXHAUSTED and no wallet charge :: 429 spent=0
+  PASS gemini: type-24 channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 25, 'name': 'bt-gem-b3f285', 'type': 24, 'status': 1, 'key': 'bt-gem…good', 'is_multi_key': False, 'multi_
+  PASS gemini: type-24 filter beats a higher-priority type-1 channel :: 200 bt-gem-b3f285#25
+  PASS gemini: upstream payload passes through unchanged :: {'candidates': [{'content': {'role': 'model', 'parts': [{'text': 'mock gemini'}]}, 'finishReason': 'STOP'}], 'usageMetadata': {'promptTokenCount': 100, 'cachedC
+  PASS gemini: usageMetadata maps cached/thoughts and bills 313 (oracle) :: spent=313
+  PASS gemini: consume log records channel, cached and thoughts :: {"id": 122, "user_id": 1, "token_id": 62, "token_name": "gem-backtest-b3f285", "model_name": "gemini-2.5-pro", "type": 2, "content": "模型: gemini-2.5-pro | 渠道: bt-gem-b3f285#25 | 分组: default(x1) | 缓存读: 40 | 思考: 30", "quota": 313, "prompt_tokens": 100, "completi
+  PASS gemini: model_mapping rewrites the upstream model in the URL :: gemini-2.5-pro-mapped gemini-2.5-pro-mapped
+  PASS gemini: upstream SSE is relayed with final usageMetadata :: 200 frames=2
+  PASS gemini: streaming bills prompt + candidates + thoughts (41) :: spent=41
+  PASS gemini: split-usage frames are relayed verbatim :: 200 frames_with_usage=2
+  PASS gemini: streaming merges usage across frames (prompt kept, 34) :: spent=34 oracle=34
+  PASS gemini: merged stream usage lands in the consume log :: reqid=8bf5b4 total=45 n=6 rows=[(7, 6, 3, 34, 125, '8bf5b4'), (10, 7, 0, 41, 124, 'b3e5fa'), (100, 50, 40, 313, 123, '3ccbdc'), (100, 50, 40, 313, 122, 'd609ad'), (4, 10, 0, 53, 121, '007662'), (3, 10, 0, 52, 120, 'a176e6')]
+  PASS gemini: upstream 400 relays the Google error envelope :: 400 {'error': {'code': 400, 'message': 'API key not valid', 'status': 'INVALID_ARGUMENT'}}
+  PASS gemini: upstream error releases the reservation :: spent=0
+  PASS gemini: HTTP 200 soft error is relayed without a charge :: 200 spent=0
+  PASS data: admin model series 200 + list :: {'success': True, 'message': '', 'data': [{'model_name': 'dall-e-3', 'created_at': 1796209200, 'count': 6, 'quota': 187000, 'token_used': 11
+  PASS data: this run produced rows :: n=14
+  PASS data: created_at is hour-aligned (upstream ts - ts%3600) :: [1796209200, 1796209200, 1796209200, 1796209200, 1796209200]
+  PASS data: row exposes upstream QuotaDataItem fields :: [{"model_name": "dall-e-3", "created_at": 1796209200, "count": 6, "quota": 187000, "token_used": 11, "cache_read_tokens": 0, "cache_creation_tokens": 0}]
+  PASS data: models from this run are present :: ['claude-unpriced-bt', 'dall-e-3', 'gemini-2.5-pro', 'gemini-sse-args', 'gpt-4o-mini', 'REDACTED', 'omni-moderation-latest', 'text-emb
+  PASS data/users: admin 200 + list :: {'success': True, 'message': '', 'data': [{'model_name': '', 'created_at': 1796209200, 'count': 45, 'quota': 189608, 'token_used': 606, 'cac
+  PASS data/users: rows carry user_id/username :: [{"model_name": "", "created_at": 1796209200, "count": 45, "quota": 189608, "token_used": 606, "cache_read_tokens": 83, "cache_creation_tokens": 0, "user_id": 1, "username": "admin"}]
+  PASS data/users: totals agree with the model series :: models=189608 users=189608
+  PASS data/self: admin 200 + own rows :: {'success': True, 'message': '', 'data': [{'model_name': 'dall-e-3', 'created_at': 1796209200, 'count': 6, 'quota': 187000, 'token_used': 11
+  PASS data/self: total == summed admin rows of /api/data/users :: self=189608 users=189608
+  PASS data/self: rows tagged with the caller :: ['admin', 'admin', 'admin']
+  PASS data/flow: admin 200 + list :: {'success': True, 'message': '', 'data': [{'user_id': 1, 'username': 'admin', 'token_id': 56, 'token_name': 'img-backtest-95bcb5', 'use_grou
+  PASS data/flow: rows expose token/group/channel/model fields :: [{"user_id": 1, "username": "admin", "token_id": 56, "token_name": "img-backtest-95bcb5", "use_group": "default", "channel_id": 0, "channel_name": "", "model_name": "dall-e-3", "token_used": 7, "count": 4, "quota": 127000}]
+  PASS data/flow: ordered by quota desc (upstream ORDER BY quota DESC) :: [127000, 60000, 750, 701, 200, 170]
+  PASS data/flow: totals agree with the model series :: models=189608 flow=189608
+  PASS data/flow: non-empty group + token name for live rows :: [{"user_id": 1, "username": "admin", "token_id": 56, "token_name": "img-backtest-95bcb5", "use_group": "default", "channel_id": 0, "channel_name": "", "model_name": "dall-e-3", "token_used": 7, "count": 4, "quota": 127000}]
+  PASS data: disposable user registered :: {'success': True, 'message': '注册成功', 'data': {'id': 23, 'username': 'dataf6df51'}}
+  PASS data: normal user login :: newapi_session=REDACTED
+  PASS data: normal user denied on /api/data :: 403
+  PASS data: normal user denied on /api/data/users :: 403
+  PASS data: normal user denied on /api/data/flow :: 403
+  PASS data/self: normal user sees only their own (empty) usage :: {'success': True, 'message': '', 'data': []}
+  PASS data/flow/self: normal user sees only their own (empty) flow :: {'success': True, 'message': '', 'data': []}
+  PASS data/self: requires auth (401) :: 401
+  PASS data: unauthenticated admin route denied :: 401
+  PASS data: username filter isolates an inactive user (empty) :: {'success': True, 'message': '', 'data': []}
+  PASS data: username filter matches /api/data/self for admin :: {'success': True, 'message': '', 'data': [{'model_name': 'dall-e-3', 'created_at': 1796209200, 'count': 6, 'quota': 1870
+  PASS data: default window (no params) succeeds :: {'success': True, 'message': '', 'data': [{'model_name': 'dall-e-3', 'created_at': 1796209200, 'count': 6, 'quota': 1870
+  PASS data: ancient window returns no rows :: {'success': True, 'message': '', 'data': []}
+  PASS data: inverted range rejected with a clear message :: {'success': False, 'message': '无效的时间范围'}
+  PASS data: range wider than the 31-day cap rejected :: {'success': False, 'message': '时间范围不能超过 31 天'}
+  PASS data: unknown sub-route 404 :: 404
+  PASS data: non-GET rejected (404) :: 404
+  PASS completions: token created :: {'success': True, 'message': '令牌创建成功', 'data': {'id': 65, 'name': 'cmpl-backtest-cac16a', 'status': 1, 'key': 'sk-c6acc0
+  PASS completions: /v1/models lists legacy completion models :: ['davinci', 'gpt-3.5-turbo-instruct']
+  PASS completions: missing API key -> 401 :: 401
+  PASS completions: invalid API key -> 401 :: 401
+  PASS completions: unknown model -> 400 invalid_request_error :: 400 {'error': {'message': 'unknown model: no-such-completion-model', 'type': 'invalid_request_error'}}
+  PASS completions: rejects missing model (400) :: 400 {'error': {'message': '缺少必填参数 model', 'type': 'invalid_request_error'}}
+  PASS completions: rejects missing prompt (400) :: 400 {'error': {'message': '缺少必填参数 prompt', 'type': 'invalid_request_error'}}
+  PASS completions: rejects blank prompt (400) :: 400 {'error': {'message': 'prompt 不能为空字符串', 'type': 'invalid_request_error'}}
+  PASS completions: rejects empty prompt array (400) :: 400 {'error': {'message': 'prompt 数组不能为空', 'type': 'invalid_request_error'}}
+  PASS completions: rejects n below range (400) :: 400 {'error': {'message': 'n 必须是 1..128 的整数', 'type': 'invalid_request_error'}}
+  PASS completions: rejects n above range (400) :: 400 {'error': {'message': 'n 必须是 1..128 的整数', 'type': 'invalid_request_error'}}
+  PASS completions: rejects negative max_tokens (400) :: 400 {'error': {'message': 'max_tokens 必须是 0..32768 的整数', 'type': 'invalid_request_error'}}
+  PASS completions: rejects temperature out of range (400) :: 400 {'error': {'message': 'temperature 必须在 0..2 之间', 'type': 'invalid_request_error'}}
+  PASS completions: rejects top_p out of range (400) :: 400 {'error': {'message': 'top_p 必须在 0..1 之间', 'type': 'invalid_request_error'}}
+  PASS completions: rejects mixed prompt types (400) :: 400 {'error': {'message': 'prompt 数组类型必须一致（字符串或 token 数组）', 'type': 'invalid_request_error'}}
+  PASS completions: ModelRatio override accepted :: {'success': True, 'message': '模型价格配置已更新', 'data': {'key': 'ModelRatio', 'value': {'gpt-4o': 1.25, 'gpt-4o-mini': 0.075, 
+  PASS completions: offline echo returns text_completion envelope :: {'id': 'cmpl-e4e39f7f', 'object': 'text_completion', 'created': 1796212017, 'model': 'gpt-3.5-turbo-instruct', 'choices': [{'text': 'this the local local text echo', 'index': 0, 'logprobs': None, 'finish_reason': 'length
+  PASS completions: choice carries text/logprobs/finish_reason :: {'text': 'this the local local text echo', 'index': 0, 'logprobs': None, 'finish_reason': 'length'}
+  PASS completions: observability headers present :: direct
+  PASS completions: usage counts prompt + completion tokens :: {'prompt_tokens': 3, 'completion_tokens': 8, 'total_tokens': 11}
+  PASS completions: offline billing matches prompt+completion oracle :: charged=110 expected=110
+  PASS completions: consume log records completion request :: {'id': 126, 'user_id': 1, 'token_id': 65, 'token_name': 'cmpl-backtest-cac16a', 'model_name': 'gpt-3.5-turbo-instruct', 'type': 2, 'content': '模型: gpt-3.5-turbo
+  PASS completions: batch returns prompts x n choices in order :: [0, 1, 2, 3, 4, 5]
+  PASS completions: suffix appended to generated text :: text be worker text can be  END
+  PASS completions: echo prepends prompt :: PREFIXanswer the request request request
+  PASS completions: stream returns text/event-stream :: text/event-stream; charset=utf-8
+  PASS completions: stream frames are text_completion objects :: data: {"id":"cmpl-5c9712bf","object":"text_completion","created":1796212018,"model":"gpt-3.5-turbo-instruct","choices":[{"text":"of can value echo request of","index":0,"logprobs":null,"finish_reason"
+  PASS completions: token model whitelist enforced (403) :: 403
+  PASS completions: insufficient quota -> 429 :: 429
+  PASS completions: mock upstream channel created :: {'success': True, 'message': '渠道创建成功', 'data': {'id': 26, 'name': 'cmpl-up-cac16a', 'type': 1, 'status': 1, 'key': 'sk…u
+  PASS completions: upstream result passes through :: 200 {'id': 'cmpl-up', 'object': 'text_completion', 'created': 1, 'model': 'gpt-3.5-turbo-instruct', 'choices': [{'text': 'upstream completion', 'index': 0, 'logprob
+  PASS completions: upstream usage billed (7+5)x10=120 :: charged=120
+  PASS completions: upstream request carries model :: gpt-3.5-turbo-instruct
+  PASS completions: model_mapping saved :: {'success': True, 'message': '渠道更新成功', 'data': {'id': 26, 'name': 'cmpl-up-cac16a', 'type': 1, 'status': 1, 'key': 'sk…u
+  PASS completions: model_mapping rewrites upstream model :: instruct-mapped
+  PASS pricing-sync: sources requires auth (401) :: 401
+  PASS pricing-sync: sources requires admin (403) :: 403
+  PASS pricing-sync: sources lists models.dev preset :: ['models.dev']
+  PASS pricing-sync: fetch 200 with success test_result :: 200 [{'name': 'psmock', 'status': 'success'}]
+  PASS pricing-sync: fetched upstream model appears in prices table :: {'current': {}, 'upstreams': {'psmock': {'ModelRatio': 7.5, 'CompletionRatio': 2, 'CacheRatio': 0.5}}}
+  PASS pricing-sync: apply succeeds :: {'success': True, 'message': '定价同步已应用', 'data': {'applied': ['ModelRatio', 'CompletionRatio'], 'models': 2, 'data': [{'model_name': 'gpt-4o', 'vendor_id': 1, 'q
+  PASS pricing-sync: applied ratio reflected in /api/pricing :: {'model_name': 'psync-bt-86fc47', 'vendor_id': 0, 'quota_type': 0, 'model_ratio': 7.5, 'completion_ratio': 2, 'cache_ratio': 1, 'create_cache_ratio': 1.25, 'model_price': 0, 'description': '', 'tags':
+  PASS pricing-sync: unknown field rejected :: {'success': False, 'message': '不支持的字段: EvilField'}
+  PASS pricing-sync: empty upstreams rejected :: {'success': False, 'message': '没有可拉取的上游（需 upstreams 或 channel_ids）'}
+  PASS pricing-sync: shared ModelRatio restored after test :: probe_left=False
+  PASS channel-priority: order requires auth (401) :: 401
+  PASS channel-priority: order requires admin (403) :: 403
+  PASS channel-priority: order 200 has revision + items :: {'success': True, 'message': '', 'data': {'revision': 'REDACTED', 'items': [], 'changes': []}}
+  PASS channel-priority: 3 fixture channels created :: [27, 28, 29]
+  PASS channel-priority: order reflects created priorities :: {27: 300, 28: 200, 29: 100}
+  PASS channel-priority: preview 200 with changes :: {'success': True, 'message': '预览成功（未写入）', 'data': {'revision': 'REDACTED', 'items': [{'id': 27, 'priority': 300}, {'id': 28, 'priority': 200}, {
+  PASS channel-priority: preview does not persist :: preview changed stored priorities
+  PASS channel-priority: commit succeeds with new revision :: {'success': True, 'message': '优先级已更新', 'data': {'revision': 'REDACTED', 'items': [{'id': 27, 'priority': 300}, {'id': 28, 'priority': 200}, {'id
+  PASS channel-priority: commit persists priority change :: {27: 300, 28: 200, 29: 250}
+  PASS channel-priority: c now ranks above b :: c=250 b=200
+  PASS channel-priority: stale revision rejected (409) :: 409 {'success': False, 'message': '渠道优先级已变更，请刷新后重试'}
+  PASS channel-priority: undo succeeds :: {'success': True, 'message': '优先级已更新', 'data': {'revision': 'REDACTED', 'items': [{'id': 27, 'priority':
+  PASS channel-priority: undo restores original priorities + revision :: prios={27: 300, 28: 200, 29: 100} rev_match=True
+  PASS GET / serves dashboard :: 200
+
+==> 1004/1004 passed. reports: /work/newapi/lane-r4merge-20261202-1850/repo/reports/backtest-local.json
+rc=0

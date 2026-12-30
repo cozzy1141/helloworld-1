@@ -1,0 +1,34 @@
+<!-- 侧边栏组件 -->
+<aside class="sidebar" id="sidebar">
+    <div class="logo-area">
+        <h1>NEW API</h1>
+    </div>
+
+    <!-- 导航分组 1 -->
+    <div class="nav-group">
+        <a class="nav-item active" data-nav="models">模型广场</a>
+    </div>
+
+    <!-- 导航分组 2：控制台 -->
+    <div class="nav-group">
+        <div class="nav-label">控制台</div>
+        <a class="nav-item" data-nav="tokens">令牌管理</a>
+        <a class="nav-item" data-nav="logs">使用日志</a>
+        <a class="nav-item" data-nav="balance">余额管理</a>
+    </div>
+
+    <!-- 用户信息底部 -->
+    <div class="user-profile">
+        <div class="user-info">
+            <span class="user-name" id="display-username">Loading...</span>
+            <span class="user-quota" id="display-quota">--</span>
+        </div>
+        <button class="logout-btn" data-action="logout" title="退出登录" data-i18n-title-zh="退出登录" data-i18n-title-en="Sign out">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+            </svg>
+        </button>
+    </div>
+</aside>

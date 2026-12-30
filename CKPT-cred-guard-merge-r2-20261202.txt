@@ -1,0 +1,13 @@
+CKPT cred-guard-merge-r2 start
+utc=2026-12-02T06:00Z
+baseline_main_ref=refs/heads/migration/colab-20261126
+baseline_main_sha=314bb5c8afc0b7ade644483516f43d942eb69891
+expected_main_sha_from_brief=314bb5c
+drift=NO (ls-remote 实测于 2026-12-02T06:00Z)
+source_ref=refs/heads/migration/cred-guard-mergeprep-r2-20261202
+source_sha=9a1b01d6bcf69e1113273e1550ac0ec688e24a16
+expected_source_sha_from_brief=9a1b01d6
+work_branch=migration/cred-guard-merge-r2-20261202
+workdir=/home/collin/newapi
+clone_mode=--filter=tree:0 --no-checkout --sparse then sparse disabled (no blob:none)
+ckpt_commit=4545fbc12bd9219d2d3a3910b029723c29baf0a7 (empty commit, tree == main tree)

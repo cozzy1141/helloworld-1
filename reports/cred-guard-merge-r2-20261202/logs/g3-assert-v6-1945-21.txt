@@ -1,0 +1,23 @@
+PASS  A01 全大写 BEARER+40 应红  expect=RED actual=RED cats=auth-header-bearer,entropy-b64
+PASS  A02 全小写 bearer+40 应红（大小写不变式）  expect=RED actual=RED cats=auth-header-bearer,entropy-b64
+PASS  A03 头名混写 AuThOrIzAtIoN: Bot 应红  expect=RED actual=RED cats=auth-header-generic,entropy-b64
+PASS  A04 阈值下界 Bot+19 字符应绿  expect=GREEN actual=GREEN
+PASS  A05 阈值上界 Bot+20 字符应红  expect=RED actual=RED cats=auth-header-generic
+PASS  A06 hex31 应绿（低于 32 阈值）  expect=GREEN actual=GREEN
+PASS  A07 hex32 应红（=阈值）  expect=RED actual=RED cats=entropy-hex
+PASS  A08 hex64 应红  expect=RED actual=RED cats=entropy-hex
+PASS  A09 40hex 小写凭据位置应红  expect=RED actual=RED cats=entropy-hex
+PASS  A10 40hex 大写凭据位置应红  expect=RED actual=RED cats=entropy-hex
+PASS  A11 Cloudflare 32-hex 资源 id 应绿  expect=GREEN actual=GREEN
+PASS  A12 同值改绑 token 应红（对照 A11）  expect=RED actual=RED cats=entropy-hex
+PASS  A13 哈希上下文 sha256=<hex64> 应绿  expect=GREEN actual=GREEN
+PASS  A14 同 hex64 距哈希词 20 行应红  expect=RED actual=RED cats=entropy-hex
+PASS  A15 占位连接串口令应绿  expect=GREEN actual=GREEN
+PASS  A16 内联图片资产上下文应绿  expect=GREEN actual=GREEN
+PASS  A17 带 padding base64 应红  expect=RED actual=RED cats=entropy-b64
+PASS  A18 无 padding base64(44) 应红  expect=RED actual=RED cats=entropy-b64
+PASS  A19 JWT 三段式应红  expect=RED actual=RED cats=jwt,entropy-b64
+PASS  A20 postgres 连接串口令应红  expect=RED actual=RED cats=conn-string-credential
+PASS  A21 redis 空用户名连接串应红  expect=RED actual=RED cats=conn-string-credential
+
+#V6 21 PASS / 0 FAIL (total 21)

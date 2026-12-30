@@ -1,0 +1,47 @@
+# G1 预测树（rebase --onto ede9ab9c d71953e8 07c441f）
+start=07c441f base=d71953e8 onto=ede9ab9c
+newtip=f4efbd6763586e35083aa218f169693741c453de newtree=ca0d24480aa91194da58884ca34224f5f7720c98
+conflicts=0 (rebase 5/5 干净)
+--- replayed commits ---
+f4efbd6 docs(report): 原始日志改交付为 .txt（仓库 .gitignore 忽略 *.log）+ 报告引用同步
+e965757 docs(report): R4 恢复实施报告 + 整链/消融/双侧原始日志
+a3a5fa3 test(chain-r4): 恢复 R4 —— 把 NQ-02 ③④⑥ 三套件登记回 scripts.test:unit（145→148 段）
+c84066c 检查点：R4 现状取证 —— R4 = NQ-02 ③④⑥ 三套件未入 test:unit（文件在、调用点缺，非 skip 非删）；2820766 未合主头；主头 145 段实测 → R4 段号 146/147/148
+bb0a227 chore(r4-restore): 开工自证 2026-12-02T09:19:55Z @ baseline main 5ede693
+=== merge-tree 独立第二路（main head + 原始 07c441f）
+ca0d24480aa91194da58884ca34224f5f7720c98
+=== 改动面 name-only ede9ab9c..HEAD
+package.json
+reports/.lane-r4-restore-start.txt
+reports/newapi-r4-restore-20261202.md
+reports/newapi-r4-restore-20261202/logs/abl_A2.txt
+reports/newapi-r4-restore-20261202/logs/abl_A2_restore.txt
+reports/newapi-r4-restore-20261202/logs/abl_A3.txt
+reports/newapi-r4-restore-20261202/logs/abl_A3_restore.txt
+reports/newapi-r4-restore-20261202/logs/abl_A4.txt
+reports/newapi-r4-restore-20261202/logs/abl_A4_restore.txt
+reports/newapi-r4-restore-20261202/logs/chain-base-srv.json
+reports/newapi-r4-restore-20261202/logs/chain-post-noservice.json
+reports/newapi-r4-restore-20261202/logs/chain-post-srv.json
+reports/newapi-r4-restore-20261202/logs/seg-115.txt
+reports/newapi-r4-restore-20261202/logs/seg-146.txt
+reports/newapi-r4-restore-20261202/logs/seg-147.txt
+reports/newapi-r4-restore-20261202/logs/seg-148.txt
+reports/newapi-r4-restore-20261202/scripts/fresh_side.sh
+reports/newapi-r4-restore-20261202/scripts/run_chain.sh
+reports/newapi-r4-restore-20261202/scripts/verify_chain.mjs
+=== diff --stat ede9ab9c..HEAD
+ .../newapi-r4-restore-20261202/logs/seg-148.txt    |  26 +
+ .../scripts/fresh_side.sh                          |  18 +
+ .../scripts/run_chain.sh                           |  52 ++
+ .../scripts/verify_chain.mjs                       |  59 ++
+ 19 files changed, 4017 insertions(+), 1 deletion(-)
+=== package.json numstat (全库唯一代码面)
+1	1	package.json
+=== src/tests 逐字节同主头
+src equal: YES 8e935326452ce9ec7215452d58a6ed181cc4fdd0 vs 8e935326452ce9ec7215452d58a6ed181cc4fdd0
+tests equal: YES ffda9c9ca205c42ec49ba2edc9d130ab5447a4da vs ffda9c9ca205c42ec49ba2edc9d130ab5447a4da
+name-only src/tests: []
+=== 段数/前缀
+segs merged= 148  main= 145  prefix_equal= True
+tail146-148= ['node tests/test_respdir_registry.mjs', 'node tests/test_responses_input_file.mjs', 'node tests/test_reasoning_effort.mjs']

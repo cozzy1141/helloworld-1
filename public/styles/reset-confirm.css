@@ -1,0 +1,234 @@
+:root {
+    --bg-color: var(--ui-bg);
+    --text-primary: var(--ui-text);
+    --text-secondary: var(--ui-text-muted);
+    --accent-color: var(--ui-accent);
+    --input-bg: var(--ui-surface);
+    --input-focus-bg: var(--ui-surface-solid);
+    --border-color: var(--ui-border);
+    --button-bg: var(--ui-accent);
+    --button-hover: var(--ui-accent-strong);
+    --success-color: var(--ui-success);
+}
+
+body {
+    font-family: var(--font-body);
+    background:
+        radial-gradient(900px at 15% 15%, var(--ui-ambient-1), transparent 60%),
+        radial-gradient(760px at 85% 80%, var(--ui-ambient-2), transparent 62%),
+        linear-gradient(160deg, var(--ui-bg-alt), var(--bg-color));
+    color: var(--text-primary);
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    margin: 0;
+    padding: 20px;
+    box-sizing: border-box;
+    position: relative;
+}
+
+.main-wrapper {
+    width: 100%;
+    max-width: 400px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    background: var(--ui-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 22px;
+    padding: 2.6rem 2.2rem;
+    box-shadow: var(--ui-shadow);
+    backdrop-filter: blur(16px);
+}
+
+.logo-area {
+    margin-bottom: 2rem;
+    text-align: center;
+}
+
+.logo-area h1 {
+    font-size: 1.8rem;
+    font-weight: 300;
+    color: var(--text-primary);
+    margin: 0;
+    letter-spacing: 4px;
+    font-family: var(--font-display);
+}
+
+.logo-area p {
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+    margin-top: 0.5rem;
+}
+
+.info-box {
+    width: 100%;
+    background-color: var(--input-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 1.5rem;
+    margin-bottom: 1.5rem;
+    box-sizing: border-box;
+}
+
+.info-box .label {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    margin-bottom: 0.5rem;
+}
+
+.info-box .value {
+    font-size: 1rem;
+    color: var(--text-primary);
+    word-break: break-all;
+}
+
+.action-btn {
+    width: 100%;
+    padding: 1rem;
+    background: linear-gradient(135deg, var(--button-bg), var(--button-hover));
+    color: white;
+    border: none;
+    border-radius: 50px;
+    font-size: 1rem;
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.2s;
+    letter-spacing: 1px;
+    margin-bottom: 1rem;
+}
+
+.action-btn:hover:not(:disabled) {
+    background: linear-gradient(135deg, var(--button-hover), var(--button-bg));
+    transform: translateY(-2px);
+    box-shadow: 0 10px 24px rgba(47, 109, 246, 0.28);
+}
+
+.action-btn:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+}
+
+.action-btn.secondary {
+    background-color: transparent;
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+}
+
+.action-btn.secondary:hover {
+    background-color: var(--input-bg);
+    border-color: var(--accent-color);
+}
+
+#message-box {
+    margin: 1.5rem 0;
+    text-align: center;
+    font-size: 0.9rem;
+    min-height: 1.2em;
+    color: var(--accent-color);
+}
+
+.error { color: var(--ui-danger) !important; }
+.success { color: var(--success-color) !important; }
+
+.result-box {
+    display: none;
+    width: 100%;
+    background-color: var(--ui-surface);
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    padding: 1.6rem 1.5rem;
+    margin-bottom: 1.5rem;
+    box-sizing: border-box;
+    box-shadow: 0 14px 30px rgba(15, 23, 42, 0.12);
+    position: relative;
+}
+
+.result-box::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 16px;
+    border: 1px solid rgba(98, 200, 150, 0.3);
+    pointer-events: none;
+}
+
+.result-box.show {
+    display: block;
+}
+
+.result-box .title {
+    font-size: 1.02rem;
+    color: var(--success-color);
+    margin-bottom: 1rem;
+    text-align: center;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+}
+
+.result-box .password-display {
+    background: linear-gradient(135deg, var(--ui-surface-solid), rgba(98, 200, 150, 0.08));
+    border: 1px solid rgba(98, 200, 150, 0.32);
+    border-radius: 12px;
+    padding: 1.1rem;
+    font-size: 1.05rem;
+    font-family: "SFMono-Regular", "Consolas", "Liberation Mono", "Courier New", monospace;
+    text-align: center;
+    letter-spacing: 0.18em;
+    color: var(--text-primary);
+    margin-bottom: 1rem;
+    word-break: break-all;
+    box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.result-box .hint {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    text-align: center;
+    line-height: 1.5;
+}
+
+.secondary-actions {
+    margin-top: 1rem;
+    text-align: center;
+}
+
+.secondary-actions a {
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+    text-decoration: none;
+    cursor: pointer;
+}
+.secondary-actions a:hover {
+    color: var(--accent-color);
+}
+
+.loading {
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+}
+
+@media (max-width: 520px) {
+    .main-wrapper {
+        padding: 2.2rem 1.6rem;
+        border-radius: 18px;
+    }
+
+    .logo-area {
+        margin-bottom: 1.6rem;
+    }
+
+    .logo-area h1 {
+        font-size: 1.55rem;
+        letter-spacing: 3px;
+    }
+
+    .result-box .password-display {
+        font-size: 0.95rem;
+        letter-spacing: 0.12em;
+        padding: 0.9rem;
+    }
+}

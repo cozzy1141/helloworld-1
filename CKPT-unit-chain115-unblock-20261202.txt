@@ -1,0 +1,15 @@
+CKPT newapi-unit-chain-115-unblock-20261202
+UTC: 2026-12-02T07:12Z
+lane: /work/newapi/lane-chain115-20261202T1300Z  (clone: --filter=tree:0 --no-checkout --depth 1 --single-branch)
+base: migration/colab-20261126 @ 314bb5c8afc0b7ade644483516f43d942eb69891 (开工实测)
+
+ls-remote 复核（三值）:
+  migration/colab-20261126                   399f503b0ca94b6132355af32a9c0856b63bee14   (主头；开工 314bb5c8 → 并行 lane 1954 合入凭证守卫 r2 推进；本刀未推主头)
+  migration/unit-chain-115-unblock-20261202  562644decea438e491bbe2799c022ab5b2c937cf   (本刀代码+报告提交，push 后 ls-remote == 本地 HEAD)
+  migration/cred-guard-tighten-r2-20261202   b808a7f87bf75c51081a79639d9a02f1575fd4a6   (并行 lane 1954；前后同值)
+
+chain: npm run test:unit  rc=0  止于第 144 段 (4m04.6s)   段数 144 / sha 4f0dbb6f9672a12485cbd86b97943f1618f3adbc0b6dd870889b789ff15d939e (双侧同)
+vec: 144 段 rc 向量双侧对照 142/144 逐位相同；差异 {107(并行 lane 已知 flake，文件未改，重跑3/3绿), 115(本刀有意)}
+live: 真服务(fresh D1) 第 115 段 74/74 passed, 2 skipped; manifest guard: live sequence == declared manifest (74)
+守恒: src/index.js blob b70ed037… 双侧同；:6189 行 sha256 63508b9c… 双侧同；wrangler.toml/schema.sql/package.json 零 diff
+本回执为 docs-only 追加提交；推送后 ls-remote 复核与本地 HEAD 同值（见对话回执）。

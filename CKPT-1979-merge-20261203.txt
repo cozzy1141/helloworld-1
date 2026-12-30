@@ -1,0 +1,10 @@
+CKPT newapi-1979-merge-20261203 (合入刀, 分段检查点)
+lane: /work/newapi-1979-merge-20261203 (clone tree:0 --no-checkout --sparse; cone src tests tools tmp scripts reports public .github)
+clone HEAD: migration/colab-20261126 @ a82ad7fa (main head, no drift)
+source:    migration/nq02-effort-upstream-const-20261202 @ e8038270
+checkpoint: EV0 49e6e19 (empty commit on top of a82ad7fa)
+merge M:   8e1e5e67 (--no-ff; M^1=EV0 empty tree=e7130ff8==a82ad7fa tree; M^2=e8038270 untouched)
+merge tree: fdc627d2 == merge-tree prediction == rebase-tip tree (three-tree equal, 0 conflicts)
+G1 PASS (three-tree fdc627d2, 0 conflict)
+G3 PASS (148 chain: base & merge both 144/0/4 SKIP={63,115,119,121}; vector diff 0/148; new FAIL=0)
+NOTE: M^1 is the empty checkpoint commit EV0 (zero tree delta), so M^1^{tree}=e7130ff8==a82ad7fa^{tree}=pre-merge tree.

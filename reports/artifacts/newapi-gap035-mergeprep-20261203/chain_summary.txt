@@ -1,0 +1,9 @@
+GAP-035 mergeprep — 逐段 rc 对比（串行，BASE=56ddd0a vs PREP=f7cc3c8）
+BASE 56ddd0a: total=148 FAIL=0 SKIP=2 SKIP={119,121}
+PREP f7cc3c8: total=149 FAIL=0 SKIP=2 SKIP={120,122}
+分法: 命令文本对齐; common=148, only-in-prep=1(inserted type_field@54), only-in-base=0
+per-segment rc diff (common 148) = 0
+索引位移: base 1..53 == prep 1..53; base 54..148 -> prep 55..149 (+1, 插入点之后)
+插入段唯一性: PREP seg54 = node tests/test_gap035_type_field.mjs (rc=0 PASS); base 无此链段
+4 个 SKIP 段双侧 rc=0: #63(dashboard_billing 内部 skip),#115(subscription_payment SKIP-ENV),#119/#121(gap032/033 BASE 不可达); prep 对应 #64,#116,#120,#122 亦 rc=0
+  注意: #63/#115 题意上是 PASS+内部 skip（rc=0），#119/#121 为整段 SKIP（rc=0）；四者 rc 全 0 双侧一致

@@ -1,0 +1,20 @@
+  PASS policy schema is idempotent and rows survive re-ensure
+  PASS explicit policy allow hits, deny wins, unknown permission fails closed
+  PASS role policy row grants to assignees; role deny overrides role allow
+  PASS role >= 10 keeps full legacy admin behaviour even with deny rows
+  PASS role < 10 is denied without a grant; storage errors never grant
+  PASS channel routes map to catalog permissions
+  PASS catalog payload has upstream resources/roles shape with label/description keys
+  PASS proof is issued and consumed once
+  PASS expired proof is rejected
+  PASS tampered proof is rejected (payload and signature)
+  PASS proof is bound to scope, context and session
+  PASS cross-environment proof replay is rejected (different JWT secret)
+  PASS verification methods are root-only for channel.key.read
+  PASS v1 dashboard login cookie yields a step-up session basis
+  PASS password root has password method available (uses local hash format)
+  PASS catalog and verification routes are mounted in the Worker router
+  PASS channel key view keeps root + permission + step-up + audit wiring
+gap024: 17 passed, 0 failed
+(node:94386) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)

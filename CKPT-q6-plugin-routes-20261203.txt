@@ -1,0 +1,10 @@
+CKPT newapi-q6-plugin-routes-20261203 (Q6 消费侧对齐, 分段检查点)
+lane: /work/newapi/r1150-q6 (worktree tree:0 + sparse cone: src tests scripts reports package.json schema.sql wrangler.toml README.md DESIGN.md)
+opened: 2026-12-03T03:58Z (UTC)
+base:   migration/colab-20261126 @ 0066b1071d61234cd634dc70aef58dce008ebfbd (ls-remote 实测主头, Gate0 rc=0)
+branch: migration/q6-plugin-routes-20261203 (自 base 开出, 只推本分支, 禁写主头)
+scope: 仅 plugin_routes 消费侧对齐(路由匹配/转发/错误面); 不建插件注册/加载/生命周期框架
+order: 合入排 Q1/Q5/Q4 之后串行 (Q1 aca628e / Q5 55934b1 / Q4 cd34070 均未入主头, 本刀只做分支)
+seg1 (upstream diff) DONE 2026-12-03T04:10Z: gaps G1 path-alias / G2 method+405 / G3 :param / G4 plugin-source faces;
+  upstream baseline 185e1e5 evidence: pkg/jsplugin/routing.go:26,797,849,999 router/plugin-router.go:72,320,402,434
+  local: src/channels/advancedcustom.js:95,127,155,163,446 src/channel_registry_gap008.js:77 src/index.js:2329,6088

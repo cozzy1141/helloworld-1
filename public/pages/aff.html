@@ -1,0 +1,56 @@
+<!-- 邀请管理页面 -->
+<section id="view-aff" class="view-section">
+    <div class="section-header">
+        <h2 class="section-title" data-i18n-zh="邀请管理" data-i18n-en="Referrals">邀请管理</h2>
+        <div class="section-desc" data-i18n-zh="邀请好友注册，赚取额外收益" data-i18n-en="Invite friends and earn rewards.">邀请好友注册，赚取额外收益</div>
+    </div>
+
+    <!-- 收益统计 -->
+    <div class="aff-stats-grid">
+        <div class="aff-stat-card">
+            <div class="aff-stat-label" data-i18n-zh="可划转收益" data-i18n-en="Available rewards">可划转收益</div>
+            <div class="aff-stat-value" id="aff-quota-display">$0.00</div>
+            <button class="btn-action btn-compact aff-transfer-btn" data-action="aff-transfer">
+                <svg class="btn-icon-left" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+                <span data-i18n-zh="划转到余额" data-i18n-en="Transfer to balance">划转到余额</span>
+            </button>
+        </div>
+        <div class="aff-stat-card">
+            <div class="aff-stat-label" data-i18n-zh="累计总收益" data-i18n-en="Total rewards">累计总收益</div>
+            <div class="aff-stat-value" id="aff-history-display">$0.00</div>
+        </div>
+        <div class="aff-stat-card">
+            <div class="aff-stat-label" data-i18n-zh="已邀请人数" data-i18n-en="People invited">已邀请人数</div>
+            <div class="aff-stat-value" id="aff-count-display">0</div>
+        </div>
+    </div>
+
+    <!-- 邀请码与链接 -->
+    <div class="aff-invite-area">
+        <div class="aff-invite-title" data-i18n-zh="您的专属邀请链接" data-i18n-en="Your referral link">您的专属邀请链接</div>
+        <div class="aff-input-group aff-input-row">
+            <input type="text" id="aff-link-input" class="aff-link-input" readonly placeholder="加载中..." data-i18n-placeholder-zh="加载中..." data-i18n-placeholder-en="Loading...">
+            <button class="btn-action btn-compact aff-copy-btn" data-action="copy-aff-link">
+                <span data-i18n-zh="复制链接" data-i18n-en="Copy link">复制链接</span>
+            </button>
+        </div>
+        <div class="aff-code-row">
+            <span class="aff-code-label" data-i18n-zh="邀请码:" data-i18n-en="Invite code:">邀请码:</span>
+            <div class="token-key-cell" id="aff-code-bubble" data-action="copy-aff-code">
+                <span id="aff-code-display" class="aff-code-text">--</span>
+                <svg class="copy-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+            </div>
+        </div>
+    </div>
+
+    <!-- 奖励说明 -->
+    <div class="reward-description">
+        <h3 data-i18n-zh="奖励细则" data-i18n-en="Reward rules">奖励细则</h3>
+        <ul class="reward-list">
+            <li data-i18n-zh="邀请好友注册，当好友进行充值时，您将获得相应比例的返利奖励。" data-i18n-en="Invite friends to register. When they top up, you earn a percentage reward.">邀请好友注册，当好友进行充值时，您将获得相应比例的返利奖励。</li>
+            <li data-i18n-zh="返利收益将以额度形式发放至您的“可划转收益”中。" data-i18n-en="Rewards are issued as credits into your available balance.">返利收益将以额度形式发放至您的“可划转收益”中。</li>
+            <li data-i18n-zh="您可以通过“划转到余额”功能，将收益实时转入账户余额，用于支付 API 账单。" data-i18n-en="Use “Transfer to balance” to move rewards into your account for API usage.">您可以通过“划转到余额”功能，将收益实时转入账户余额，用于支付 API 账单。</li>
+            <li data-i18n-zh="邀请的好友越多，获得的奖励越丰厚。" data-i18n-en="Invite more friends to unlock greater rewards.">邀请的好友越多，获得的奖励越丰厚。</li>
+        </ul>
+    </div>
+</section>

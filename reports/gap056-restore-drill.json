@@ -1,0 +1,57 @@
+{
+  "drill": "GAP-056 D1 -> R2 restore",
+  "performed_at_utc": "2026-11-29T12:13:38+00:00",
+  "source_fixture": "tmp/gap056-backup-drill.json (checksummed logical dump produced by tests/test_gap056_data_ops.mjs from a fresh D1 containing 1 type-2 log and its quota_data row)",
+  "r2_binding": "BACKUPS",
+  "backup_object_key": "d1/2026/11/newapi-20261129T112121Z-d12e4c3d3d77.json",
+  "manifest_key": "d1/latest.json",
+  "restore_steps": [
+    "node scripts/restore_drill.mjs <backup.json>  # isolated SQLite replica: schema.sql + checksum verify + replay + row-count compare",
+    "node scripts/restore_drill.mjs <backup.json> --wrangler-db <fresh-local-db>  # optional replay into a fresh local D1 via wrangler"
+  ],
+  "result": {
+    "drill": "GAP-056 D1 -> R2 restore",
+    "ok": true,
+    "timestamp": "20261129T112121Z",
+    "checksum": "d12e4c3d3d77eaf50409743a3b296b2d56eddfa549a7710ea4f828e0921ff190",
+    "mode": "isolated-sqlite",
+    "database": "/tmp/gap056-restore-wTaukj/restored.sqlite",
+    "tables": {
+      "users": {
+        "expected": 0,
+        "actual": 0,
+        "ok": true
+      },
+      "tokens": {
+        "expected": 0,
+        "actual": 0,
+        "ok": true
+      },
+      "logs": {
+        "expected": 1,
+        "actual": 1,
+        "ok": true
+      },
+      "quota_data": {
+        "expected": 1,
+        "actual": 1,
+        "ok": true
+      },
+      "channels": {
+        "expected": 0,
+        "actual": 0,
+        "ok": true
+      },
+      "options": {
+        "expected": 0,
+        "actual": 0,
+        "ok": true
+      },
+      "perf_metrics": {
+        "expected": 0,
+        "actual": 0,
+        "ok": true
+      }
+    }
+  }
+}

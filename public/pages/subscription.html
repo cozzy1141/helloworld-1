@@ -1,0 +1,49 @@
+<section id="view-subscription" class="view-section">
+    <div class="section-header">
+        <div class="section-header-row">
+            <div>
+                <h2 class="section-title" data-i18n-zh="订阅" data-i18n-en="Subscriptions">订阅</h2>
+                <div class="section-desc" data-i18n-zh="订阅用量、到期时间与可用计划" data-i18n-en="Subscription usage, expiry and available plans">订阅用量、到期时间与可用计划</div>
+            </div>
+            <button type="button" class="btn-text btn-text-outline" data-action="sub-refresh" data-i18n-zh="刷新" data-i18n-en="Refresh">刷新</button>
+        </div>
+    </div>
+
+    <!-- 我的订阅：GET /api/subscription/self -->
+    <div class="settings-card">
+        <h3 class="card-title" data-i18n-zh="我的订阅" data-i18n-en="My subscriptions">我的订阅</h3>
+        <div id="sub-mine" class="sub-list">
+            <div class="empty-state" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</div>
+        </div>
+    </div>
+
+    <!-- 可用计划：GET /api/subscription/plans -->
+    <div class="settings-card">
+        <h3 class="card-title" data-i18n-zh="订阅计划" data-i18n-en="Plans">订阅计划</h3>
+        <div id="sub-plans" class="sub-grid"></div>
+        <div id="sub-plans-empty" class="empty-state is-hidden" data-i18n-zh="暂无可购买的订阅计划" data-i18n-en="No plans are available">暂无可购买的订阅计划</div>
+    </div>
+
+    <!-- 购买：POST /api/subscription/{balance,epay,stripe,creem,waffo-pancake}/pay -->
+    <div id="sub-pay-modal" class="modal is-hidden">
+        <div class="modal-backdrop" data-action="sub-pay-cancel"></div>
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3 id="sub-pay-title" data-i18n-zh="购买订阅" data-i18n-en="Buy subscription">购买订阅</h3>
+                <button type="button" class="modal-close" data-action="sub-pay-cancel" aria-label="关闭" data-i18n-aria-label-zh="关闭" data-i18n-aria-label-en="Close">×</button>
+            </div>
+            <div class="modal-body">
+                <div id="sub-pay-summary" class="sub-summary"></div>
+                <div class="form-group">
+                    <label data-i18n-zh="支付方式" data-i18n-en="Payment method">支付方式</label>
+                    <div id="sub-pay-methods" class="topup-payment-methods"></div>
+                </div>
+                <div id="sub-pay-hint" class="field-hint"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn-modal-cancel" data-action="sub-pay-cancel" data-i18n-zh="取消" data-i18n-en="Cancel">取消</button>
+                <button type="button" class="btn-modal-primary" id="sub-pay-submit" data-action="sub-pay-submit" data-i18n-zh="支付" data-i18n-en="Pay">支付</button>
+            </div>
+        </div>
+    </div>
+</section>

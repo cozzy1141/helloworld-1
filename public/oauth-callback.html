@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n-title-zh="登录中..." data-i18n-title-en="Signing in...">登录中...</title>
+    <link rel="stylesheet" href="styles/shared.css">
+    <link rel="stylesheet" href="styles/oauth-callback.css">
+    <link rel="stylesheet" href="styles/upstream-theme.css">
+    <link rel="stylesheet" href="styles/theme-tokens.css">
+</head>
+<body>
+    <div class="ui-controls">
+        <button class="ui-control" type="button" data-lang-toggle data-lang-label-zh="zn" data-lang-label-en="en" data-lang-label-system-zh="系统" data-lang-label-system-en="System">en</button>
+    <select class="ui-control ui-lang-select" data-lang-select aria-label="Language"></select>
+        <button class="ui-control" type="button" data-theme-toggle data-theme-label-light-zh="日间" data-theme-label-light-en="Light" data-theme-label-dark-zh="夜间" data-theme-label-dark-en="Dark" data-theme-label-system-zh="系统" data-theme-label-system-en="System">Dark</button>
+    </div>
+    <div class="loading-container">
+        <div class="spinner"></div>
+        <div class="loading-text" id="status-text" data-i18n-zh="正在处理登录..." data-i18n-en="Processing login...">正在处理登录...</div>
+        <div class="error-text is-hidden" id="error-text"></div>
+    </div>
+
+    <script src="js/i18n.js"></script>
+<script src="js/preferences.js"></script>
+    <script src="js/oauth-callback.js"></script>
+</body>
+</html>

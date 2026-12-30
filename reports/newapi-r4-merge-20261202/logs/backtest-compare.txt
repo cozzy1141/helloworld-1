@@ -1,0 +1,8 @@
+# G3 1004 线回测双侧比对（merged 8791 vs base 8792）
+merged: total=1004 passed=1004 failed=0 skipped=0
+base: total=1004 passed=1004 failed=0 skipped=0
+fail names: merged=0 base=0 diff=[]
+skip names: merged=0 base=0 diff=[]
+pass names: merged=1004 base=1004 symmetric-diff=0
+PASS names diff list: []
+RESULT: GREEN (diff=0)

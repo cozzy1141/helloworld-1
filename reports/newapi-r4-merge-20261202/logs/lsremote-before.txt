@@ -1,0 +1,4 @@
+# 开工 ls-remote 自证 2026-12-02T11:33:41Z
+5ede693ac72af1ea59cf9bb0943f86ec382e1b87	refs/heads/main
+ede9ab9c63359649b631120ca284a2013bb3f466	refs/heads/migration/colab-20261126
+07c441f41865872f7ee835eda8a4a2bf86518e45	refs/heads/migration/r4-restore-20261202

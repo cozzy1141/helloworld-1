@@ -1,0 +1,142 @@
+{
+  "base": "http://127.0.0.1:8788",
+  "at": "2026-12-01T14:56:13.051Z",
+  "cases": [
+    {
+      "name": "E1a-chat-completions-anthropic-wire-nonstream",
+      "http": 200,
+      "bytes": 380,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": false
+      }
+    },
+    {
+      "name": "E1b-chat-completions-anthropic-wire-stream",
+      "http": 200,
+      "bytes": 918,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": true
+      }
+    },
+    {
+      "name": "E2a-messages-openai-wire-nonstream",
+      "http": 200,
+      "bytes": 317,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": false
+      }
+    },
+    {
+      "name": "E2b-messages-openai-wire-stream",
+      "http": 200,
+      "bytes": 893,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": true,
+        "content_block_start": true,
+        "content_block_delta": true,
+        "content_block_stop": true,
+        "message_delta": true,
+        "message_stop": true,
+        "chunk": false
+      }
+    },
+    {
+      "name": "E3a-responses-openai-wire-passthrough",
+      "http": 200,
+      "bytes": 86,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": false
+      }
+    },
+    {
+      "name": "E3b-responses-anthropic-wire-converted",
+      "http": 200,
+      "bytes": 606,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": false
+      }
+    },
+    {
+      "name": "E4-models-square-usage-admin",
+      "http": 200,
+      "bytes": 2361,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": false
+      }
+    },
+    {
+      "name": "E5-api-status",
+      "http": 200,
+      "bytes": 190,
+      "curl_exit": 0,
+      "curl_stderr": "",
+      "pass": true,
+      "markers": {
+        "message_start": false,
+        "content_block_start": false,
+        "content_block_delta": false,
+        "content_block_stop": false,
+        "message_delta": false,
+        "message_stop": false,
+        "chunk": false
+      }
+    }
+  ]
+}

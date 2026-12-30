@@ -1,0 +1,157 @@
+<!-- 安全中心：只暴露已接线的真实端点。
+     密码 / 2FA / Passkey / 登录会话 / 访问令牌；OAuth 绑定不在本页。 -->
+<style>
+    .settings-header { margin-bottom: 18px; }
+    .settings-header h2 { margin: 0 0 6px; font-size: 1.25rem; color: var(--text-primary, #222); }
+    .settings-header p { margin: 0; color: var(--text-secondary, #888); font-size: 13px; }
+    .security-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .security-card-full { grid-column: 1 / -1; }
+    .security-scope-list { display: flex; flex-wrap: wrap; gap: 8px; max-height: 180px; overflow-y: auto; padding: 8px; border: 1px solid var(--border-color, #ddd); border-radius: 6px; }
+    .security-scope-list label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+    .secret-box { margin: 12px 0; padding: 12px; border-radius: 6px; background: var(--bg-secondary, #f5f5f5); word-break: break-all; font-family: monospace; font-size: 12px; }
+    .security-muted { color: var(--text-secondary, #888); font-size: 12px; }
+    .security-table-wrap { overflow-x: auto; }
+    .security-table-wrap .data-table { min-width: 640px; }
+    .security-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 10px; font-size: 11px; border: 1px solid var(--border-color, #ddd); color: var(--text-secondary, #888); }
+    .security-session-ua { display: inline-block; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+</style>
+
+<div class="settings-container">
+    <div class="settings-header">
+        <h2 data-i18n-zh="安全中心" data-i18n-en="Security Center">安全中心</h2>
+        <p data-i18n-zh="管理密码、两步验证、Passkey、登录会话与面板访问令牌。" data-i18n-en="Manage your password, two-factor authentication, passkeys, login sessions and dashboard access tokens.">管理密码、两步验证、Passkey、登录会话与面板访问令牌。</p>
+    </div>
+
+    <div id="security-status" class="security-muted" role="status"></div>
+
+    <div class="security-grid">
+        <!-- 修改密码：PUT /api/user/self -->
+        <div class="settings-card">
+            <h3 class="card-title" data-i18n-zh="修改密码" data-i18n-en="Change password">修改密码</h3>
+            <form id="security-password-form" autocomplete="off">
+                <div class="form-group">
+                    <label for="security-current-password" data-i18n-zh="当前密码" data-i18n-en="Current password">当前密码</label>
+                    <input type="password" id="security-current-password" autocomplete="current-password" required>
+                </div>
+                <div class="form-group">
+                    <label for="security-new-password" data-i18n-zh="新密码" data-i18n-en="New password">新密码</label>
+                    <input type="password" id="security-new-password" autocomplete="new-password" required>
+                    <div class="field-hint" data-i18n-zh="8-20 个字符。" data-i18n-en="8-20 characters.">8-20 个字符。</div>
+                </div>
+                <div class="form-group">
+                    <label for="security-confirm-password" data-i18n-zh="确认新密码" data-i18n-en="Confirm new password">确认新密码</label>
+                    <input type="password" id="security-confirm-password" autocomplete="new-password" required>
+                </div>
+                <div class="form-actions">
+                    <button type="submit" class="btn-action" data-i18n-zh="更新密码" data-i18n-en="Update password">更新密码</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- 两步验证：GET /api/user/2fa/status + POST /api/user/2fa/* -->
+        <div class="settings-card">
+            <h3 class="card-title" data-i18n-zh="两步验证" data-i18n-en="Two-factor authentication">两步验证</h3>
+            <div id="twofa-status" class="security-muted"></div>
+            <div class="form-group" style="margin-top: 12px;">
+                <label for="twofa-password" data-i18n-zh="账户密码（用于二次确认）" data-i18n-en="Account password (step-up)">账户密码（用于二次确认）</label>
+                <input type="password" id="twofa-password" autocomplete="current-password">
+            </div>
+            <div class="form-group">
+                <label for="twofa-code" data-i18n-zh="验证器验证码" data-i18n-en="Authenticator code">验证器验证码</label>
+                <input type="text" id="twofa-code" inputmode="numeric" maxlength="8" autocomplete="one-time-code">
+            </div>
+            <div class="form-actions">
+                <button type="button" class="btn-action" data-action="twofa-setup" data-i18n-zh="设置验证器" data-i18n-en="Set up authenticator">设置验证器</button>
+                <button type="button" class="btn-action" data-action="twofa-enable" data-i18n-zh="启用" data-i18n-en="Enable">启用</button>
+                <button type="button" class="btn-modal-cancel" data-action="twofa-disable" data-i18n-zh="关闭两步验证" data-i18n-en="Disable 2FA">关闭两步验证</button>
+                <button type="button" class="btn-modal-cancel" data-action="twofa-backup" data-i18n-zh="重置备用码" data-i18n-en="Regenerate backup codes">重置备用码</button>
+            </div>
+            <div id="twofa-secret" class="secret-box is-hidden"></div>
+            <div id="twofa-backup" class="secret-box is-hidden"></div>
+        </div>
+
+        <!-- 通行密钥：GET/DELETE /api/user/passkey + register/verify 仪式 -->
+        <div class="settings-card">
+            <h3 class="card-title" data-i18n-zh="通行密钥（Passkey）" data-i18n-en="Passkey">通行密钥（Passkey）</h3>
+            <div id="passkey-status" class="security-muted"></div>
+            <div class="form-actions">
+                <button type="button" class="btn-action" id="passkey-add-btn" data-action="passkey-register" data-i18n-zh="添加 Passkey" data-i18n-en="Add passkey">添加 Passkey</button>
+                <button type="button" class="btn-modal-cancel" id="passkey-remove-btn" data-action="passkey-remove" data-i18n-zh="移除" data-i18n-en="Remove">移除</button>
+            </div>
+        </div>
+
+        <!-- 登录会话：GET /api/user/sessions + DELETE /:sid + POST revoke-others -->
+        <div class="settings-card security-card-full">
+            <h3 class="card-title" data-i18n-zh="登录会话" data-i18n-en="Login sessions">登录会话</h3>
+            <div class="form-actions">
+                <button type="button" class="btn-modal-cancel" data-action="session-revoke-others" data-i18n-zh="撤销其他会话" data-i18n-en="Revoke other sessions">撤销其他会话</button>
+            </div>
+            <div class="security-table-wrap">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n-zh="设备" data-i18n-en="Device">设备</th>
+                            <th data-i18n-zh="IP 地址" data-i18n-en="IP address">IP 地址</th>
+                            <th data-i18n-zh="最后活跃" data-i18n-en="Last active">最后活跃</th>
+                            <th data-i18n-zh="登录时间" data-i18n-en="Signed in">登录时间</th>
+                            <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="session-list"><tr><td colspan="5" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- 访问令牌：GET /api/user/access_tokens* + POST/PUT/DELETE -->
+        <div class="settings-card security-card-full">
+            <h3 class="card-title" data-i18n-zh="面板访问令牌" data-i18n-en="Dashboard access tokens">面板访问令牌</h3>
+            <p class="security-muted" data-i18n-zh="令牌仅创建时显示一次，请立即保存；作用域遵循当前角色权限。" data-i18n-en="A token is shown only once at creation; scopes are limited by your role.">令牌仅创建时显示一次，请立即保存；作用域遵循当前角色权限。</p>
+            <form id="access-token-form" autocomplete="off">
+                <div class="form-group">
+                    <label for="token-name" data-i18n-zh="令牌名称" data-i18n-en="Token name">令牌名称</label>
+                    <input type="text" id="token-name" maxlength="64" required>
+                </div>
+                <div class="form-group">
+                    <label for="token-expiry" data-i18n-zh="有效期" data-i18n-en="Expires after">有效期</label>
+                    <select id="token-expiry">
+                        <option value="7">7 天 / 7 days</option>
+                        <option value="30" selected>30 天 / 30 days</option>
+                        <option value="90">90 天 / 90 days</option>
+                        <option value="0" data-i18n-zh="永不过期" data-i18n-en="Never">永不过期</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label data-i18n-zh="作用域" data-i18n-en="Scopes">作用域</label>
+                    <div id="token-scopes" class="security-scope-list"></div>
+                </div>
+                <div class="form-actions">
+                    <button type="submit" class="btn-action" data-i18n-zh="创建令牌" data-i18n-en="Create token">创建令牌</button>
+                </div>
+            </form>
+            <div id="token-created" class="secret-box is-hidden"></div>
+            <div class="security-table-wrap" style="margin-top:16px;">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th data-i18n-zh="名称" data-i18n-en="Name">名称</th>
+                            <th data-i18n-zh="前缀" data-i18n-en="Hint">前缀</th>
+                            <th data-i18n-zh="作用域" data-i18n-en="Scopes">作用域</th>
+                            <th data-i18n-zh="过期时间" data-i18n-en="Expires">过期时间</th>
+                            <th data-i18n-zh="最后使用" data-i18n-en="Last used">最后使用</th>
+                            <th data-i18n-zh="操作" data-i18n-en="Actions">操作</th>
+                        </tr>
+                    </thead>
+                    <tbody id="access-token-list"><tr><td colspan="6" data-i18n-zh="加载中..." data-i18n-en="Loading...">加载中...</td></tr></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="settings-card security-card-full">
+            <h3 class="card-title" data-i18n-zh="账户隐私" data-i18n-en="Account privacy">账户隐私</h3>
+            <p class="security-muted" data-i18n-zh="记录请求 IP 与通知偏好可在「个人设置 → 通知与隐私偏好」中调整。" data-i18n-en="Request IP logging and notification preferences are under Profile Settings.">记录请求 IP 与通知偏好可在「个人设置 → 通知与隐私偏好」中调整。</p>
+            <div class="form-actions">
+                <button type="button" class="btn-modal-cancel" data-action="account-delete" data-i18n-zh="注销账户" data-i18n-en="Delete account">注销账户</button>
+            </div>
+        </div>
+    </div>
+</div>

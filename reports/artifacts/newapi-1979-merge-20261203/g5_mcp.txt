@@ -1,0 +1,31 @@
+newapi 1979 合入刀 — G5 API Testing MCP 四工具实跑
+=====================================================
+工具: @cocaxcode/api-testing-mcp@0.14.3 (stdio, 42 tools) 经 @modelcontextprotocol/sdk Client 驱动
+目标: 合入侧活服务 http://127.0.0.1:8795 （合并后代码实跑）
+环境: env_create name=newapi-merge (group=global, vars={BASE_URL})
+
+四工具实跑结果:
+  request  GET /api/status      → 200  timing 132.31ms  body.success=true data.status=ok
+  request  GET /api/pricing     → 200  timing 36.89ms
+  request  GET /api/config      → 200  timing 27.18ms
+  request  GET /api/user/self   → 401  timing 31.72ms  {"success":false,"message":"unauthorized"}
+  assert   GET /api/status      → PASS 5/5  (status==200, body.success==true,
+                                            body.data.status=="ok", body.data.engine=="cloudflare-workers",
+                                            timing.total_ms>=0)  28.52ms
+  assert   GET /api/pricing     → PASS 3/3  (status==200, body.success==true, body.data exists)  47.58ms
+  flow_run status→pricing→config→ PASS 3/3 步骤全 200  (23.12 / 22.09 / 28.62ms)
+  load_test GET /api/status  concurrent=40 → 40/40 成功, 0 失败
+            total 792.78ms, 50.46 req/s
+            min 74.73  avg 515.70  p50 622.64  p95 719.90  p99 727.12  max 727.12 ms
+            状态码 200: 40 (100%)
+  load_test GET /api/pricing concurrent=20 → 20/20 成功, 0 失败
+            total 503.67ms, 39.71 req/s
+            min 73.64  avg 349.17  p50 379.46  p95 418.89  p99 418.89  max 418.89 ms
+            状态码 200: 20 (100%)
+
+辅助:
+  collection_save  newapi-merge-status / newapi-merge-pricing  (OK)
+  export_collection → /tmp/1979/collection/collection.json (2 requests)
+
+DB 校验: CANNOT-TELL（未验）。本次四工具为 HTTP 层实跑；MCP 自身集合/历史存储的持久化落库
+  未经独立核对，如实登记，不假装已验证。

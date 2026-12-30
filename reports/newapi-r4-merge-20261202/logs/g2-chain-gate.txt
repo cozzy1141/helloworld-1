@@ -1,0 +1,34 @@
+# G2 整链门禁（合并树 148 段）
+PASS G1 段数 == 148 :: pkg=148 run=148
+PASS G2 R4 三段位于链尾连续 3 段（③④⑥） :: 段号=[146,147,148]
+PASS G3 账法配平 PASS+FAIL+SKIP==段数 :: {"PASS":147,"FAIL":0,"SKIP":1,"total":148}
+PASS G4 FAIL 集为空 :: []
+PASS G5 SKIP 集恰为 {115}（不计 PASS） :: skip=[115] pass115=false
+PASS G6 内部 skip ⊆ 预登记 {63,119,121}（禁新 skip 洗成 PASS） :: [{"seg":63,"skipped":0,"line":"- end-to-end checks (set BILLING_E2E_BASE=http://127.0.0.1:8787 after wiring)"},{"seg":119,"skipped":0,"line":"test_gap032_route_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"},{"seg":121,"skipped":0,"line":"test_gap033_topup_matrix_e2e — BASE http://127.0.0.1:8971 unreachable (ECONNREFUSED); live assertions not run"}]
+PASS G6b 严格口径 PASS == 段数-1(段115)-预登记内部skip数 :: rc口径PASS=147 内部skip=[63,119,121] 严格PASS=144 期望=144
+PASS G7 R4 三段真跑 rc==0 :: rc=[0,0,0]
+PASS G8 rc_vector 与逐段行一致 :: consistent
+RESULT: GREEN
+rc=0
+
+# G2/G3 双侧账法比对（merged 148 vs base 145）
+PASS A 段数：被测 148 / 主头 145 :: under=148 mainpin=145
+PASS B 公共段(1..145)命令序列逐段相同 :: identical
+PASS C 公共段 rc 向量逐段相同（段 115 单列） :: seg115: under rc=2 mainpin rc=2 (SKIP-ENV)
+PASS D FAIL 集对称差为空 :: under=[] mainpin=[]
+PASS E PASS+FAIL+SKIP == 段数（双侧） :: under={"PASS":147,"FAIL":0,"SKIP":1,"total":148} mainpin={"PASS":144,"FAIL":0,"SKIP":1,"total":145}
+PASS F 内部 skip 段集 = 预登记 {63,119,121} 且双侧相同 :: under=[63,119,121] mainpin=[63,119,121]
+PASS H 严格口径 PASS（扣内部 skip；SKIP 不计 PASS） :: under=144/148 mainpin=141/145（rc口径 147/144）
+PASS G 段 115 双方均不计 PASS :: under_pass115=false mainpin_pass115=false
+RESULT: GREEN
+rc=0
+
+# 段 145–148 rc
+[{"seg":145,"rc":0,"cmd":"node tests/test_ssrf_ops_hatches.mjs"},{"seg":146,"rc":0,"cmd":"node tests/test_respdir_registry.mjs"},{"seg":147,"rc":0,"cmd":"node tests/test_responses_input_file.mjs"},{"seg":148,"rc":0,"cmd":"node tests/test_reasoning_effort.mjs"}]
+# 段 115 明细
+rc=2 skip_set_has_115=true pass_set_has_115=false
+# SKIP 逐名登记
+SKIP seg=115 rc=2 cmd=node tests/test_subscription_payment.mjs declared=needs live worker on :8787 (subscription/topup integration)
+# 严格口径
+rc口径 PASS=147 FAIL=0 SKIP=1 total=148
+严格口径 PASS=144/148 SKIP={115,63,119,121}

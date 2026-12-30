@@ -1,0 +1,21 @@
+newapi 1979 合入刀 — G2 入仓凭据守卫（148 段链 #142）
+=========================================================
+被测: tests/test_credential_scan_guard.mjs  (段 #142, test:unit 链第 142 段)
+扫描器: tools/scan-credentials.mjs
+
+结果:
+  守卫测试断言         52 / 52 ok,  rc=0
+  扫描器 --self-test    SELF-TEST-OK
+  全量扫描(已跟踪)     真凭据形态 0 条 / 扫描 855 文件 / 命中文件 242(全部为误报分类)
+
+命中来源分类:
+  - 报告命中(本刀 reports/artifacts): 真形态 0；证据文件均为计数/短号/耗时，无长 hex、无凭据。
+  - 源码命中(既有 tests/tools): 真形态 0；242 文件计为 noise(openai-sk-key/entropy-b64/entropy-hex/
+    conn-string-credential/auth-header-generic/long-token-like)，经分类器判为 误报(占位/哈希/字符表/内联资产)。
+
+hex 截断纪律: 报告与证据中的提交号一律取前 8 位(如 fdc627d2 / e7130ff8)，杜绝 64-hex 入仓。
+
+防御性(守卫未退化): 逐项植入合成假凭据(全大写 bearer / 纯 hex64 / padding base64 / Bot 头 /
+  X-Api-Key / 连接串口令 / JWT 三段式 / 40-hex 绑 api_key 大小写 / 无 padding base64(44) /
+  空用户名连接串) 均必变红；负向对照(非绑定 40-hex、无口令连接串、长 URL 路径)保持 rc=0；
+  移除后还原 rc=0；白名单 tests/fixtures/** 不误杀；探测无残留（git ls-files 干净）。

@@ -1,0 +1,5 @@
+lane: r4-restore-r1
+started_utc: 2026-12-02T09:19:55Z
+baseline_main_sha: 5ede693ac72af1ea59cf9bb0943f86ec382e1b87
+baseline_main_branch: main
+workdir: /work/newapi/lane-r4-restore-r1-20261202-091944

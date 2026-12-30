@@ -1,0 +1,506 @@
+{
+  "treeRoot": "/tmp/cgprep/main-wt",
+  "sut": "/tmp/cgprep/main-wt/tools/scan-credentials.mjs",
+  "trackedFiles": 703,
+  "scanned": 703,
+  "skippedBinary": 0,
+  "skippedLarge": 0,
+  "skippedAllowlist": 0,
+  "skippedMissing": 0,
+  "bytes": 9406806,
+  "totalHits": 77,
+  "realHits": 0,
+  "realHitList": [],
+  "byVerdict": {
+    "false-positive:sri-integrity-hash": 58,
+    "false-positive:placeholder": 4,
+    "false-positive:alphabet-constant": 3,
+    "false-positive:pem-header-only": 8,
+    "false-positive:inline-asset": 2,
+    "false-positive:implausibly-short-sk": 1,
+    "false-positive:invalid-pat-format": 1
+  },
+  "hitFiles": 16,
+  "perFile": {
+    "package-lock.json": 58,
+    "reports/newapi-history-cleanup-20261202.md": 1,
+    "src/auth/access_token.js": 1,
+    "src/channels/vertex.js": 1,
+    "src/images.js": 1,
+    "src/verification.js": 1,
+    "tests/backtest.py": 1,
+    "tests/r6_red_baseline_probe.mjs": 1,
+    "tests/test_channel_vertex.mjs": 3,
+    "tests/test_gap003_module.mjs": 1,
+    "tests/test_gap005_module_bedrock.mjs": 1,
+    "tests/test_gap006_vertex.mjs": 3,
+    "tests/test_native_channel_adapters.mjs": 1,
+    "tests/test_playground.mjs": 1,
+    "tests/test_ssrf_r6_fix.mjs": 1,
+    "tools/scan-credentials.mjs": 1
+  },
+  "hits": [
+    {
+      "file": "package-lock.json",
+      "line": 17,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 43,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 60,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 77,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 94,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 111,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 128,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 141,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 203,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 220,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 237,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 254,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 288,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 305,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 356,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 373,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 407,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 441,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 458,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 475,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 492,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 509,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 526,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 594,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 604,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 627,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 650,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 704,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 721,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 755,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 772,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 789,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 806,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 823,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 863,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 886,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 909,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 955,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 978,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1001,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1024,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1101,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1131,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1138,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1159,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1178,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1191,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1219,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1229,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1296,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1332,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1359,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1408,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1421,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1439,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1449,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1529,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "package-lock.json",
+      "line": 1543,
+      "category": "long-token-like",
+      "verdict": "false-positive:sri-integrity-hash"
+    },
+    {
+      "file": "reports/newapi-history-cleanup-20261202.md",
+      "line": 63,
+      "category": "aws-access-key-id",
+      "verdict": "false-positive:placeholder"
+    },
+    {
+      "file": "src/auth/access_token.js",
+      "line": 543,
+      "category": "long-token-like",
+      "verdict": "false-positive:alphabet-constant"
+    },
+    {
+      "file": "src/channels/vertex.js",
+      "line": 125,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "src/images.js",
+      "line": 40,
+      "category": "long-token-like",
+      "verdict": "false-positive:inline-asset"
+    },
+    {
+      "file": "src/verification.js",
+      "line": 52,
+      "category": "long-token-like",
+      "verdict": "false-positive:alphabet-constant"
+    },
+    {
+      "file": "tests/backtest.py",
+      "line": 1526,
+      "category": "openai-sk-key",
+      "verdict": "false-positive:implausibly-short-sk"
+    },
+    {
+      "file": "tests/r6_red_baseline_probe.mjs",
+      "line": 24,
+      "category": "openai-sk-key",
+      "verdict": "false-positive:placeholder"
+    },
+    {
+      "file": "tests/test_channel_vertex.mjs",
+      "line": 25,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_channel_vertex.mjs",
+      "line": 178,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_channel_vertex.mjs",
+      "line": 181,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_gap003_module.mjs",
+      "line": 38,
+      "category": "long-token-like",
+      "verdict": "false-positive:inline-asset"
+    },
+    {
+      "file": "tests/test_gap005_module_bedrock.mjs",
+      "line": 138,
+      "category": "aws-access-key-id",
+      "verdict": "false-positive:placeholder"
+    },
+    {
+      "file": "tests/test_gap006_vertex.mjs",
+      "line": 26,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_gap006_vertex.mjs",
+      "line": 81,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_gap006_vertex.mjs",
+      "line": 82,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_native_channel_adapters.mjs",
+      "line": 218,
+      "category": "private-key-block",
+      "verdict": "false-positive:pem-header-only"
+    },
+    {
+      "file": "tests/test_playground.mjs",
+      "line": 59,
+      "category": "auth-header-bearer",
+      "verdict": "false-positive:invalid-pat-format"
+    },
+    {
+      "file": "tests/test_ssrf_r6_fix.mjs",
+      "line": 41,
+      "category": "openai-sk-key",
+      "verdict": "false-positive:placeholder"
+    },
+    {
+      "file": "tools/scan-credentials.mjs",
+      "line": 230,
+      "category": "long-token-like",
+      "verdict": "false-positive:alphabet-constant"
+    }
+  ]
+}

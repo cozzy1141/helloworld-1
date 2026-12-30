@@ -1,0 +1,100 @@
+{
+  "_format": "api-testing-mcp",
+  "exportedAt": "2026-12-02T04:06:46.669Z",
+  "count": 4,
+  "requests": [
+    {
+      "name": "ssrf-r2r3-ops/channel-models-admin",
+      "request": {
+        "method": "GET",
+        "url": "http://127.0.0.1:18791/api/channel/models",
+        "headers": {
+          "accept": "application/json"
+        }
+      },
+      "tags": [
+        "ssrf-r2r3-ops",
+        "channel",
+        "expect-200",
+        "session-cookie-injected-at-runtime"
+      ],
+      "createdAt": "2026-12-02T04:06:46.643Z",
+      "updatedAt": "2026-12-02T04:06:46.643Z"
+    },
+    {
+      "name": "ssrf-r2r3-ops/channel-models-unauth",
+      "request": {
+        "method": "GET",
+        "url": "http://127.0.0.1:18791/api/channel/models"
+      },
+      "tags": [
+        "ssrf-r2r3-ops",
+        "channel",
+        "expect-401"
+      ],
+      "createdAt": "2026-12-02T04:06:46.618Z",
+      "updatedAt": "2026-12-02T04:06:46.618Z"
+    },
+    {
+      "name": "ssrf-r2r3-ops/channel-create-private-rejected",
+      "request": {
+        "method": "POST",
+        "url": "http://127.0.0.1:18791/api/channel",
+        "headers": {
+          "content-type": "application/json",
+          "accept": "application/json"
+        },
+        "body": {
+          "name": "g5-private-target",
+          "type": 1,
+          "key": "sk-g5-placeholder",
+          "base_url": "http://10.0.0.5:8080/v1",
+          "models": "gpt-4o-mini",
+          "group": "default"
+        }
+      },
+      "tags": [
+        "ssrf-r2r3-ops",
+        "channel",
+        "ssrf-gate",
+        "expect-envelope-reject",
+        "private-ip-denied",
+        "session-cookie-injected-at-runtime",
+        "placeholder-key"
+      ],
+      "createdAt": "2026-12-02T07:27:00.000Z",
+      "updatedAt": "2026-12-02T07:27:00.000Z"
+    },
+    {
+      "name": "ssrf-r2r3-ops/channel-create-public-allowed",
+      "request": {
+        "method": "POST",
+        "url": "http://127.0.0.1:18791/api/channel",
+        "headers": {
+          "content-type": "application/json",
+          "accept": "application/json"
+        },
+        "body": {
+          "name": "g5-public-target",
+          "type": 1,
+          "key": "sk-g5-placeholder",
+          "base_url": "https://api.openai.com/v1",
+          "models": "gpt-4o-mini",
+          "group": "default"
+        }
+      },
+      "tags": [
+        "ssrf-r2r3-ops",
+        "channel",
+        "ssrf-gate",
+        "expect-success",
+        "public-target-allowed",
+        "session-cookie-injected-at-runtime",
+        "placeholder-key"
+      ],
+      "createdAt": "2026-12-02T07:27:00.000Z",
+      "updatedAt": "2026-12-02T07:27:00.000Z"
+    }
+  ],
+  "_note": "占位符集合：URL 指向本 lane 的 127.0.0.1 靶（非真实部署），session cookie 运行时注入、不落盘，key 为占位符。"
+}

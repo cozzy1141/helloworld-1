@@ -1,0 +1,31 @@
+CKPT newapi-1962-mergeprep-20261202 r2（主头漂移后复核）
+UTC: 2026-12-02T12:2xZ
+lane: /work/newapi/lane-1962prep-20261202-1850
+backend: remote (pi-remote 租约)；clone --filter=tree:0 --no-checkout --single-branch；-c gc.auto=0
+sparse --cone: .github public reports scripts src tests tools tmp   ← tmp 必须在，否则段142 git add -N 假红
+
+ls-remote 交付前复核（主头在刀内漂移一次，已重做门禁）:
+  migration/colab-20261126                  0c83732c8b4e5dccba6aca4ee258c7b749f143ee   ← R4 已落主头（开工时 ede9ab9c）
+  migration/unit-chain-115-unblock-20261202 2ee9c52087c920f84b1e6b735ba6058282c530fc   ← 本刀（redact+报告+回执）
+  migration/1962-mergeprep-20261202         7fa40c4（= 2ee9c52 rebase 到 0c83732c 后的 7 提交，树 d3881b9f）
+  migration/unit-chain-115-verify-20261202  1b9ccef70cd7deb72deb56f6baacc61ed21f92f5   ← 2039 复验，只读
+
+谱系校验: merge-tree d71953e8 4083a144 = cdc29d63（== 2039 报告引用的合入候选树）
+
+合入预演（两次主头都做，0 冲突）:
+  onto ede9ab9c  : 5 提交 0 冲突，预测树 8fa98dfa == 真 rebase 树（redact only）; 含报告 db6b509 → e16187f1（严格相等）
+  onto 0c83732c  : 7 提交 0 冲突，预测树 d3881b9f == 真 rebase 树（含 §8）—— 最终口径
+  merge-tree 输出均单行（无冲突段）→ 冲突数 0
+
+门禁（最终口径，新主头 0c83732c）:
+  G1 1 文件 / 52+ 3-；src tests package.json wrangler.toml schema.sql tools diff 空；报告与回执内 64-hex 计数 0
+  G2 段142 52/52 rc=0 / SELF-TEST-OK / scan 真形态 0；整链 148 段 rc=0；段115 SKIP-ENV 74/74（manifest==source，不计 PASS）
+     redact 前对照树 9c4d24c2: 段142 47 ok/5 fail rc=1；scan 真形态 1（reports/…unblock…md:84）
+  G3 段向量 147/148 逐位同，唯 115（主头 rc=2 → 候选 rc=0）；FAIL 集对称差 {115}，候选新增 0
+     1004: 主头 :8795 880/1004 (FAIL 121/SKIP 3) vs 候选 :8796 880/1004 (121/3)，名单 diff 0/0/0
+           新主头 src/tests vs ede9ab9c 逐字节同 → 按被测面恒等传递（未在新头重跑，已如实登记）
+  G4 隔离副本还原 R1 单点 → 47/5 rc=1；再 redact → 52/52 rc=0
+  G5 报告 §5：R4 之后串行合入 / --no-ff + merge-tree 预检 / 最小重跑集 6 条 / first-parent 树回退 + revert -m 1
+
+收尾: lane git status --short 空；临时 worktree 与 8795/8796 dev server 已清；未推主头、未合入、未改 src
+NEWAPI-1962-MERGEPREP-DONE (receipt r2)

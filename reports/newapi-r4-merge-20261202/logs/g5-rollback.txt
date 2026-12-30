@@ -1,0 +1,33 @@
+# G5 父树法回滚演练（不推送、不入主历史）
+before: HEAD=ddd08c1d62957cc170b11334a468b9897dab56ef tree=ca0d24480aa91194da58884ca34224f5f7720c98
+[detached HEAD fafc417] Revert "merge(r4-merge): R4 恢复合入主头 —— NQ-02 ③④⑥ 三套件登记回 test:unit（145→148 段）"
+ Date: Wed Dec 2 11:37:15 2026 +0000
+ 19 files changed, 1 insertion(+), 4017 deletions(-)
+ delete mode 100644 reports/.lane-r4-restore-start.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202.md
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/abl_A2.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/abl_A2_restore.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/abl_A3.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/abl_A3_restore.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/abl_A4.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/abl_A4_restore.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/chain-base-srv.json
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/chain-post-noservice.json
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/chain-post-srv.json
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/seg-115.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/seg-146.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/seg-147.txt
+ delete mode 100644 reports/newapi-r4-restore-20261202/logs/seg-148.txt
+ delete mode 100755 reports/newapi-r4-restore-20261202/scripts/fresh_side.sh
+ delete mode 100755 reports/newapi-r4-restore-20261202/scripts/run_chain.sh
+ delete mode 100644 reports/newapi-r4-restore-20261202/scripts/verify_chain.mjs
+revert_rc=0
+after : HEAD=fafc417d1390e713f2c86f14c5d9d919c77c2be3 tree=86a9f77d079d584f8cc89b50b89f40c0e7f9791a
+parent1(合入前主头)=ede9ab9c tree=86a9f77d079d584f8cc89b50b89f40c0e7f9791a
+revert_tree == main_tree: YES
+--- 回滚后 package.json 段数 / src,tests 树
+segs= 145
+src 8e935326452ce9ec7215452d58a6ed181cc4fdd0 vs 8e935326452ce9ec7215452d58a6ed181cc4fdd0
+tests ffda9c9ca205c42ec49ba2edc9d130ab5447a4da vs ffda9c9ca205c42ec49ba2edc9d130ab5447a4da
+--- git status:
+0

@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n-title-zh="首页" data-i18n-title-en="Home">首页</title>
+    <link rel="stylesheet" href="styles/shared.css">
+    <link rel="stylesheet" href="styles/index.css">
+    <link rel="stylesheet" href="styles/upstream-theme.css">
+    <link rel="stylesheet" href="styles/theme-tokens.css">
+</head>
+<body>
+    <div class="ui-controls">
+        <button class="ui-control" type="button" data-lang-toggle data-lang-label-zh="zn" data-lang-label-en="en" data-lang-label-system-zh="系统" data-lang-label-system-en="System">en</button>
+    <select class="ui-control ui-lang-select" data-lang-select aria-label="Language"></select>
+        <button class="ui-control" type="button" data-theme-toggle data-theme-label-light-zh="日间" data-theme-label-light-en="Light" data-theme-label-dark-zh="夜间" data-theme-label-dark-en="Dark" data-theme-label-system-zh="系统" data-theme-label-system-en="System">Dark</button>
+    </div>
+    <div class="ambient">
+        <span class="orb orb-one"></span>
+        <span class="orb orb-two"></span>
+        <span class="orb orb-three"></span>
+    </div>
+
+    <main class="hero">
+        <section class="hero-copy">
+            <span class="eyebrow reveal delay-1" data-i18n-zh="AI GATEWAY" data-i18n-en="AI GATEWAY">AI GATEWAY</span>
+            <h1 class="title reveal delay-2"><span id="brand-name">NewAPI Lite</span></h1>
+            <p id="brand-tagline" class="subtitle reveal delay-3" data-i18n-zh="统一接入模型、额度与账号管理，打造清晰可控的 API 入口。" data-i18n-en="Unify model access, quota, and account management with a clear, controlled API gateway.">统一接入模型、额度与账号管理，打造清晰可控的 API 入口。</p>
+            <div class="actions reveal delay-4">
+                <a class="btn primary" href="login.html" data-i18n-zh="进入登录" data-i18n-en="Go to Login">进入登录</a>
+                <a class="btn ghost" href="#features" data-i18n-zh="了解功能" data-i18n-en="Explore Features">了解功能</a>
+            </div>
+            <div class="note reveal delay-5" data-i18n-zh="点击进入登录页，注册或登录后即可进入控制台。" data-i18n-en="Open the login page to register or sign in, then head to the console.">点击进入登录页，注册或登录后即可进入控制台。</div>
+        </section>
+
+        <section class="feature-panel" id="features">
+            <div class="feature-card reveal delay-4">
+                <div class="feature-index">01</div>
+                <div>
+                    <h3 class="feature-title" data-i18n-zh="统一模型入口" data-i18n-en="Unified Model Access">统一模型入口</h3>
+                    <p class="feature-desc" data-i18n-zh="集中管理多模型与配额配置，保持调用策略清晰一致。" data-i18n-en="Centralize multi-model routing and quota policies with clarity.">集中管理多模型与配额配置，保持调用策略清晰一致。</p>
+                </div>
+            </div>
+            <div class="feature-card reveal delay-5">
+                <div class="feature-index">02</div>
+                <div>
+                    <h3 class="feature-title" data-i18n-zh="灵活登录方式" data-i18n-en="Flexible Authentication">灵活登录方式</h3>
+                    <p class="feature-desc" data-i18n-zh="支持账号注册、邮箱验证与第三方 OAuth 登录。" data-i18n-en="Offer account registration, email verification, and OAuth sign-ins.">支持账号注册、邮箱验证与第三方 OAuth 登录。</p>
+                </div>
+            </div>
+            <div class="feature-card reveal delay-6">
+                <div class="feature-index">03</div>
+                <div>
+                    <h3 class="feature-title" data-i18n-zh="用量可视化" data-i18n-en="Usage Visibility">用量可视化</h3>
+                    <p class="feature-desc" data-i18n-zh="登录后查看余额、模型定价与调用日志，掌握实时状态。" data-i18n-en="Review balance, pricing, and usage logs after sign-in.">登录后查看余额、模型定价与调用日志，掌握实时状态。</p>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script src="js/i18n.js"></script>
+<script src="js/preferences.js"></script>
+    <script src="js/index.js"></script>
+</body>
+</html>

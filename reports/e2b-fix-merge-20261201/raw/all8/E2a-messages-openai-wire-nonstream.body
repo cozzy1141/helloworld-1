@@ -1,0 +1,1 @@
+{"id":"msg_2912fc52-2220-46dc-af3c-5658010ce815","type":"message","role":"assistant","model":"gpt-4o-mini","content":[{"type":"text","text":"OPENAI_UPSTREAM_TEXT"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":13,"output_tokens":9,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}

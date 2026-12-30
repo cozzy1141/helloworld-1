@@ -1,0 +1,880 @@
+GET /config 200
+config apiName present
+GET /api/status ok
+status engine=cloudflare-workers
+GET /api/pricing 200
+pricing has models
+pricing.data is top-level array
+pricing has group_ratio + vendors
+pricing CORS header present
+models require auth (401)
+wrong password rejected
+admin login success
+session cookie issued
+oracle verifies session signature
+GET /api/user/self 200
+self uid == oracle uid
+GET /api/user/models list
+ratelimit: disposable user registered
+ratelimit: failures below limit are ordinary auth errors
+ratelimit: successful login clears the failure counter
+ratelimit: 20th failure is still a normal auth error
+ratelimit: 21st failure -> 429
+ratelimit: 429 carries Retry-After
+ratelimit: 429 body is the standard failure envelope
+ratelimit: correct password also blocked during active window
+ratelimit: other identifiers unaffected
+ratelimit: same identifier from another IP unaffected
+ratelimit: reset-token guessing blocked after 20 failures
+ratelimit: reset 429 carries Retry-After
+create token success
+token appears in list
+/v1/models with key
+/v1/models rejects bad key
+/v1/chat/completions 200
+completion has usage
+stream response 200
+stream content-type is text/event-stream
+stream cache-control no-cache
+stream CORS header present
+stream has multiple data frames
+stream ends with [DONE]
+all frames are chat.completion.chunk
+first frame carries delta.role=assistant
+streamed content frames present
+reassembled stream content echoes prompt
+a frame has finish_reason=stop
+include_usage emits a usage frame
+usage frame has empty choices
+usage frame totals > 0
+quota decreased after stream
+stream unknown-model returns JSON error, not SSE
+usage log recorded
+quota decreased after use
+redeem welcome code
+redeem code single-use
+redeem via key alias
+pwtest user registered
+password change via PUT /api/user/self
+password change rejects wrong old password
+login with new password works
+config exposes checkinEnabled
+checkin requires auth (401)
+GET checkin status 200
+checkin settings enabled + quota range
+checkin stats shape
+fresh user not checked in today
+POST checkin success
+checkin award within [min,max] (oracle)
+checkin_date is today (UTC, oracle)
+checkin quota credited exactly (oracle)
+duplicate checkin same day refused
+duplicate checkin did not double-credit (oracle)
+checked_in_today after checkin
+monthly record contains today with award
+checkin totals >= 1 / award
+checkin records hide user_id
+checkin system log recorded
+checkin invalid month falls back
+log stat requires auth (401)
+stat: token created
+stat: consume call ok
+stat oracle has consume + checkin logs
+log stat 200 + success
+log stat shape quota/rpm/tpm ints
+stat.quota = oracle (type=2 only)
+stat.rpm = oracle recent count
+stat.tpm = oracle recent token sum
+stat excludes checkin (type=1) quota
+stat filter model_name exact
+stat filter unknown model -> 0
+stat filter token_name exact
+stat filter group default
+stat filter unknown group -> 0
+stat filter % LIKE pattern
+stat future start_timestamp -> quota 0
+stat rpm/tpm ignore start/end (rolling 60s)
+stat zero-state all zero
+non-admin cannot list users (403)
+admin GET /api/user/ list
+admin list omits password_hash
+admin search users by keyword
+admin GET /api/user/:id
+admin create user
+created user status=1 & quota=1234 (column-order regression)
+created user has no password_hash
+admin cannot create peer admin
+manage add_quota add
+manage add_quota subtract
+manage add_quota override
+manage rejects non-positive delta
+quota change persisted
+manage disable user
+disabled user cannot login
+manage enable user
+re-enabled user can login
+admin PUT /api/user/ update
+updated email persisted
+admin audit trail recorded actions
+admin cannot manage peer admin
+admin delete user
+deleted user not found
+redemption: non-admin list forbidden (403)
+redemption: non-admin create forbidden (403)
+redemption: admin list envelope
+redemption: seeded codes visible
+redemption: reject empty name
+redemption: reject name >20 runes
+redemption: reject count <=0
+redemption: reject count >100
+redemption: reject non-positive quota
+redemption: reject past expiry
+redemption: batch create returns 3 keys
+redemption: keys are unique 32-hex
+redemption: search by keyword finds batch
+redemption: status=1 filter includes enabled codes
+redemption: detail by id
+redemption: detail exposes key not hash
+redemption: full update
+redemption: status_only disable
+redemption: disabled code cannot redeem
+redemption: status_only re-enable
+redemption: enabled code redeems
+redemption: quota credited (oracle +22222)
+redemption: single-use enforced (status 3)
+redemption: status=3 filter lists used code
+redemption: expired code rejected at redeem
+redemption: status=expired filter lists it
+redemption: batch delete
+redemption: batch-deleted codes gone
+redemption: delete-invalid returns count
+redemption: audit trail recorded
+exp-token never created
+exp-token future created
+exp-token past created
+exp-token never exposes expired_time
+exp-token future exposes expired_time
+exp-token past exposes expired_time
+token default expired_time == -1
+valid exp-token never: /v1/models 200
+valid exp-token never: completions 200
+valid exp-token future: /v1/models 200
+valid exp-token future: completions 200
+expired exp-token past: /v1/models 401
+expired exp-token past: completions 401
+expired exp-token past: error code ACCESS_TOKEN_EXPIRED
+expired exp-token past: error message mentions expired
+ip oracle: 10.20.30.40 in 10.20.30.0/24 == True
+ip oracle: 10.20.31.40 in 10.20.30.0/24 == False
+ip oracle: 203.0.113.9 in 203.0.113.9 == True
+ip oracle: 203.0.113.8 in 203.0.113.9 == False
+ip oracle: 2001:db8::5 in 2001:db8::/32 == True
+ip oracle: 2001:db9::5 in 2001:db8::/32 == False
+edge detector: Cloudflare 1xxx page is an edge block
+edge detector: Worker 403 JSON envelope is not an edge block
+edge detector: 401/429 never count as edge block
+ip-token-0 created with key
+ip-token-0 allow_ips echoed
+ip-token-0: /v1/models 200 (expect_allow=True)
+ip-token-0: completions 200
+ip-token-0: messages 200
+ip-token-0: responses 200
+ip-token-1 created with key
+ip-token-1 allow_ips echoed
+ip-token-1: /v1/models 403 (expect_allow=False)
+ip-token-1: completions 403
+ip-token-1: messages 403
+ip-token-1: responses 403
+ip-token-1: denial is access_denied/permission
+ip-token-2 created with key
+ip-token-2 allow_ips echoed
+ip-token-2: /v1/models 200 (expect_allow=True)
+ip-token-2: completions 200
+ip-token-2: messages 200
+ip-token-2: responses 200
+ip-token-3 created with key
+ip-token-3 allow_ips echoed
+ip-token-3: /v1/models 403 (expect_allow=False)
+ip-token-3: completions 403
+ip-token-3: messages 403
+ip-token-3: responses 403
+ip-token-3: denial is access_denied/permission
+ip-token-4 created with key
+ip-token-4 allow_ips echoed
+ip-token-4: /v1/models 200 (expect_allow=True)
+ip-token-4: completions 200
+ip-token-4: messages 200
+ip-token-4: responses 200
+ip-token-5 created with key
+ip-token-5 allow_ips echoed
+ip-token-5: /v1/models 403 (expect_allow=False)
+ip-token-5: completions 403
+ip-token-5: messages 403
+ip-token-5: responses 403
+ip-token-5: denial is access_denied/permission
+ip-token-nohdr: unresolvable client IP -> 403 (fail closed)
+ip-token-nohdr: reason mentions IP
+ip-token-open: no allowlist -> 200 regardless of IP
+ip-token-open: PUT allow_ips accepted
+ip-token-open: after PUT, allowed IP -> 200
+ip-token-open: after PUT, other IP -> 403
+delete token success
+2fa: create throwaway user
+2fa: pre-enroll password login succeeds
+2fa: pre-enroll session issued
+2fa: status endpoint 200
+2fa: initially disabled
+2fa: initially 0 backup codes
+2fa: setup rejects wrong password
+2fa: setup succeeds
+2fa: secret is base32 (32 chars)
+2fa: otpauth uri has params
+2fa: 4 backup codes XXXX-XXXX
+2fa: backup codes unique
+2fa: enable rejects wrong code
+2fa: not enabled after wrong code
+2fa: enable with oracle TOTP succeeds
+2fa: enabled after confirmation
+2fa: 4 unused backup codes after enable
+2fa: login requires second factor
+2fa: login challenge issued
+2fa: login/2fa rejects wrong code
+2fa: login/2fa with oracle TOTP succeeds
+2fa: login/2fa issues session
+2fa: issued session is valid
+2fa: login with backup code succeeds
+2fa: backup code consumption reduces count
+2fa: reused backup code rejected
+2fa: locked after repeated failures
+2fa: correct code refused while locked
+2fa: lockout message mentions too many attempts
+2fa: regenerate backup codes
+2fa: count reset after regenerate
+2fa: status never leaks secret
+2fa: disable rejects wrong password
+2fa: disable succeeds
+2fa: disabled after removal
+2fa: password-only login restored after disable
+2fa: status requires auth (401)
+channels: list requires auth (401)
+channels: normal user forbidden (403)
+channels: create high channel
+channels: plaintext key masked on create
+channels: models/group/weight/priority round-trip
+channels: create low channel
+channels: unknown fields ignored (whitelist)
+channels: empty name rejected
+channels: list contains created channels
+channels: list masks every key
+channels: search by keyword
+channels: detail returns channel
+channels: routing fixtures raised to max priority
+channels: oracle top tier is high-priority channel
+channels: gpt-4o-mini routed to oracle-predicted tier
+channels: model_mapping applied on upstream model
+channels: gpt-4o routed to oracle-predicted tier
+channels: disable channel
+channels: oracle excludes disabled channel
+channels: disabled channel no longer selected
+channels: batch disable
+channels: update channel
+channels: admin audit records channel ops
+multi-key: create pool with 3 keys
+multi-key: mode round-trips as polling
+multi-key: response previews every key (no plaintext)
+multi-key: status lists all keys
+multi-key: status previews are masked snapshots
+multi-key: relay exposes x-newapi-key-index
+multi-key: polling indices stay inside the pool
+multi-key: polling actually rotates keys
+multi-key: disable one key
+multi-key: disabled key is never selected
+multi-key: disable all keys
+multi-key: exhausted pool yields to lower priority
+multi-key: drained pool never served the request
+multi-key: exhausted pool fails closed with 503
+multi-key: enable all keys
+multi-key: delete one key shrinks the pool
+multi-key: update mode to random
+multi-key: 101 keys rejected
+multi-key: unknown mode rejected
+multi-key: key operations are audited
+autokey: option is exposed through /api/option/
+autokey: admin can enable the switch
+autokey: switch restored after the test
+channels: delete removes channel
+group ratio: admin reset config
+pricing group_ratio stays numeric (backward compat)
+pricing group_ratio_map is per-group dict (oracle)
+pricing usable_group lists selectable groups
+user/groups requires auth (401)
+user/groups returns {group:{ratio,desc}} map
+group list requires auth (401)
+group list rejects non-admin (403)
+GET group list includes default/vip/svip
+GET group ratio has both maps
+group ratio rejects negative value
+rejected ratio did not change config
+group ratio: set discounts
+pricing reflects new ratios
+group users created with assigned groups
+vip user group persisted
+default-group billing matches oracle (1x)
+vip-group billing matches oracle (0.5x)
+vip costs less than default at same usage (oracle)
+relay exposes x-newapi-group=default/vip
+relay exposes x-newapi-group-ratio 1 / 0.5 (oracle)
+token group: vip token created and returned
+token group overrides default user group for billing (0.5x oracle)
+token group: legacy auto stored as inherit
+token group: unknown group rejected at create
+token group: PUT group succeeds
+token group: PUT group keeps disabled status + new group
+token group: invalid PUT rejected without changing group
+group_group_ratio accepted
+group_group_ratio persisted (nested map)
+group_group_ratio override applied to vip viewer
+override billing matches oracle (0.2x)
+group ratio updates audited
+options: list requires auth (401)
+options: normal user forbidden (403)
+options: lists the five upstream ratio maps
+options: unknown key rejected
+options: negative ratio rejected
+options: update ModelRatio
+options: override persists and merges with catalog defaults
+pricing: reflects live ModelRatio override (2)
+pricing: exposes completion/cache/create ratios (upstream fields)
+options: relay bills with configured ModelRatio (oracle)
+options: update ModelPrice
+pricing: ModelPrice switches quota_type to fixed price
+options: fixed ModelPrice bills 5000 quota per request (oracle)
+options: rest_model_ratio succeeds
+options: reset restores catalog ratio + ratio billing
+messages: missing key 401
+messages: missing key Anthropic envelope
+messages: bad key 401 + authentication_error
+messages: non-stream 200
+messages: id has msg_ prefix
+messages: type=message role=assistant
+messages: model echoed
+messages: content is one text block
+messages: text echoes prompt (oracle)
+messages: stop_reason=end_turn stop_sequence=null
+messages: usage input_tokens/output_tokens are ints > 0
+messages: quota delta matches oracle (1x)
+messages: usage log records anthropic protocol
+messages: model not allowed 403 + permission_error
+messages: unknown model 400 + not_found_error
+limits: whitespace-padded entry admitted
+limits: token view echo is normalized
+limits: usage map agrees with enforcement
+limits: unlisted model still 403
+limits: blank non-empty config fails closed (403)
+limits: empty config unrestricted
+messages stream: 200 + text/event-stream
+messages stream: CORS header present
+messages stream: has event: lines
+messages stream: message_start first
+messages stream: has content_block_start
+messages stream: has content_block_delta
+messages stream: has content_block_stop
+messages stream: has message_delta
+messages stream: has message_stop
+messages stream: ends with message_stop (no [DONE])
+messages stream: text deltas reassemble prompt (oracle)
+messages stream: message_start carries input_tokens
+messages stream: message_delta carries output_tokens + stop_reason
+responses: missing key 401
+responses: missing key OpenAI envelope
+responses: bad key 401 + authentication_error
+responses: non-stream 200
+responses: id has resp_ prefix
+responses: object=response status=completed
+responses: model echoed
+responses: output is one message item
+responses: content is output_text block
+responses: output_text echoes prompt (oracle)
+responses: top-level output_text consistent
+responses: usage input/output/total are ints > 0
+responses: usage details cached_tokens/reasoning_tokens present
+responses: total_tokens == input+output (oracle)
+responses: quota delta matches oracle (1x)
+responses: usage log records responses protocol
+responses: model not allowed 403 + permission_error
+responses: unknown model 400 + invalid_request_error
+responses stream: 200 + text/event-stream
+responses stream: CORS header present
+responses stream: has event: lines
+responses stream: response.created first
+responses stream: has response.in_progress
+responses stream: has response.output_item.added
+responses stream: has response.content_part.added
+responses stream: has response.output_text.delta
+responses stream: has response.output_text.done
+responses stream: has response.content_part.done
+responses stream: has response.output_item.done
+responses stream: has response.completed
+responses stream: ends with response.completed (no [DONE])
+responses stream: text deltas reassemble prompt (oracle)
+responses stream: output_text.done matches reassembled (oracle)
+responses stream: response.completed carries usage + completed status
+oauth: config exposes githubClientId
+oauth state: 200 + success
+oauth state: data is raw string (frontend contract)
+oauth state: oracle verifies HMAC signature
+oauth state: purpose bound
+oauth state: carries aff + redirect_uri
+oauth state: nonce unique
+oauth state: nonce makes states unique
+oauth callback: repeat login same user id
+oaff: admin has aff_code
+oauth callback: bad state rejected (400)
+oauth callback: missing code rejected (400)
+oauth state: oracle rejects tampered signature
+email: config exposes verification flags
+email: send code rejects invalid email
+email: reset rejects invalid email
+email: send code success
+email: expires_in default 600
+email: code email echoed
+email: register with wrong code rejected
+email: verified user can log in
+email: reset unknown email returns success (anti-enumeration)
+email: reset with wrong token rejected
+email: reset token single-use (reuse rejected)
+email: send code rate-limited (429)
+usage: create bounded token ok
+usage: tokenView exposes allow_user_quota_query (new token default on)
+usage: 200 with code:true ok envelope
+usage: object=token_usage
+usage: name echoed
+usage: total_available == 4321 (oracle)
+usage: total_used == 0 (fresh token, oracle)
+usage: total_granted == available+used (oracle)
+usage: unlimited_quota false
+usage: model_limits map has both models (oracle)
+usage: model_limits_enabled true (oracle)
+usage: expires_at 0 for never-expire (oracle)
+usage: user_quota present for new token (oracle)
+usage: user_quota values are ints
+usage: CORS header present
+usage: missing key 401
+usage: bad key 401
+usage: wrong auth scheme 401
+usage: malformed (two spaces) 401
+usage: user_quota omitted when token opted out (oracle)
+usage: unlimited token total_available -1 (oracle)
+usage: unlimited token unlimited_quota true
+usage: unlimited token empty model_limits map
+usage: unlimited token model_limits_enabled false
+usage: PUT allow_user_quota_query ok
+usage: user_quota appears after opt-in toggle (oracle)
+usage: disabled token 401 (oracle)
+usage: expired token still readable (read-only, oracle)
+usage: expired token expires_at surfaced (oracle)
+logaudit: admin list requires auth (401)
+logaudit: normal user cannot list all logs (403)
+logaudit: normal user cannot read global stat (403)
+logaudit: normal user cannot clean logs (403)
+logaudit: self range >365d refused (upstream limitLogTimeRange)
+logaudit: dedicated channel for the audit consume call
+logaudit: consume call for audit log ok
+logaudit: audit consume call attributed to a live channel
+logaudit: admin list 200 with page/total/items
+logaudit: list rows carry username (join) and channel (upstream field)
+logaudit: list ordered by id desc
+logaudit: token_name filter
+logaudit: model_name exact filter
+logaudit: % value becomes a LIKE pattern (upstream)
+logaudit: username filter (subquery)
+logaudit: group filter
+logaudit: type filter keeps consume log
+logaudit: type filter excludes wrong type
+logaudit: channel filter returns only that channel
+logaudit: future start_timestamp -> empty page
+logaudit: page_size capped at 100
+logaudit: page 2 offset returns one row
+logaudit: global stat quota == oracle sum
+logaudit: global stat shape
+logaudit: global stat username filter
+logaudit: token logs 200 with upstream envelope
+logaudit: token logs scoped to that token
+logaudit: token logs expose channel field
+logaudit: token logs missing key 401
+logaudit: token logs bad key 401
+logaudit: token logs wrong scheme 401
+logaudit: disabled token logs 401 (TokenAuthReadOnly)
+logexport: /config advertises export flags
+logexport: /api/status advertises export flags
+reqid: token for correlation probe created
+reqid: relay response carries 39-char X-Oneapi-Request-Id
+reqid: /api/status response carries an id
+reqid: ids differ per request
+reqid: 401 error response carries an id
+reqid: 401 body repeats the header id (openai envelope)
+reqid: 401 body id is a well-formed correlation id
+reqid: unknown-model 400 body carries the id
+reqid: anthropic 401 body carries the id
+reqid: gemini 401 body carries the id
+reqid: client-supplied id is ignored
+reqid: admin log lookup by request_id -> exactly one row
+reqid: correlated row carries token/model/channel
+reqid: self log view also filters by request_id
+reqid: global stat filters by request_id
+reqid: unknown id -> empty result
+logexport: self export content-type is NDJSON
+logexport: self export is a download (content-disposition)
+logexport: self export ends with an envelope carrying the count
+logexport: self export rows match the filter
+logexport: admin export NDJSON + trailer count matches rows
+logexport: admin export rows are newest-first
+logexport: admin export rows expose username + request_id
+logexport: lock is released after a completed export
+logexport: range beyond LOG_MAX_RANGE_DAYS refused
+logexport: self range beyond LOG_MAX_RANGE_DAYS refused
+logexport: self export requires a session (401)
+logexport: admin export requires a session (401)
+logexport: disposable user registered
+logexport: disposable user produced a log
+logexport: self export only returns the caller rows
+logexport: foreign username filter cannot widen a self export
+logexport: normal user cannot use the admin export (403)
+logaudit: cleanup preview 200 with target+count
+logaudit: preview target = now - 1 day (oracle)
+logaudit: preview rejects retention_days=0
+logaudit: preview requires a target
+logaudit: preview rejects future target
+logaudit: cleanup rejects negative retention
+logaudit: cleanup deletes old rows
+logaudit: cleanup is idempotent / converges to 0
+logaudit: admin list empty after cleanup
+logaudit: cleanup recorded in admin audit
+quota reserve: disposable user registered
+quota reserve: admin sets wallet to zero
+quota reserve: unlimited token created
+quota reserve: zero wallet + unlimited token -> 429 user quota
+quota reserve: rejected request leaves token used_quota at 0 (rollback)
+quota reserve: rejected request leaves wallet at 0
+quota reserve: wallet funded
+quota reserve: bounded token below reservation -> 429
+quota reserve: rejected request does not debit the bounded token
+quota reserve: /v1/messages rejects below reservation
+quota reserve: /v1/responses rejects below reservation
+quota reserve: exact-settlement request succeeds
+quota reserve: local usage matches oracle
+quota reserve: refund leaves exactly reserve-1 quota
+quota reserve: token used_quota equals actual cost
+quota reserve: wallet debited exactly the actual cost
+quota reserve: consumption log records actual cost
+quota reserve: follow-up request rejected before overdraft
+quota reserve: rejected follow-up leaves balance non-negative
+quota reserve: rejected follow-up is not billed
+mrl: anonymous GET rejected
+mrl: non-admin GET rejected
+mrl: config endpoint returns effective values + defaults
+mrl: /api/option/ exposes all five upstream keys
+mrl: option values are strings (upstream encoding)
+mrl: rejects invalid ModelRequestRateLimitDurationMinutes=0
+mrl: rejects invalid ModelRequestRateLimitDurationMinutes=1.5
+mrl: rejects invalid ModelRequestRateLimitCount=-1
+mrl: rejects invalid ModelRequestRateLimitSuccessCount=abc
+mrl: rejects invalid ModelRequestRateLimitEnabled=maybe
+mrl: rejects invalid ModelRequestRateLimitGroup={'vip': [1]}
+mrl: rejects invalid ModelRequestRateLimitGroup={'vip': [1, 0]}
+mrl: disposable groups registered
+mrl: enable persists
+mrl: duration persists
+mrl: global count persists
+mrl: global success persists
+mrl: group overrides persist
+mrl: effective config round-trips
+mrl: scoped group allows first two successes
+mrl: third success is blocked with 429 + rate_limit_error
+mrl: 429 carries Retry-After + reason=success
+mrl: total limit blocks the third attempt
+mrl: total 429 reason=total
+mrl: zero-wallet attempt fails on quota, not rate limit
+mrl: quota failure releases the success reservation
+mrl: the released slot is still a real success limit
+mrl: unknown model returns 400 (but consumes a total attempt)
+mrl: validation failure does not consume the success slot
+mrl: total still counts the rejected attempt
+mrl: /v1/messages success then 429 with Anthropic envelope
+mrl: /v1/responses shares the same subject bucket
+mrl: exhausted group does not throttle the default group
+mrl: global Count applies when no group override exists
+pxr: Responses object echoes previous_response_id
+pxr: chained request is billed once (consume log written)
+pxr: stateless cross-wire conversion rejects previous_response_id (400)
+pxr: rejected stateful conversion writes no consume log
+channel-health: channel without base_url fails locally
+channel-health: unknown channel id is 404
+channel-health: non-admin forbidden (403)
+channel-health: batch excludes channel without base_url
+channel-health: malformed ids rejected
+channel-health: batch fan-out is bounded (max 10)
+channel-health: balance endpoint admin-only (403)
+embeddings: pricing catalogue exposes ratio + embedding tag
+embeddings: token created
+embeddings: /v1/models lists embedding models
+embeddings: missing API key -> 401
+embeddings: unknown model -> 400 invalid_request_error
+embeddings: rejects empty string (400)
+embeddings: rejects empty array (400)
+embeddings: rejects mixed array (400)
+embeddings: rejects negative token id (400)
+embeddings: rejects dimensions 0 (400)
+embeddings: rejects bool dimensions (400)
+embeddings: rejects bad encoding (400)
+embeddings: ModelRatio override accepted
+embeddings: offline echo returns OpenAI list envelope
+embeddings: default vector length is model dimension
+embeddings: offline usage is prompt-only and >= 1
+embeddings: channel/group observability headers
+embeddings: prompt-only billing matches oracle
+embeddings: consume log has prompt tokens, zero completion quota
+embeddings: string batch returns one vector per input in order
+embeddings: token-array input bills its length
+embeddings: dimensions reduces vector size
+embeddings: base64 encoding is float32 (4 bytes/dim)
+embeddings: ada-002 uses its 1536 default dimension
+embeddings: dimensions rejected for non-v3 models (offline)
+embeddings: channel without base_url falls back to offline echo as direct
+embeddings: offline echo log records channel_id=0
+embeddings: token model whitelist enforced (403)
+embeddings: insufficient token quota -> 429 and no wallet charge
+embeddings: missing upstream usage falls back to estimate (3*10=30)
+embeddings: ModelRatio reset after backtest
+embeddings: pricing restored to 0.01
+moderations: pricing catalogue exposes ratio + moderation tag
+moderations: token created
+moderations: /v1/models lists moderation models
+moderations: missing API key -> 401
+moderations: unknown model -> 400 invalid_request_error
+moderations: rejects empty string (400)
+moderations: rejects empty array (400)
+moderations: rejects non-string element (400)
+moderations: rejects empty element (400)
+moderations: rejects non-string input (400)
+moderations: rejects over 128 inputs (400)
+moderations: ModelRatio override accepted
+moderations: offline echo returns OpenAI envelope with default model
+moderations: result has flagged/categories/category_scores
+moderations: offline usage is prompt-only
+moderations: observability headers (channel/flagged/results)
+moderations: prompt-only billing matches oracle
+moderations: consume log has prompt tokens, zero completion quota
+moderations: string batch returns one result per input
+moderations: omni echo includes category_applied_action (14 categories)
+moderations: deterministic offline echo is byte-stable
+moderations: token model whitelist enforced (403)
+moderations: insufficient token quota -> 429 and no wallet charge
+moderations: missing upstream usage falls back to estimate (3*10=30)
+moderations: ModelRatio reset after backtest
+moderations: pricing restored to 0.1
+rerank: pricing catalogue exposes ratio + rerank tag
+rerank: token created
+rerank: /v1/models lists rerank models
+rerank: missing API key -> 401
+rerank: unknown model -> 400 invalid_request_error
+rerank: rejects missing query (400)
+rerank: rejects empty query (400)
+rerank: rejects missing documents (400)
+rerank: rejects empty documents (400)
+rerank: rejects non-string document (400)
+rerank: rejects top_n 0 (400)
+rerank: rejects negative top_n (400)
+rerank: rejects fractional top_n (400)
+rerank: rejects bad return_documents (400)
+rerank: ModelRatio override accepted
+rerank: offline result envelope matches upstream RerankResponse
+rerank: relevant document ranked above irrelevant one
+rerank: return_documents includes original text
+rerank: offline usage is prompt-only
+rerank: offline billing matches independent oracle
+rerank: channel/group/quota observability headers
+rerank: consume log has prompt tokens, zero completion
+rerank: top_n truncates results
+rerank: token model whitelist enforced (403)
+rerank: insufficient token quota -> 429 and no wallet charge
+rerank: upstream results pass through
+rerank: upstream usage.total_tokens drives billing (7*10=70)
+rerank: missing upstream usage falls back to estimate
+rerank: ModelRatio reset after backtest
+images: pricing catalogue exposes fixed price (quota_type=1)
+images: token created
+images: /v1/models lists image models
+images: missing API key -> 401
+images: unknown model -> 400 invalid_request_error
+images: rejects missing prompt (400)
+images: rejects blank prompt (400)
+images: rejects non-string prompt (400)
+images: rejects n above MaxImageN (400)
+images: rejects negative n (400)
+images: rejects fractional n (400)
+images: rejects string n (400)
+images: rejects malformed size (400)
+images: rejects numeric size (400)
+images: rejects numeric quality (400)
+images: rejects bad response_format (400)
+images: rejects string stream (400)
+images: non-object body rejected (400)
+images: /v1/images/edits JSON body rejected (400 multipart)
+images: /v1/images/edits requires image file (400)
+images: /v1/images/variations -> 501 NOT_IMPLEMENTED
+images: ratio-only model -> 400 MODEL_PRICE_NOT_CONFIGURED, no charge
+images: offline echo returns OpenAI image envelope
+images: default response_format is a url data payload
+images: channel/group observability headers
+images: fixed-price billing matches the oracle (20000 quota)
+images: consume log records quota, zero completion tokens, image count
+images: n=3 b64_json returns three valid PNG payloads
+images: charge = price x 512x512 ratio(0.45) x n(3)
+images: dall-e-3 hd + 1792x1024 ratio = 3 (60000 quota)
+images: n=0 falls back to one image and one charge
+images: token model whitelist enforced (403)
+images: insufficient token quota -> 429 and no wallet charge
+images: upstream request still bills price x n (40000)
+audio: pricing catalogue exposes whisper/tts with audio tag
+audio: token created
+audio: /v1/models lists audio models
+audio: speech missing API key -> 401
+audio: transcriptions missing API key -> 401
+audio: speech rejects no model (400)
+audio: speech rejects no input (400)
+audio: speech rejects empty input (400)
+audio: speech rejects bad format (400)
+audio: speech rejects speed out of range (400)
+audio: speech rejects string speed (400)
+audio: speech unknown model -> 400
+audio: translations rejects verbose_json (400)
+audio: transcriptions rejects bad temperature (400)
+audio: transcriptions requires file (400)
+audio: speech returns 200 binary audio
+audio: speech observability headers
+audio: speech billing matches oracle (100 chars x 7.5 = 750)
+audio: transcriptions offline echo returns text
+audio: transcriptions billing matches oracle (min 1 token x 15 = 15)
+audio: verbose_json echo has task/segments
+audio: translations offline echo returns text and bills 15
+audio: consume log records audio request
+audio: token model whitelist enforced (403)
+audio: insufficient token quota -> 429 and no wallet charge
+gemini: token created
+gemini: /v1beta/models lists Gemini models
+gemini: ?key= authentication works
+gemini: /v1/models with x-goog-api-key authenticates and returns the Gemini shape
+gemini: /v1/models?key= authenticates and returns the Gemini shape
+gemini: /v1/models with Bearer keeps the OpenAI shape
+gemini: /v1/models?key= with an invalid key is rejected (401)
+gemini: bad key -> 401 Google envelope (UNAUTHENTICATED)
+gemini: unknown model -> 404 NOT_FOUND
+gemini: rejects missing contents (400 INVALID_ARGUMENT)
+gemini: rejects empty contents (400 INVALID_ARGUMENT)
+gemini: rejects non-array contents (400 INVALID_ARGUMENT)
+gemini: rejects bad role (400 INVALID_ARGUMENT)
+gemini: rejects empty parts (400 INVALID_ARGUMENT)
+gemini: rejects empty part (400 INVALID_ARGUMENT)
+gemini: rejects zero maxOutputTokens (400 INVALID_ARGUMENT)
+gemini: rejects candidateCount above bound (400 INVALID_ARGUMENT)
+gemini: rejects temperature above 2 (400 INVALID_ARGUMENT)
+gemini: rejects non-array tools (400 INVALID_ARGUMENT)
+gemini: rejects missing inline mimeType (400 INVALID_ARGUMENT)
+gemini: countTokens -> 404 NOT_FOUND (upstream parity)
+gemini: embedContent -> 501 UNIMPLEMENTED
+gemini: unknown action -> 404 NOT_FOUND
+gemini: offline echo returns candidates + usageMetadata
+gemini: channel/group observability headers
+gemini: billing matches the independent oracle
+gemini: consume log records model/tokens/group
+gemini: streamGenerateContent emits Gemini SSE frames (no [DONE])
+gemini: stream response carries SSE + relay headers
+gemini: token model whitelist enforced (403 PERMISSION_DENIED)
+gemini: insufficient quota -> 429 RESOURCE_EXHAUSTED and no wallet charge
+data: admin model series 200 + list
+data: this run produced rows
+data: created_at is hour-aligned (upstream ts - ts%3600)
+data: row exposes upstream QuotaDataItem fields
+data: models from this run are present
+data/users: admin 200 + list
+data/users: rows carry user_id/username
+data/users: totals agree with the model series
+data/self: admin 200 + own rows
+data/self: total == summed admin rows of /api/data/users
+data/self: rows tagged with the caller
+data/flow: admin 200 + list
+data/flow: rows expose token/group/channel/model fields
+data/flow: ordered by quota desc (upstream ORDER BY quota DESC)
+data/flow: totals agree with the model series
+data/flow: non-empty group + token name for live rows
+data: disposable user registered
+data: normal user login
+data: normal user denied on /api/data
+data: normal user denied on /api/data/users
+data: normal user denied on /api/data/flow
+data/self: normal user sees only their own (empty) usage
+data/flow/self: normal user sees only their own (empty) flow
+data/self: requires auth (401)
+data: unauthenticated admin route denied
+data: username filter isolates an inactive user (empty)
+data: username filter matches /api/data/self for admin
+data: default window (no params) succeeds
+data: ancient window returns no rows
+data: inverted range rejected with a clear message
+data: range wider than the 31-day cap rejected
+data: unknown sub-route 404
+data: non-GET rejected (404)
+completions: token created
+completions: /v1/models lists legacy completion models
+completions: missing API key -> 401
+completions: invalid API key -> 401
+completions: unknown model -> 400 invalid_request_error
+completions: rejects missing model (400)
+completions: rejects missing prompt (400)
+completions: rejects blank prompt (400)
+completions: rejects empty prompt array (400)
+completions: rejects n below range (400)
+completions: rejects n above range (400)
+completions: rejects negative max_tokens (400)
+completions: rejects temperature out of range (400)
+completions: rejects top_p out of range (400)
+completions: rejects mixed prompt types (400)
+completions: ModelRatio override accepted
+completions: offline echo returns text_completion envelope
+completions: choice carries text/logprobs/finish_reason
+completions: observability headers present
+completions: usage counts prompt + completion tokens
+completions: offline billing matches prompt+completion oracle
+completions: consume log records completion request
+completions: batch returns prompts x n choices in order
+completions: suffix appended to generated text
+completions: echo prepends prompt
+completions: stream returns text/event-stream
+completions: stream frames are text_completion objects
+completions: token model whitelist enforced (403)
+completions: insufficient quota -> 429
+pricing-sync: sources requires auth (401)
+pricing-sync: sources requires admin (403)
+pricing-sync: sources lists models.dev preset
+pricing-sync: fetch 200 with success test_result
+pricing-sync: fetched upstream model appears in prices table
+pricing-sync: apply succeeds
+pricing-sync: applied ratio reflected in /api/pricing
+pricing-sync: unknown field rejected
+pricing-sync: empty upstreams rejected
+pricing-sync: shared ModelRatio restored after test
+channel-priority: order requires auth (401)
+channel-priority: order requires admin (403)
+channel-priority: order 200 has revision + items
+channel-priority: 3 fixture channels created
+channel-priority: order reflects created priorities
+channel-priority: preview 200 with changes
+channel-priority: preview does not persist
+channel-priority: commit succeeds with new revision
+channel-priority: commit persists priority change
+channel-priority: c now ranks above b
+channel-priority: stale revision rejected (409)
+channel-priority: undo succeeds
+channel-priority: undo restores original priorities + revision
+GET / serves dashboard

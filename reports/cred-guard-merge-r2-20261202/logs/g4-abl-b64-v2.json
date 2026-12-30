@@ -1,0 +1,189 @@
+{
+  "sut": "/tmp/cgabl/abl-b64.mjs",
+  "seed": 20261202,
+  "rows": [
+    {
+      "id": "F1-upperBearer-1",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "auth-header-bearer",
+      "verdicts": "credential",
+      "sample": "BEAR…(len=39)"
+    },
+    {
+      "id": "F1-upperBearer-2",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "auth-header-bearer",
+      "verdicts": "credential",
+      "sample": "BEAR…(len=31)"
+    },
+    {
+      "id": "F1-upperBearer-3",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "auth-header-bearer",
+      "verdicts": "credential",
+      "sample": "BEAR…(len=47)"
+    },
+    {
+      "id": "F2-hex-1",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "entropy-hex",
+      "verdicts": "credential",
+      "sample": "1c30…(len=32)"
+    },
+    {
+      "id": "F2-hex-2",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "entropy-hex",
+      "verdicts": "credential",
+      "sample": "F8B4…(len=64)"
+    },
+    {
+      "id": "F2-hex-3",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "entropy-hex",
+      "verdicts": "credential",
+      "sample": "8b5f…(len=40)"
+    },
+    {
+      "id": "F3-base64-1",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "entropy-b64",
+      "verdicts": "credential",
+      "sample": "QZij…(len=50)"
+    },
+    {
+      "id": "F3-base64-2",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "entropy-b64",
+      "verdicts": "credential",
+      "sample": "resp…(len=71)"
+    },
+    {
+      "id": "F3-base64-3",
+      "expect": "RED",
+      "actual": "GREEN",
+      "ok": false,
+      "realHits": 0,
+      "cats": "-",
+      "verdicts": "-",
+      "sample": "QZEJ…(len=44)"
+    },
+    {
+      "id": "F4-botHeader-1",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "auth-header-generic",
+      "verdicts": "credential",
+      "sample": "Bot …(len=68)"
+    },
+    {
+      "id": "F4-botHeader-2",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "auth-header-generic",
+      "verdicts": "credential",
+      "sample": "bot …(len=36)"
+    },
+    {
+      "id": "F4-botHeader-3",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "auth-header-generic",
+      "verdicts": "credential",
+      "sample": "kE6E…(len=40)"
+    },
+    {
+      "id": "F5-connStr-1",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "conn-string-credential",
+      "verdicts": "credential",
+      "sample": "//pr…(len=59)"
+    },
+    {
+      "id": "F5-connStr-2",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "conn-string-credential",
+      "verdicts": "credential",
+      "sample": "mong…(len=59)"
+    },
+    {
+      "id": "F5-connStr-3",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "conn-string-credential",
+      "verdicts": "credential",
+      "sample": "//:b…(len=51)"
+    },
+    {
+      "id": "F6-jwt-1",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "jwt",
+      "verdicts": "credential",
+      "sample": "eyJ5…(len=104)"
+    },
+    {
+      "id": "F6-jwt-2",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 2,
+      "cats": "jwt,auth-header-bearer",
+      "verdicts": "credential",
+      "sample": "Bear…(len=86)"
+    },
+    {
+      "id": "F6-jwt-3",
+      "expect": "RED",
+      "actual": "RED",
+      "ok": true,
+      "realHits": 1,
+      "cats": "jwt",
+      "verdicts": "credential",
+      "sample": "eyJT…(len=73)"
+    }
+  ],
+  "mismatches": [
+    "F3-base64-3"
+  ]
+}

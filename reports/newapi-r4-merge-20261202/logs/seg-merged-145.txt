@@ -1,0 +1,17 @@
+== ① both gates closed: quiet posture + private target still 400 ==
+  ok  - posture report: zero WARN, exactly one INFO saying post-resolve is active
+  ok  - one report per isolate: a second startup report is memoised away
+  ok  - wiring: first request on a closed-posture isolate logs INFO only, request still served
+  ok  - private channel base_url still rejected with 400 through the real Worker
+
+== ② any gate open: exactly one WARN naming the gate ==
+  ok  - hatch A (SSRF_DNS_POST_RESOLVE off) -> one WARN naming it, says bypassed
+  ok  - hatch B (SSRF_ALLOW_PRIVATE_IP on) -> one WARN naming it
+  ok  - both hatches open -> two WARNs, one per gate, no INFO confirmation
+  ok  - wiring: request env with a hatch open logs the WARN once, response unchanged
+  ok  - runtime-default (no env, Node runner) is INFO, never a WARN
+  ok  - log lines carry the gate name and consequence, never a value or a URL
+
+10 passed, 0 failed
+(node:98548) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)

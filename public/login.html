@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title data-i18n-title-zh="登录" data-i18n-title-en="Login">登录</title>
+    <link rel="stylesheet" href="styles/shared.css">
+    <link rel="stylesheet" href="styles/login.css">
+    <script src="js/api.js"></script>
+    <link rel="stylesheet" href="styles/upstream-theme.css">
+    <link rel="stylesheet" href="styles/theme-tokens.css">
+</head>
+<body>
+
+<div class="ui-controls">
+    <button class="ui-control" type="button" data-lang-toggle data-lang-label-zh="zn" data-lang-label-en="en" data-lang-label-system-zh="系统" data-lang-label-system-en="System">en</button>
+    <select class="ui-control ui-lang-select" data-lang-select aria-label="Language"></select>
+    <button class="ui-control" type="button" data-theme-toggle data-theme-label-light-zh="日间" data-theme-label-light-en="Light" data-theme-label-dark-zh="夜间" data-theme-label-dark-en="Dark" data-theme-label-system-zh="系统" data-theme-label-system-en="System">Dark</button>
+</div>
+
+<div class="main-wrapper">
+    <div class="logo-area">
+        <h1 id="auth-title" data-login-zh="登录" data-login-en="Login" data-register-zh="注册" data-register-en="Register" data-twofa-zh="两步验证" data-twofa-en="Two-factor verification">登录</h1>
+        <p id="auth-subtitle" data-login-zh="欢迎回来" data-login-en="Welcome back" data-register-zh="创建账户" data-register-en="Create your account" data-twofa-zh="请输入验证器验证码或恢复码" data-twofa-en="Enter your authenticator code or a backup code"></p>
+    </div>
+
+    <!-- Login Form -->
+    <form id="loginForm" class="form-container active">
+        <label class="field-label" for="username" data-i18n-zh="用户名或邮箱" data-i18n-en="Username or email">用户名或邮箱</label>
+        <div class="input-group has-password-toggle">
+            <input type="text" id="username" name="username" required placeholder="用户名" autocomplete="username" data-i18n-placeholder-zh="用户名" data-i18n-placeholder-en="Username">
+        </div>
+        <label class="field-label" for="password" data-i18n-zh="密码" data-i18n-en="Password">密码</label>
+        <div class="input-group has-password-toggle">
+            <input type="password" id="password" name="password" required placeholder="密码" autocomplete="current-password" data-i18n-placeholder-zh="密码" data-i18n-placeholder-en="Password">
+            <button type="button" class="password-toggle" data-target="password" title="显示/隐藏密码" data-i18n-title-zh="显示/隐藏密码" data-i18n-title-en="Show/Hide password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="eye-icon"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+            </button>
+        </div>
+        <button type="submit" class="action-btn" data-i18n-zh="登 录" data-i18n-en="Sign In">登 录</button>
+    </form>
+
+    <!-- 登录第二因子（TOTP / 恢复码）：POST /api/user/login/2fa -->
+    <form id="twofaForm" class="form-container">
+        <label class="field-label" for="twofa-code" data-i18n-zh="验证码 / 恢复码" data-i18n-en="Code / backup code">验证码 / 恢复码</label>
+        <div class="input-group">
+            <input type="text" id="twofa-code" name="code" required autocomplete="one-time-code" autocapitalize="characters" maxlength="32" placeholder="123456" data-i18n-placeholder-zh="6 位验证码或恢复码" data-i18n-placeholder-en="6-digit code or backup code">
+        </div>
+        <button type="submit" class="action-btn" data-i18n-zh="验 证" data-i18n-en="Verify">验 证</button>
+        <div class="twofa-back">
+            <a href="#" id="twofa-back" data-i18n-zh="返回登录" data-i18n-en="Back to login">返回登录</a>
+        </div>
+    </form>
+
+    <!-- Register Form -->
+    <form id="registerForm" class="form-container">
+        <label class="field-label" for="reg-username" data-i18n-zh="用户名" data-i18n-en="Username">用户名</label>
+        <div class="input-group has-password-toggle">
+            <input type="text" id="reg-username" name="username" required placeholder="用户名（3-20字符）" maxlength="20" data-i18n-placeholder-zh="用户名（3-20字符）" data-i18n-placeholder-en="Username (3-20 chars)">
+        </div>
+        <label class="field-label" for="reg-email" data-i18n-zh="邮箱（可选）" data-i18n-en="Email (optional)">邮箱（可选）</label>
+        <div class="input-group has-password-toggle">
+            <input type="email" id="reg-email" name="email" placeholder="邮箱地址（可选）" autocomplete="email" data-i18n-placeholder-zh="邮箱地址（可选）" data-i18n-placeholder-en="Email (optional)">
+        </div>
+        <div class="input-group inline-group">
+            <input type="text" id="reg-verification-code" name="verification_code" placeholder="邮箱验证码" maxlength="6" class="input-flex" data-i18n-placeholder-zh="邮箱验证码" data-i18n-placeholder-en="Email code">
+            <button type="button" id="send-code-btn" class="action-btn send-code-btn" data-i18n-zh="发送验证码" data-i18n-en="Send code">发送验证码</button>
+        </div>
+        <label class="field-label" for="reg-password" data-i18n-zh="密码" data-i18n-en="Password">密码</label>
+        <div class="input-group has-password-toggle">
+            <input type="password" id="reg-password" name="password" required placeholder="密码（8-20字符）" autocomplete="new-password" data-i18n-placeholder-zh="密码（8-20字符）" data-i18n-placeholder-en="Password (8-20 chars)">
+            <button type="button" class="password-toggle" data-target="reg-password" title="显示/隐藏密码" data-i18n-title-zh="显示/隐藏密码" data-i18n-title-en="Show/Hide password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="eye-icon"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+            </button>
+        </div>
+        <label class="field-label" for="reg-password-confirm" data-i18n-zh="确认密码" data-i18n-en="Confirm password">确认密码</label>
+        <div class="input-group has-password-toggle">
+            <input type="password" id="reg-password-confirm" name="password_confirm" required placeholder="确认密码" autocomplete="new-password" data-i18n-placeholder-zh="确认密码" data-i18n-placeholder-en="Confirm password">
+            <button type="button" class="password-toggle" data-target="reg-password-confirm" title="显示/隐藏密码" data-i18n-title-zh="显示/隐藏密码" data-i18n-title-en="Show/Hide password">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" class="eye-icon"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+            </button>
+        </div>
+        <div class="input-group has-password-toggle">
+            <input type="text" id="reg-aff-code" name="aff_code" placeholder="邀请码（可选）" maxlength="20" data-i18n-placeholder-zh="邀请码（可选）" data-i18n-placeholder-en="Invite code (optional)">
+        </div>
+        <button type="submit" class="action-btn" data-i18n-zh="创建账号" data-i18n-en="Create Account">创建账号</button>
+    </form>
+
+    <div id="message-box"></div>
+
+    <!-- OAuth 登录区域 -->
+    <div class="oauth-login-section">
+        <div class="oauth-helper" data-i18n-zh="或使用第三方账号登录" data-i18n-en="Or sign in with">
+            或使用第三方账号登录
+        </div>
+        <button type="button" id="github-login-btn" class="oauth-btn github-btn" data-i18n-aria-label-zh="通过 GitHub 登录" data-i18n-aria-label-en="Sign in with GitHub">
+            <svg class="oauth-icon" width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M12 0c-6.626 0-12 5.373-12 12 0 5.302 3.438 9.8 8.207 11.387.599.111.793-.261.793-.577v-2.234c-3.338.726-4.033-1.416-4.033-1.416-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23.957-.266 1.983-.399 3.003-.404 1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222v3.293c0 .319.192.694.801.576 4.765-1.589 8.199-6.086 8.199-11.386 0-6.627-5.373-12-12-12z"/>
+            </svg>
+            <span data-i18n-zh="通过 GitHub 登录" data-i18n-en="Continue with GitHub">通过 GitHub 登录</span>
+        </button>
+    </div>
+
+    <div class="secondary-actions">
+        <span id="loginActions">
+            <a href="#" id="toggleRegister" data-i18n-zh="注册账号" data-i18n-en="Create account">注册账号</a> | 
+            <a href="reset-password.html" data-i18n-zh="忘记密码？" data-i18n-en="Forgot password?">忘记密码？</a>
+        </span>
+        <span id="registerActions" class="is-hidden"><a href="#" id="toggleLogin" data-i18n-zh="返回登录" data-i18n-en="Back to login">返回登录</a></span>
+    </div>
+</div>
+
+<script src="js/i18n.js"></script>
+<script src="js/preferences.js"></script>
+<script src="js/login.js?v=20261214"></script>
+
+</body>
+</html>

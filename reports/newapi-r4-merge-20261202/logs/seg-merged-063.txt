@@ -1,0 +1,27 @@
+  ok  - exactly the four upstream paths are owned
+  ok  - display config defaults match upstream
+  ok  - quota -> display amount (USD / CNY / TOKENS)
+  ok  - token scope is used when DisplayTokenStatEnabled (upstream default)
+  ok  - unlimited tokens report 1e8 and the token expiry
+  ok  - user scope when DisplayTokenStatEnabled=false
+  ok  - usage is in cents; a range overrides the cumulative used quota
+  ok  - parseUsageRange: absent, malformed, reversed, clamped, bounded
+  ok  - billingErrorBody keeps the upstream 200+error layout
+  ok  - integration: unrelated paths are ignored (null)
+  ok  - integration: subscription uses the calling token
+  ok  - integration: unlimited token reports 1e8
+  ok  - integration: usage (no dates) = token cumulative used, in cents
+  ok  - integration: usage with a date range sums logs for the user
+  ok  - integration: a date range covering admin usage is visible only to admins
+  ok  - integration: date-range usage follows the user, not the calling token
+  ok  - integration: user scope hard_limit = (quota + used) / unit
+  ok  - integration: authentication failures are OpenAI-shaped
+  ok  - integration: expired tokens are rejected
+  ok  - integration: bad date params -> 400, OPTIONS -> 204, POST -> 404
+  ok  - integration: fails closed when no authorize dependency is wired
+  ok  - integration: sumUsageLogs honours token/range filters
+  skip - end-to-end checks (set BILLING_E2E_BASE=http://127.0.0.1:8787 after wiring)
+
+== RESULT: 22 passed, 0 failed, 1 skipped ==
+(node:90167) ExperimentalWarning: SQLite is an experimental feature and might change at any time
+(Use `node --trace-warnings ...` to show where the warning was created)

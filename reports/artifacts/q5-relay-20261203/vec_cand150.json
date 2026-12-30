@@ -1,0 +1,12 @@
+{
+  "label": "CAND150",
+  "tree": "same-worktree",
+  "segments": 150,
+  "excluded": 0,
+  "pass": 145,
+  "partial": 2,
+  "fail": 0,
+  "skip": 3,
+  "fail_set": [],
+  "total_ms": 528989
+}

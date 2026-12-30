@@ -1,0 +1,317 @@
+# backtest · online
+
+- time: 2026-11-17T13:57:47.912252+00:00
+- result: **306/307**
+
+## Failures
+
+- channels: gpt-4o routed to oracle-predicted tier :: picked=12 expected=[36]
+
+## Checks
+
+- [✓] GET /config 200
+- [✓] config apiName present
+- [✓] GET /api/status ok
+- [✓] status engine=cloudflare-workers
+- [✓] GET /api/pricing 200
+- [✓] pricing has models
+- [✓] pricing.data is top-level array
+- [✓] pricing has group_ratio + vendors
+- [✓] pricing CORS header present
+- [✓] models require auth (401)
+- [✓] wrong password rejected
+- [✓] admin login success
+- [✓] session cookie issued
+- [✓] session token structure/payload valid (online)
+- [✓] GET /api/user/self 200
+- [✓] self uid == oracle uid
+- [✓] GET /api/user/models list
+- [✓] create token success
+- [✓] token appears in list
+- [✓] /v1/models with key
+- [✓] /v1/models rejects bad key
+- [✓] /v1/chat/completions 200
+- [✓] completion has usage
+- [✓] stream response 200
+- [✓] stream content-type is text/event-stream
+- [✓] stream cache-control no-cache
+- [✓] stream CORS header present
+- [✓] stream has multiple data frames
+- [✓] stream ends with [DONE]
+- [✓] all frames are chat.completion.chunk
+- [✓] first frame carries delta.role=assistant
+- [✓] streamed content frames present
+- [✓] reassembled stream content echoes prompt
+- [✓] a frame has finish_reason=stop
+- [✓] include_usage emits a usage frame
+- [✓] usage frame has empty choices
+- [✓] usage frame totals > 0
+- [✓] quota decreased after stream
+- [✓] stream unknown-model returns JSON error, not SSE
+- [✓] usage log recorded
+- [✓] quota decreased after use
+- [✓] redeem welcome code (online, already used OK)
+- [✓] redeem code single-use
+- [✓] redeem via key alias (online, already used OK)
+- [✓] pwtest user registered
+- [✓] password change via PUT /api/user/self
+- [✓] password change rejects wrong old password
+- [✓] login with new password works
+- [✓] config exposes checkinEnabled
+- [✓] checkin requires auth (401)
+- [✓] GET checkin status 200
+- [✓] checkin settings enabled + quota range
+- [✓] checkin stats shape
+- [✓] fresh user not checked in today
+- [✓] POST checkin success
+- [✓] checkin award within [min,max] (oracle)
+- [✓] checkin_date is today (UTC, oracle)
+- [✓] checkin quota credited exactly (oracle)
+- [✓] duplicate checkin same day refused
+- [✓] duplicate checkin did not double-credit (oracle)
+- [✓] checked_in_today after checkin
+- [✓] monthly record contains today with award
+- [✓] checkin totals >= 1 / award
+- [✓] checkin records hide user_id
+- [✓] checkin system log recorded
+- [✓] checkin invalid month falls back
+- [✓] log stat requires auth (401)
+- [✓] stat: token created
+- [✓] stat: consume call ok
+- [✓] stat oracle has consume + checkin logs
+- [✓] log stat 200 + success
+- [✓] log stat shape quota/rpm/tpm ints
+- [✓] stat.quota = oracle (type=2 only)
+- [✓] stat.rpm = oracle recent count
+- [✓] stat.tpm = oracle recent token sum
+- [✓] stat excludes checkin (type=1) quota
+- [✓] stat filter model_name exact
+- [✓] stat filter unknown model -> 0
+- [✓] stat filter token_name exact
+- [✓] stat filter group default
+- [✓] stat filter unknown group -> 0
+- [✓] stat filter % LIKE pattern
+- [✓] stat future start_timestamp -> quota 0
+- [✓] stat rpm/tpm ignore start/end (rolling 60s)
+- [✓] stat zero-state all zero
+- [✓] non-admin cannot list users (403)
+- [✓] admin GET /api/user/ list
+- [✓] admin list omits password_hash
+- [✓] admin search users by keyword
+- [✓] admin GET /api/user/:id
+- [✓] admin create user
+- [✓] created user status=1 & quota=1234 (column-order regression)
+- [✓] created user has no password_hash
+- [✓] admin cannot create peer admin
+- [✓] manage add_quota add
+- [✓] manage add_quota subtract
+- [✓] manage add_quota override
+- [✓] manage rejects non-positive delta
+- [✓] quota change persisted
+- [✓] manage disable user
+- [✓] disabled user cannot login
+- [✓] manage enable user
+- [✓] re-enabled user can login
+- [✓] admin PUT /api/user/ update
+- [✓] updated email persisted
+- [✓] admin audit trail recorded actions
+- [✓] admin cannot manage peer admin
+- [✓] admin delete user
+- [✓] deleted user not found
+- [✓] redemption: non-admin list forbidden (403)
+- [✓] redemption: non-admin create forbidden (403)
+- [✓] redemption: admin list envelope
+- [✓] redemption: seeded codes visible (online, purged OK)
+- [✓] redemption: reject empty name
+- [✓] redemption: reject name >20 runes
+- [✓] redemption: reject count <=0
+- [✓] redemption: reject count >100
+- [✓] redemption: reject non-positive quota
+- [✓] redemption: reject past expiry
+- [✓] redemption: batch create returns 3 keys
+- [✓] redemption: keys are unique 32-hex
+- [✓] redemption: search by keyword finds batch
+- [✓] redemption: status=1 filter includes enabled codes
+- [✓] redemption: detail by id
+- [✓] redemption: detail exposes key not hash
+- [✓] redemption: full update
+- [✓] redemption: status_only disable
+- [✓] redemption: disabled code cannot redeem
+- [✓] redemption: status_only re-enable
+- [✓] redemption: enabled code redeems
+- [✓] redemption: quota credited (oracle +22222)
+- [✓] redemption: single-use enforced (status 3)
+- [✓] redemption: status=3 filter lists used code
+- [✓] redemption: expired code rejected at redeem
+- [✓] redemption: status=expired filter lists it
+- [✓] redemption: batch delete
+- [✓] redemption: batch-deleted codes gone
+- [✓] redemption: delete-invalid returns count
+- [✓] redemption: audit trail recorded
+- [✓] exp-token never created
+- [✓] exp-token future created
+- [✓] exp-token past created
+- [✓] exp-token never exposes expired_time
+- [✓] exp-token future exposes expired_time
+- [✓] exp-token past exposes expired_time
+- [✓] token default expired_time == -1
+- [✓] valid exp-token never: /v1/models 200
+- [✓] valid exp-token never: completions 200
+- [✓] valid exp-token future: /v1/models 200
+- [✓] valid exp-token future: completions 200
+- [✓] expired exp-token past: /v1/models 401
+- [✓] expired exp-token past: completions 401
+- [✓] expired exp-token past: error code ACCESS_TOKEN_EXPIRED
+- [✓] expired exp-token past: error message mentions expired
+- [✓] delete token success
+- [✓] 2fa: create throwaway user
+- [✓] 2fa: pre-enroll password login succeeds
+- [✓] 2fa: pre-enroll session issued
+- [✓] 2fa: status endpoint 200
+- [✓] 2fa: initially disabled
+- [✓] 2fa: initially 0 backup codes
+- [✓] 2fa: setup rejects wrong password
+- [✓] 2fa: setup succeeds
+- [✓] 2fa: secret is base32 (32 chars)
+- [✓] 2fa: otpauth uri has params
+- [✓] 2fa: 4 backup codes XXXX-XXXX
+- [✓] 2fa: backup codes unique
+- [✓] 2fa: enable rejects wrong code
+- [✓] 2fa: not enabled after wrong code
+- [✓] 2fa: enable with oracle TOTP succeeds
+- [✓] 2fa: enabled after confirmation
+- [✓] 2fa: 4 unused backup codes after enable
+- [✓] 2fa: login requires second factor
+- [✓] 2fa: login challenge issued
+- [✓] 2fa: login/2fa rejects wrong code
+- [✓] 2fa: login/2fa with oracle TOTP succeeds
+- [✓] 2fa: login/2fa issues session
+- [✓] 2fa: issued session is valid
+- [✓] 2fa: login with backup code succeeds
+- [✓] 2fa: backup code consumption reduces count
+- [✓] 2fa: reused backup code rejected
+- [✓] 2fa: locked after repeated failures
+- [✓] 2fa: correct code refused while locked
+- [✓] 2fa: lockout message mentions too many attempts
+- [✓] 2fa: regenerate backup codes
+- [✓] 2fa: count reset after regenerate
+- [✓] 2fa: status never leaks secret
+- [✓] 2fa: disable rejects wrong password
+- [✓] 2fa: disable succeeds
+- [✓] 2fa: disabled after removal
+- [✓] 2fa: password-only login restored after disable
+- [✓] 2fa: status requires auth (401)
+- [✓] channels: list requires auth (401)
+- [✓] channels: normal user forbidden (403)
+- [✓] channels: create high channel
+- [✓] channels: plaintext key masked on create
+- [✓] channels: models/group/weight/priority round-trip
+- [✓] channels: create low channel
+- [✓] channels: unknown fields ignored (whitelist)
+- [✓] channels: empty name rejected
+- [✓] channels: list contains created channels
+- [✓] channels: list masks every key
+- [✓] channels: search by keyword
+- [✓] channels: detail returns channel
+- [✓] channels: oracle top tier is high-priority channel
+- [✓] channels: gpt-4o-mini routed to oracle-predicted tier
+- [✓] channels: model_mapping applied on upstream model
+- [✓] channels: disable channel
+- [✓] channels: oracle excludes disabled channel
+- [✓] channels: disabled channel no longer selected
+- [✓] channels: batch disable
+- [✓] channels: update channel
+- [✓] channels: admin audit records channel ops
+- [✓] channels: delete removes channel
+- [✓] group ratio: admin reset config
+- [✓] pricing group_ratio stays numeric (backward compat)
+- [✓] pricing group_ratio_map is per-group dict (oracle)
+- [✓] pricing usable_group lists selectable groups
+- [✓] user/groups requires auth (401)
+- [✓] user/groups returns {group:{ratio,desc}} map
+- [✓] group list requires auth (401)
+- [✓] group list rejects non-admin (403)
+- [✓] GET group list includes default/vip/svip
+- [✓] GET group ratio has both maps
+- [✓] group ratio rejects negative value
+- [✓] rejected ratio did not change config
+- [✓] group ratio: set discounts
+- [✓] pricing reflects new ratios
+- [✓] group users created with assigned groups
+- [✓] vip user group persisted
+- [✓] default-group billing matches oracle (1x)
+- [✓] vip-group billing matches oracle (0.5x)
+- [✓] vip costs less than default at same usage (oracle)
+- [✓] relay exposes x-newapi-group=default/vip
+- [✓] relay exposes x-newapi-group-ratio 1 / 0.5 (oracle)
+- [✓] group_group_ratio accepted
+- [✓] group_group_ratio persisted (nested map)
+- [✓] group_group_ratio override applied to vip viewer
+- [✓] override billing matches oracle (0.2x)
+- [✓] group ratio updates audited
+- [✓] messages: missing key 401
+- [✓] messages: missing key Anthropic envelope
+- [✓] messages: bad key 401 + authentication_error
+- [✓] messages: non-stream 200
+- [✓] messages: id has msg_ prefix
+- [✓] messages: type=message role=assistant
+- [✓] messages: model echoed
+- [✓] messages: content is one text block
+- [✓] messages: text echoes prompt (oracle)
+- [✓] messages: stop_reason=end_turn stop_sequence=null
+- [✓] messages: usage input_tokens/output_tokens are ints > 0
+- [✓] messages: quota delta matches oracle (1x)
+- [✓] messages: usage log records anthropic protocol
+- [✓] messages: model not allowed 403 + permission_error
+- [✓] messages: unknown model 400 + not_found_error
+- [✓] messages stream: 200 + text/event-stream
+- [✓] messages stream: CORS header present
+- [✓] messages stream: has event: lines
+- [✓] messages stream: message_start first
+- [✓] messages stream: has content_block_start
+- [✓] messages stream: has content_block_delta
+- [✓] messages stream: has content_block_stop
+- [✓] messages stream: has message_delta
+- [✓] messages stream: has message_stop
+- [✓] messages stream: ends with message_stop (no [DONE])
+- [✓] messages stream: text deltas reassemble prompt (oracle)
+- [✓] messages stream: message_start carries input_tokens
+- [✓] messages stream: message_delta carries output_tokens + stop_reason
+- [✓] responses: missing key 401
+- [✓] responses: missing key OpenAI envelope
+- [✓] responses: bad key 401 + authentication_error
+- [✓] responses: non-stream 200
+- [✓] responses: id has resp_ prefix
+- [✓] responses: object=response status=completed
+- [✓] responses: model echoed
+- [✓] responses: output is one message item
+- [✓] responses: content is output_text block
+- [✓] responses: output_text echoes prompt (oracle)
+- [✓] responses: top-level output_text consistent
+- [✓] responses: usage input/output/total are ints > 0
+- [✓] responses: usage details cached_tokens/reasoning_tokens present
+- [✓] responses: total_tokens == input+output (oracle)
+- [✓] responses: quota delta matches oracle (1x)
+- [✓] responses: usage log records responses protocol
+- [✓] responses: model not allowed 403 + permission_error
+- [✓] responses: unknown model 400 + invalid_request_error
+- [✓] responses stream: 200 + text/event-stream
+- [✓] responses stream: CORS header present
+- [✓] responses stream: has event: lines
+- [✓] responses stream: response.created first
+- [✓] responses stream: has response.in_progress
+- [✓] responses stream: has response.output_item.added
+- [✓] responses stream: has response.content_part.added
+- [✓] responses stream: has response.output_text.delta
+- [✓] responses stream: has response.output_text.done
+- [✓] responses stream: has response.content_part.done
+- [✓] responses stream: has response.output_item.done
+- [✓] responses stream: has response.completed
+- [✓] responses stream: ends with response.completed (no [DONE])
+- [✓] responses stream: text deltas reassemble prompt (oracle)
+- [✓] responses stream: output_text.done matches reassembled (oracle)
+- [✓] responses stream: response.completed carries usage + completed status
+- [✓] oauth: config exposes githubClientId
+- [✓] oauth state (online): enabled, raw string returned
+- [✓] oauth callback (online): bad state -> 400, no 5xx
+- [✓] GET / serves dashboard

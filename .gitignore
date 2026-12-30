@@ -1,0 +1,14 @@
+node_modules/
+.wrangler/
+.dev.vars
+.secrets/
+*.log
+.DS_Store
+__pycache__/
+*.pyc
+tmp/
+
+# 回测产物：由 tests/backtest.py 本地生成，正文会回显会话 cookie 与新建令牌 key，
+# 一律不入仓（2026-12-02 历史凭据清理；见 reports/newapi-history-cleanup-20261202.md）。
+reports/backtest-local.json
+reports/backtest-online.json

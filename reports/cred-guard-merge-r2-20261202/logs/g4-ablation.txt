@@ -1,0 +1,25 @@
+# G4 ablation (1945 independent matrix 18 / assertions 21)  executed 2026-12-02T06:09Z
+source sha256(tools/scan-credentials.mjs)=54255558416d68db537da5bbddae4ef8179d73a44baf3e3abd23e0db0556e04b
+variants generated in /tmp/cgabl (NOT committed): abl-hex (40-hex /i + no binding premise), abl-b64 ({40,}={1,2}), abl-conn (user {1,64})
+
+########## abl-hex
+MISMATCH: F2-hex-3
+FAIL  A09 40hex 小写凭据位置应红  expect=RED actual=GREEN
+FAIL  A10 40hex 大写凭据位置应红  expect=RED actual=GREEN
+#V6 19 PASS / 2 FAIL (total 21)
+FAILED: A09 40hex 小写凭据位置应红 | A10 40hex 大写凭据位置应红
+########## abl-b64
+MISMATCH: F3-base64-3
+FAIL  A18 无 padding base64(44) 应红  expect=RED actual=GREEN
+#V6 20 PASS / 1 FAIL (total 21)
+FAILED: A18 无 padding base64(44) 应红
+########## abl-conn
+MISMATCH: F5-connStr-3
+FAIL  A21 redis 空用户名连接串应红  expect=RED actual=GREEN
+#V6 20 PASS / 1 FAIL (total 21)
+FAILED: A21 redis 空用户名连接串应红
+
+########## restored (byte-identical to merged tree scanner)
+MISMATCH: (none)
+#V6 21 PASS / 0 FAIL (total 21)
+restored == merged scanner (byte identical)

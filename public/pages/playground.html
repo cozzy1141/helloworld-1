@@ -1,0 +1,99 @@
+<!-- GAP-011 · Playground：GAP-055 静态页面体系，模型/参数/消息由 public/js/playground.js 驱动。
+     所有交互都通过 document 级事件委托注册；此文件不包含脚本或内联事件处理器。 -->
+<style>
+    .pg-grid { display: grid; grid-template-columns: minmax(260px, 320px) minmax(0, 1fr); gap: 18px; }
+    .pg-card { background: var(--bg-secondary, #f7f7f7); border: 1px solid var(--border-color, #ddd); border-radius: 10px; padding: 16px; }
+    .pg-card h3 { margin: 0 0 12px; font-size: 15px; }
+    .pg-field { margin-bottom: 12px; }
+    .pg-field label { display: block; margin-bottom: 4px; font-size: 13px; }
+    .pg-field select, .pg-field input { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-color, #ddd); border-radius: 6px; background: var(--bg-primary, #fff); color: var(--text-primary, #222); }
+    .pg-param { display: grid; grid-template-columns: auto 1fr 100px; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
+    .pg-param input[type="checkbox"] { width: auto; }
+    .pg-param input[type="number"] { width: 100%; box-sizing: border-box; padding: 4px 6px; border: 1px solid var(--border-color, #ddd); border-radius: 6px; background: var(--bg-primary, #fff); color: var(--text-primary, #222); }
+    .pg-message { display: grid; grid-template-columns: 120px minmax(0, 1fr) auto; gap: 8px; align-items: start; margin-bottom: 8px; }
+    .pg-message textarea { width: 100%; box-sizing: border-box; resize: vertical; padding: 6px 8px; border: 1px solid var(--border-color, #ddd); border-radius: 6px; background: var(--bg-primary, #fff); color: var(--text-primary, #222); }
+    .pg-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
+    .pg-output { min-height: 260px; max-height: 520px; overflow: auto; white-space: pre-wrap; word-break: break-word; padding: 12px; border: 1px solid var(--border-color, #ddd); border-radius: 8px; background: var(--bg-primary, #fff); color: var(--text-primary, #222); font-size: 13px; line-height: 1.5; }
+    .pg-error-text { color: #d93025; }
+    .pg-hint { font-size: 12px; color: var(--text-secondary, #888); margin: 4px 0 12px; }
+    @media (max-width: 860px) { .pg-grid { grid-template-columns: 1fr; } }
+</style>
+
+<section id="view-playground" class="view-section">
+    <div class="section-header">
+        <h2 class="section-title" data-i18n-zh="Playground" data-i18n-en="Playground">Playground</h2>
+        <div class="section-desc" data-i18n-zh="使用当前账户分组直接调试模型，请求计入账户额度。" data-i18n-en="Try models with your account group; requests use your account quota.">使用当前账户分组直接调试模型，请求计入账户额度。</div>
+    </div>
+
+    <div class="pg-grid">
+        <div class="pg-card">
+            <h3 data-i18n-zh="模型与参数" data-i18n-en="Model &amp; parameters">模型与参数</h3>
+            <div class="pg-field">
+                <label for="pg-model" data-i18n-zh="模型" data-i18n-en="Model">模型</label>
+                <select id="pg-model"></select>
+            </div>
+            <div class="pg-field">
+                <label for="pg-group" data-i18n-zh="分组" data-i18n-en="Group">分组</label>
+                <select id="pg-group"></select>
+                <div class="pg-hint" data-i18n-zh="仅可选择当前账户可用的分组。" data-i18n-en="Only groups available to your account are listed.">仅可选择当前账户可用的分组。</div>
+            </div>
+            <div class="pg-param">
+                <input type="checkbox" id="pg-temperature-toggle">
+                <label for="pg-temperature" data-i18n-zh="temperature" data-i18n-en="temperature">temperature</label>
+                <input type="number" id="pg-temperature" value="0.7" step="0.1" min="0" max="2">
+            </div>
+            <div class="pg-param">
+                <input type="checkbox" id="pg-top-p-toggle">
+                <label for="pg-top-p" data-i18n-zh="top_p" data-i18n-en="top_p">top_p</label>
+                <input type="number" id="pg-top-p" value="1" step="0.05" min="0" max="1">
+            </div>
+            <div class="pg-param">
+                <input type="checkbox" id="pg-max-tokens-toggle">
+                <label for="pg-max-tokens" data-i18n-zh="max_tokens" data-i18n-en="max_tokens">max_tokens</label>
+                <input type="number" id="pg-max-tokens" value="1024" step="1" min="1">
+            </div>
+            <div class="pg-param">
+                <input type="checkbox" id="pg-presence-penalty-toggle">
+                <label for="pg-presence-penalty" data-i18n-zh="presence_penalty" data-i18n-en="presence_penalty">presence_penalty</label>
+                <input type="number" id="pg-presence-penalty" value="0" step="0.1" min="-2" max="2">
+            </div>
+            <div class="pg-param">
+                <input type="checkbox" id="pg-frequency-penalty-toggle">
+                <label for="pg-frequency-penalty" data-i18n-zh="frequency_penalty" data-i18n-en="frequency_penalty">frequency_penalty</label>
+                <input type="number" id="pg-frequency-penalty" value="0" step="0.1" min="-2" max="2">
+            </div>
+            <div class="pg-param">
+                <input type="checkbox" id="pg-seed-toggle">
+                <label for="pg-seed" data-i18n-zh="seed" data-i18n-en="seed">seed</label>
+                <input type="number" id="pg-seed" value="0" step="1">
+            </div>
+            <div class="pg-field" style="margin-top:14px;">
+                <label><input type="checkbox" id="pg-stream" checked> <span data-i18n-zh="流式输出 (SSE)" data-i18n-en="Stream (SSE)">流式输出 (SSE)</span></label>
+            </div>
+            <button type="button" class="btn-text btn-text-outline" data-action="pg-reload" data-i18n-zh="重新加载选项" data-i18n-en="Reload options">重新加载选项</button>
+        </div>
+
+        <div class="pg-card">
+            <h3 data-i18n-zh="对话" data-i18n-en="Conversation">对话</h3>
+            <div id="pg-messages">
+                <div class="pg-message">
+                    <select class="pg-role" aria-label="role">
+                        <option value="user" selected>user</option>
+                        <option value="assistant">assistant</option>
+                        <option value="system">system</option>
+                    </select>
+                    <textarea class="pg-content" rows="3" data-i18n-placeholder-zh="输入消息内容…" data-i18n-placeholder-en="Type a message…" placeholder="输入消息内容…"></textarea>
+                    <button type="button" class="btn-text btn-text-outline pg-remove" data-action="pg-remove" data-i18n-zh="删除" data-i18n-en="Remove">删除</button>
+                </div>
+            </div>
+            <div class="pg-toolbar">
+                <button type="button" class="btn-action" data-action="pg-add" data-i18n-zh="添加消息" data-i18n-en="Add message">添加消息</button>
+                <button type="button" class="btn-action" data-action="pg-send" data-i18n-zh="发送" data-i18n-en="Send">发送</button>
+                <button type="button" class="btn-text btn-text-outline" data-action="pg-stop" disabled data-i18n-zh="停止" data-i18n-en="Stop">停止</button>
+                <button type="button" class="btn-text btn-text-outline" data-action="pg-clear" data-i18n-zh="清空" data-i18n-en="Clear">清空</button>
+            </div>
+            <div id="pg-status" role="status"></div>
+            <pre id="pg-output" class="pg-output" aria-live="polite"></pre>
+        </div>
+    </div>
+</section>

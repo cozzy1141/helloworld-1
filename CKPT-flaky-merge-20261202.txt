@@ -1,0 +1,13 @@
+lane=flaky-merge
+branch=migration/flaky-merge-20261202
+base_sha=d71953e8d8b917d0bdff813c1d7122671f4194c2
+base_ref=migration/colab-20261126
+utc=2026-12-02T08:03Z
+source_fix=migration/authz-gap024-flaky-fix-20261202@d5574ce44ab8107ae562bc7522e8f7944d271081
+source_code_commit=6141c59
+worktree=/work/newapi/lane-flaky-20261202T0805Z/repo
+clone_filter=tree:0,no-checkout,sparse
+note=gate G1-G5 in progress; push-only branch checkpoint
+recovered_utc=2026-12-02T09:36Z
+recovered_worktree=/work/newapi/lane-flaky-20261202T0936Z/repo
+recovered_note=旧租约传输中断后于新租约重建；code_commit 630bcb3 与旧租约 a034eff 同树 ad246674

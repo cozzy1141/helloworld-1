@@ -1,0 +1,15 @@
+=== package.json 单行证据（:12）
+diff --git a/package.json b/package.json
+index cf63428..ae975a0 100644
+--- a/package.json
++++ b/package.json
+@@ -9,7 +9,7 @@
+     "deploy": "wrangler deploy",
+     "test": "python3 tests/backtest.py --mode local --base http://127.0.0.1:8787",
+     "test:ssrf-residual": "node tests/test_ssrf_residual_fix.mjs",
+--- 行 sha256 base/merged:
+13b24bdff0773051
+f79b47049788e020
+--- 非 :12 行逐字节相同:
+YES
+--- 段数变化: 145 -> 148

@@ -1,0 +1,133 @@
+{
+  "schema": "newapi.d1-realtime.true-key-checklist.v1",
+  "generated_for": "prep/newapi-d1-realtime-20261206",
+  "base_branch": "migration/colab-20261126",
+  "note": "Env names only; never put a key value in this file, git, a report or chat. The offline gate must pass first: npm run test:d1-realtime-offline.",
+  "offline_gate": "npm run test:d1-realtime-offline",
+  "minimal_true_upstream_key": [
+    {
+      "id": "KEY-RT-1",
+      "title": "A real upstream accepts the realtime handshake and returns session.created",
+      "requires_env": [
+        "UPSTREAM_API_KEY"
+      ],
+      "optional_env": [
+        "UPSTREAM_BASE_URL",
+        "UPSTREAM_REALTIME_MODEL"
+      ],
+      "why_offline_insufficient": [
+        "The mock upstream always accepts the Bearer token; only the real provider can prove the key is valid for that account/model.",
+        "Only the real provider decides whether the model name, OpenAI-Beta marker and Sec-WebSocket-Protocol list are accepted together.",
+        "The real provider owns the first server event shape (session.created) and the close/error behaviour."
+      ],
+      "minimal_probe": "On a deployed/local workerd Worker with one channel pointing at the real provider: GET /v1/realtime?model=<allowed realtime model> with Upgrade: websocket, wait for one server session.created, then close 1000. No response.create.",
+      "acceptance": [
+        "HTTP 101 upgrade on the Worker and a real upstream socket is established.",
+        "The client receives a valid session.created carrying the upstream session id/model.",
+        "No upstream_http_401/403/404 error event; the channel is not auto-disabled by this probe.",
+        "Close is clean on both sides and the session registry returns to zero."
+      ],
+      "cost_bound": "One handshake and one server event; no model response is requested.",
+      "related_offline_suite": "tests/test_realtime_upstream_contract.mjs (GA model / preview model / Azure URL cases)"
+    },
+    {
+      "id": "KEY-RT-2",
+      "title": "Real response.done usage maps to the local quota and consume log",
+      "requires_env": [
+        "UPSTREAM_API_KEY"
+      ],
+      "optional_env": [
+        "UPSTREAM_BASE_URL",
+        "UPSTREAM_REALTIME_MODEL"
+      ],
+      "why_offline_insufficient": [
+        "The mock fabricates response.done usage; only the real provider returns the real token-detail shape and values.",
+        "Pricing/ratio math is local and already covered offline, but the input numbers must come from a real billed response."
+      ],
+      "minimal_probe": "Same Worker/channel: one short text-only response.create (audio output disabled if the model allows it), wait for response.done, then close. Record only request id, token counts, quota and log id.",
+      "acceptance": [
+        "response.done usage is parsed into input/output text/audio/cached fields without loss.",
+        "computeQuota receives prompt_tokens/completion_tokens from that usage and writes one consume log with the channel label.",
+        "The reservation is settled exactly once on close; no double settle/release.",
+        "Recorded token counts are internally consistent (total = input + output)."
+      ],
+      "cost_bound": "One short response, text-only where supported; no audio streaming.",
+      "related_offline_suite": "tests/test_realtime_upstream_contract.mjs (full session case) + tests/test_realtime_ws_gap009.mjs (billing case)"
+    }
+  ],
+  "other_live_checks_not_upstream_key": [
+    {
+      "id": "LIVE-D1-1",
+      "title": "Production D1 row-level single consumption under real concurrency",
+      "requires_env": [
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID"
+      ],
+      "why_not_offline": "The offline suite uses node:sqlite on one connection. It proves the DELETE ... RETURNING statement and the handler logic, not D1's multi-request concurrency, retries or deployed schema.",
+      "minimal_probe": "Read-only or disposable test row in a non-production D1: issue one proof, fire two concurrent requests that consume it, inspect the nonce row and both responses.",
+      "acceptance": "Exactly one request succeeds, one gets SECURITY_PROOF_CONSUMED, the nonce row is gone, and no 5xx/retry artifact appears."
+    },
+    {
+      "id": "LIVE-D1-2",
+      "title": "Production D1 conditional DELETE, enabled JOIN and audit row",
+      "requires_env": [
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_ACCOUNT_ID"
+      ],
+      "why_not_offline": "Offline proves the SQL predicates against a local schema. It does not prove the deployed schema has the same columns/indexes or that D1 reports meta.changes identically.",
+      "minimal_probe": "On a disposable binding: delete it once (expect changes=1), retry (expect 0 -> 409), then verify admin_audit has exactly one user.binding_clear row with no credential/subject fields.",
+      "acceptance": "The second delete returns ACCOUNT_SECURITY_STATE_CHANGED, the disabled-provider JOIN excludes disabled rows, and the audit detail contains binding_type/provider_id/username only."
+    },
+    {
+      "id": "LIVE-OAUTH-1",
+      "title": "Real OAuth provider authorization/token/userinfo exchange and callback",
+      "requires_env": [
+        "<PROVIDER>_CLIENT_ID",
+        "<PROVIDER>_CLIENT_SECRET"
+      ],
+      "why_not_offline": "The loopback mock proves our client request/response contract, not a real provider's consent screen, redirect URI registration, token rotation, scopes or userinfo quirks.",
+      "minimal_probe": "On a deployed Worker with one real provider configured and a test account: login once, then bind once, then unbind with the step-up proof.",
+      "acceptance": "Authorize URL is accepted by the provider, token exchange succeeds, identity maps to one user/binding, callback consumes state once, and the unbind guard behaves as in the offline suite."
+    },
+    {
+      "id": "LIVE-NOTIFY-1",
+      "title": "Real account-security notification delivery",
+      "requires_env": [
+        "EMAIL_PROVIDER_CREDENTIALS"
+      ],
+      "why_not_offline": "The current slice returns notification_warning=false as a hardcoded value; offline tests can only assert that field. Real delivery needs a notification provider.",
+      "minimal_probe": "Trigger one bind and one unbind on a disposable account with a test mailbox and confirm exactly one notification per event.",
+      "acceptance": "A real message arrives, the warning flag reflects delivery success/failure, and no secret appears in the payload or logs."
+    }
+  ],
+  "conditional_upstream_key_not_minimal": [
+    {
+      "id": "KEY-RT-3-optional",
+      "title": "Channel key pool / failover / auto-disable with real realtime keys",
+      "requires_env": [
+        "UPSTREAM_API_KEY",
+        "UPSTREAM_API_KEY_2"
+      ],
+      "why_not_offline": "This needs at least two real keys with distinguishable failure behaviour; it is not part of the minimal unblock set.",
+      "minimal_probe": "Not part of the minimal list. Run only after KEY-RT-1/2 pass and only if the release claims multi-key realtime failover.",
+      "acceptance": "One failed key is disabled/rotated without failing the surviving key's handshake."
+    }
+  ],
+  "offline_gaps_not_key_related": [
+    {
+      "id": "OG-1",
+      "gap": "node:sqlite runs one connection in-process; a true multi-connection race is not simulated.",
+      "closes_with": "A wrangler/workerd local D1 e2e or the production D1 check LIVE-D1-1."
+    },
+    {
+      "id": "OG-2",
+      "gap": "Node's fetch has no response.webSocket, so the offline suite injects connectUpstream and never executes defaultConnectUpstream's 101/webSocket path.",
+      "closes_with": "A wrangler dev (workerd) run against a local mock WebSocket upstream; no real key is needed."
+    },
+    {
+      "id": "OG-3",
+      "gap": "The OAuth mock cannot reproduce a real provider's consent, scope, token-rotation or rate-limit behaviour.",
+      "closes_with": "LIVE-OAUTH-1."
+    }
+  ]
+}

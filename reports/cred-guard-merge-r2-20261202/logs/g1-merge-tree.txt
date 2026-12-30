@@ -1,0 +1,26 @@
+# G1 merge-tree prediction (executed 2026-12-02T06:08Z)
+base_main=314bb5c8afc0b7ade644483516f43d942eb69891 (ls-remote measured at start)
+subject=9a1b01d6bcf69e1113273e1550ac0ec688e24a16
+
+$ git merge-tree --write-tree 314bb5c8afc0b7ade644483516f43d942eb69891 9a1b01d6bcf69e1113273e1550ac0ec688e24a16
+0c0bc316875145e87b9eb60c078938acd5e1e385
+rc=0
+
+$ git rev-parse 9a1b01d6^{tree}
+0c0bc316875145e87b9eb60c078938acd5e1e385
+
+1964 predicted tree (from empty receipt commit 9a1b01d message) = 0c0bc316875145e87b9eb60c078938acd5e1e385
+
+# real merge (merge commit 399f503, first parent 314bb5c, second parent 9a1b01d6)
+$ git rev-parse 399f503^{tree}
+0c0bc316875145e87b9eb60c078938acd5e1e385
+$ git show --no-patch --format='%H parents=%P' 399f503
+399f503b0ca94b6132355af32a9c0856b63bee14 parents=4545fbc12bd9219d2d3a3910b029723c29baf0a7 9a1b01d6bcf69e1113273e1550ac0ec688e24a16
+conflicts (git ls-files -u) = 0
+
+# first parent of merge is the 90s-checkpoint empty commit 4545fbc (tree identical to main head)
+$ git rev-parse 314bb5c^{tree} 4545fbc^{tree}
+2f698fd7091998d1d69449a90be4d3c1b003c610
+2f698fd7091998d1d69449a90be4d3c1b003c610
+$ git log -1 --format='%H %s' 4545fbc
+4545fbc12bd9219d2d3a3910b029723c29baf0a7 chore(ckpt): cred-guard-r2 合入开工自证 2026-12-02T06:00Z

@@ -1,0 +1,39 @@
+# G2 · 改动面与守恒（314bb5c -> 750dd41）
+## name-status
+A	.pi/lane-open-proof.txt
+A	CKPT-cred-guard-tighten-20261202.txt
+A	reports/cred-guard-r2-20261202/logs/g2-base-prefix.json
+A	reports/cred-guard-r2-20261202/logs/g2-r2tree-postfix.json
+A	reports/cred-guard-r2-20261202/logs/g2-r2tree-prefix.json
+A	reports/cred-guard-r2-20261202/logs/g3-ablate.json
+A	reports/cred-guard-r2-20261202/logs/g3-restored.json
+A	reports/cred-guard-r2-20261202/logs/g4-chain-main.json
+A	reports/cred-guard-r2-20261202/logs/g4-chain-r2.json
+A	reports/cred-guard-r2-20261202/logs/post-fix.json
+A	reports/cred-guard-r2-20261202/logs/pre-fix.json
+A	reports/cred-guard-r2-20261202/scripts/chain-runner.mjs
+A	reports/cred-guard-r2-20261202/scripts/r2-matrix.mjs
+A	reports/cred-guard-r2-20261202/scripts/tree-audit.mjs
+A	reports/newapi-cred-guard-mergeprep-r2-20261202-ack.md
+A	reports/newapi-cred-guard-tighten-20261202.md
+A	reports/newapi-cred-guard-tighten-r2-20261202.md
+M	tests/test_credential_scan_guard.mjs
+M	tools/scan-credentials.mjs
+
+## 禁触目录 diff（应为空）: src wrangler.toml schema.sql package.json scripts public
+(空输出即零差异)
+
+## blob 守恒
+src/index.js                         main=b70ed0379575342c294814eaa30709a202894643  prep=b70ed0379575342c294814eaa30709a202894643
+package.json                         main=8589772f003fc7d37929013814200bff987b942b  prep=8589772f003fc7d37929013814200bff987b942b
+tools/scan-credentials.mjs                     main=1f2dfb4c30fce04f5ee5b374e1ebabe24691bfd0  prep=18c08d682dc432212e11a7bf6ebd022b515f56cd
+tests/test_credential_scan_guard.mjs          main=eae7788eb0aa8db6eed067ec5ad78711905932b3  prep=007b69c51a33e4b4d7c73bcc7a9e750f216009ed
+
+## src/index.js 值域行 sha256（行文本，不含行尾换行）
+line 6116 main=cf07433943703b2faeeaefc17e14f9196643b3926b6461e4dac6abf0b26e89cc prep=cf07433943703b2faeeaefc17e14f9196643b3926b6461e4dac6abf0b26e89cc equal=YES
+line 6136 main=3dbe772cbb492001507975dbe8be49d278d1e746943e8d73a8e9cbde8e21fa5a prep=3dbe772cbb492001507975dbe8be49d278d1e746943e8d73a8e9cbde8e21fa5a equal=YES
+line 6189 main=63508b9cff43d11fafe7ec19da9d485c93dba0e4fa2264b693df2cc0b067e7e3 prep=63508b9cff43d11fafe7ec19da9d485c93dba0e4fa2264b693df2cc0b067e7e3 equal=YES
+## src/index.js 行数 main=8198 prep=8198
+
+## 并行隔离面（1962 test_subscription_payment / 1963 test_authz_gap024）
+diff 文件数 = 0

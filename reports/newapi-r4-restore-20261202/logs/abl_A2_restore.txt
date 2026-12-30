@@ -1,0 +1,4 @@
+  ok  - registry response(): OpenAI client <- Anthropic channel keeps text and OpenAI shape
+  ok  - registry response(): Anthropic client <- OpenAI channel keeps text and Anthropic shape
+
+== RESULT: 2 passed, 0 failed ==

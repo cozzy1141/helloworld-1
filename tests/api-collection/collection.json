@@ -1,0 +1,671 @@
+{
+  "_format": "api-testing-mcp",
+  "exportedAt": "2026-11-30T13:48:52.516Z",
+  "count": 29,
+  "requests": [
+    {
+      "name": "gap035-chat-denied",
+      "request": {
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "claude-sonnet-4-20250514",
+          "messages": [
+            {
+              "role": "user",
+              "content": "probe"
+            }
+          ]
+        }
+      },
+      "tags": [
+        "gap035",
+        "error"
+      ],
+      "createdAt": "2026-11-30T13:48:37.492Z",
+      "updatedAt": "2026-11-30T13:48:37.492Z"
+    },
+    {
+      "name": "gap035-embeddings-allowed",
+      "request": {
+        "method": "POST",
+        "url": "/v1/embeddings",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "text-embedding-3-small",
+          "input": "probe"
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.497Z",
+      "updatedAt": "2026-11-30T13:48:37.497Z"
+    },
+    {
+      "name": "gap035-images-allowed",
+      "request": {
+        "method": "POST",
+        "url": "/v1/images/generations",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "dall-e-3",
+          "prompt": "a cat",
+          "n": 1
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.521Z",
+      "updatedAt": "2026-11-30T13:48:37.521Z"
+    },
+    {
+      "name": "gap035-messages-api-key",
+      "request": {
+        "method": "POST",
+        "url": "/v1/messages",
+        "headers": {
+          "x-api-key": "{{X_API_KEY}}",
+          "anthropic-version": "2023-06-01"
+        },
+        "body": {
+          "model": "gpt-4o",
+          "max_tokens": 8,
+          "messages": [
+            {
+              "role": "user",
+              "content": "probe"
+            }
+          ]
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.528Z",
+      "updatedAt": "2026-11-30T13:48:37.528Z"
+    },
+    {
+      "name": "gap035-models-discovery",
+      "request": {
+        "method": "GET",
+        "url": "/v1/models",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.543Z",
+      "updatedAt": "2026-11-30T13:48:37.543Z"
+    },
+    {
+      "name": "gap035-moderations-allowed",
+      "request": {
+        "method": "POST",
+        "url": "/v1/moderations",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "text-moderation-stable",
+          "input": "probe"
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.508Z",
+      "updatedAt": "2026-11-30T13:48:37.508Z"
+    },
+    {
+      "name": "gap035-relay-no-key",
+      "request": {
+        "method": "POST",
+        "url": "/v1/embeddings",
+        "body": {
+          "model": "text-embedding-3-small",
+          "input": "probe"
+        }
+      },
+      "tags": [
+        "gap035",
+        "error"
+      ],
+      "createdAt": "2026-11-30T13:48:37.546Z",
+      "updatedAt": "2026-11-30T13:48:37.546Z"
+    },
+    {
+      "name": "gap035-rerank-allowed",
+      "request": {
+        "method": "POST",
+        "url": "/v1/rerank",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "jina-reranker-v2-base-multilingual",
+          "query": "q",
+          "documents": [
+            "a",
+            "b"
+          ]
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.518Z",
+      "updatedAt": "2026-11-30T13:48:37.518Z"
+    },
+    {
+      "name": "gap035-responses-allowed",
+      "request": {
+        "method": "POST",
+        "url": "/v1/responses",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "gpt-4o",
+          "input": "probe"
+        }
+      },
+      "tags": [
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.534Z",
+      "updatedAt": "2026-11-30T13:48:37.534Z"
+    },
+    {
+      "name": "kv-revoked-key-chat",
+      "request": {
+        "method": "POST",
+        "url": "/v1/chat/completions",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        },
+        "body": {
+          "model": "gpt-4o",
+          "messages": [
+            {
+              "role": "user",
+              "content": "probe"
+            }
+          ]
+        }
+      },
+      "tags": [
+        "gap034",
+        "kv",
+        "error"
+      ],
+      "createdAt": "2026-11-30T13:48:37.486Z",
+      "updatedAt": "2026-11-30T13:48:37.486Z"
+    },
+    {
+      "name": "kv-warm-models",
+      "request": {
+        "method": "GET",
+        "url": "/v1/models",
+        "headers": {
+          "Authorization": "Bearer {{BEARER_KEY}}"
+        }
+      },
+      "tags": [
+        "gap034",
+        "kv",
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.481Z",
+      "updatedAt": "2026-11-30T13:48:37.481Z"
+    },
+    {
+      "name": "session-admin-login",
+      "request": {
+        "method": "POST",
+        "url": "/api/user/login",
+        "body": {
+          "username": "{{ADMIN_USER}}",
+          "password": "{{ADMIN_PASSWORD}}"
+        }
+      },
+      "tags": [
+        "session",
+        "gap034",
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.275Z",
+      "updatedAt": "2026-11-30T13:48:37.275Z"
+    },
+    {
+      "name": "session-demo-login",
+      "request": {
+        "method": "POST",
+        "url": "/api/user/login",
+        "body": {
+          "username": "{{DEMO_USER}}",
+          "password": "{{DEMO_PASSWORD}}"
+        }
+      },
+      "tags": [
+        "session",
+        "gap034",
+        "gap035"
+      ],
+      "createdAt": "2026-11-30T13:48:37.289Z",
+      "updatedAt": "2026-11-30T13:48:37.289Z"
+    },
+    {
+      "name": "token-audit",
+      "request": {
+        "method": "GET",
+        "url": "/api/audit/",
+        "headers": {
+          "Cookie": "{{ADMIN_COOKIE}}"
+        },
+        "query": {
+          "page": "1",
+          "page_size": "100"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.471Z",
+      "updatedAt": "2026-11-30T13:48:37.471Z"
+    },
+    {
+      "name": "token-auto-groups",
+      "request": {
+        "method": "GET",
+        "url": "/api/token/auto-groups",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.398Z",
+      "updatedAt": "2026-11-30T13:48:37.398Z"
+    },
+    {
+      "name": "token-batch-delete",
+      "request": {
+        "method": "POST",
+        "url": "/api/token/batch",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "ids": [
+            1,
+            2
+          ]
+        }
+      },
+      "tags": [
+        "gap034",
+        "kv"
+      ],
+      "createdAt": "2026-11-30T13:48:37.461Z",
+      "updatedAt": "2026-11-30T13:48:37.461Z"
+    },
+    {
+      "name": "token-batch-keys-oversized",
+      "request": {
+        "method": "POST",
+        "url": "/api/token/batch/keys",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "ids": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31,
+            32,
+            33,
+            34,
+            35,
+            36,
+            37,
+            38,
+            39,
+            40,
+            41,
+            42,
+            43,
+            44,
+            45,
+            46,
+            47,
+            48,
+            49,
+            50,
+            51,
+            52,
+            53,
+            54,
+            55,
+            56,
+            57,
+            58,
+            59,
+            60,
+            61,
+            62,
+            63,
+            64,
+            65,
+            66,
+            67,
+            68,
+            69,
+            70,
+            71,
+            72,
+            73,
+            74,
+            75,
+            76,
+            77,
+            78,
+            79,
+            80,
+            81,
+            82,
+            83,
+            84,
+            85,
+            86,
+            87,
+            88,
+            89,
+            90,
+            91,
+            92,
+            93,
+            94,
+            95,
+            96,
+            97,
+            98,
+            99,
+            100,
+            101
+          ]
+        }
+      },
+      "tags": [
+        "gap034",
+        "error"
+      ],
+      "createdAt": "2026-11-30T13:48:37.425Z",
+      "updatedAt": "2026-11-30T13:48:37.425Z"
+    },
+    {
+      "name": "token-batch-keys",
+      "request": {
+        "method": "POST",
+        "url": "/api/token/batch/keys",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "ids": [
+            1,
+            2
+          ]
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.418Z",
+      "updatedAt": "2026-11-30T13:48:37.418Z"
+    },
+    {
+      "name": "token-create",
+      "request": {
+        "method": "POST",
+        "url": "/api/token/",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "name": "{{TOKEN_NAME}}",
+          "unlimited_quota": true,
+          "model_limits": "gpt-4o"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.300Z",
+      "updatedAt": "2026-11-30T13:48:37.300Z"
+    },
+    {
+      "name": "token-delete",
+      "request": {
+        "method": "DELETE",
+        "url": "/api/token/{{TOKEN_ID}}",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        }
+      },
+      "tags": [
+        "gap034",
+        "kv"
+      ],
+      "createdAt": "2026-11-30T13:48:37.467Z",
+      "updatedAt": "2026-11-30T13:48:37.467Z"
+    },
+    {
+      "name": "token-full-update",
+      "request": {
+        "method": "PUT",
+        "url": "/api/token/",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "id": 1,
+          "name": "{{TOKEN_NAME}}",
+          "unlimited_quota": true,
+          "model_limits": "gpt-4o",
+          "model_limits_enabled": 1,
+          "status": 1
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.439Z",
+      "updatedAt": "2026-11-30T13:48:37.439Z"
+    },
+    {
+      "name": "token-get-by-id",
+      "request": {
+        "method": "GET",
+        "url": "/api/token/{{TOKEN_ID}}",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.336Z",
+      "updatedAt": "2026-11-30T13:48:37.336Z"
+    },
+    {
+      "name": "token-list-paged",
+      "request": {
+        "method": "GET",
+        "url": "/api/token/",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "query": {
+          "page": "1",
+          "page_size": "2"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.320Z",
+      "updatedAt": "2026-11-30T13:48:37.320Z"
+    },
+    {
+      "name": "token-search-full-key",
+      "request": {
+        "method": "GET",
+        "url": "/api/token/search",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "query": {
+          "token": "{{BEARER_KEY}}"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.370Z",
+      "updatedAt": "2026-11-30T13:48:37.370Z"
+    },
+    {
+      "name": "token-search-invalid-wildcard",
+      "request": {
+        "method": "GET",
+        "url": "/api/token/search",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "query": {
+          "keyword": "a%%b"
+        }
+      },
+      "tags": [
+        "gap034",
+        "error"
+      ],
+      "createdAt": "2026-11-30T13:48:37.385Z",
+      "updatedAt": "2026-11-30T13:48:37.385Z"
+    },
+    {
+      "name": "token-search-keyword",
+      "request": {
+        "method": "GET",
+        "url": "/api/token/search",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "query": {
+          "keyword": "{{KEYWORD}}"
+        }
+      },
+      "tags": [
+        "gap034",
+        "boundary"
+      ],
+      "createdAt": "2026-11-30T13:48:37.355Z",
+      "updatedAt": "2026-11-30T13:48:37.355Z"
+    },
+    {
+      "name": "token-status-disable",
+      "request": {
+        "method": "PUT",
+        "url": "/api/token/?status_only=1",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "id": 1,
+          "status": 2
+        }
+      },
+      "tags": [
+        "gap034",
+        "kv"
+      ],
+      "createdAt": "2026-11-30T13:48:37.446Z",
+      "updatedAt": "2026-11-30T13:48:37.446Z"
+    },
+    {
+      "name": "token-status-enable",
+      "request": {
+        "method": "PUT",
+        "url": "/api/token/?status_only=1",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        },
+        "body": {
+          "id": 1,
+          "status": 1
+        }
+      },
+      "tags": [
+        "gap034",
+        "kv"
+      ],
+      "createdAt": "2026-11-30T13:48:37.452Z",
+      "updatedAt": "2026-11-30T13:48:37.452Z"
+    },
+    {
+      "name": "token-view-key",
+      "request": {
+        "method": "POST",
+        "url": "/api/token/{{TOKEN_ID}}/key",
+        "headers": {
+          "Cookie": "{{DEMO_COOKIE}}"
+        }
+      },
+      "tags": [
+        "gap034"
+      ],
+      "createdAt": "2026-11-30T13:48:37.407Z",
+      "updatedAt": "2026-11-30T13:48:37.407Z"
+    }
+  ]
+}

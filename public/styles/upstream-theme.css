@@ -1,0 +1,433 @@
+/*
+ * GAP-055 · Upstream pixel-alignment theme
+ * ------------------------------------------------------------------
+ * Maps the local vanilla frontend onto the design tokens and component
+ * metrics used by upstream QuantumNous/new-api (`web/src/styles/theme.css`
+ * + shadcn/base-ui primitives). Loaded AFTER every page stylesheet so it
+ * re-skins the existing shell, tables, forms and cards without touching
+ * any DOM ids, data-actions or JS wiring.
+ *
+ * Upstream reference values (light):
+ *   background      oklch(1 0 0)              #ffffff
+ *   foreground      oklch(0.145 0 0)          #252525
+ *   primary         oklch(0.692 0.141 243.716) blue
+ *   border          oklch(0.93 0 0)           #ededed
+ *   radius          1rem (inputs/buttons lg), card xl 1.4rem
+ *   sidebar width   13rem (208px), header 3rem (48px)
+ *   font            Public Sans / system sans
+ */
+
+/* Layout metrics only. Colour tokens moved to styles/theme-tokens.css so the
+   light and dark palettes have exactly one source of truth (GAP-055 follow-up).
+   Reference values above came from upstream web/src/styles/theme.css. */
+:root {
+    --up-radius: 1rem;
+    --up-radius-sm: 0.75rem;
+    --up-sidebar-width: 13rem;
+    --up-header-height: 3rem;
+}
+
+/* ---------- Canvas ---------- */
+
+body {
+    font-family: var(--font-body);
+    background: var(--ui-bg);
+    color: var(--ui-text);
+    -webkit-font-smoothing: antialiased;
+}
+
+/* Strip the local glassy gradient / blur treatment. */
+.main-content {
+    padding: 1.5rem 2rem;
+}
+
+/* ---------- Sidebar (shadcn metrics: 13rem, h-8 rounded menu items) ---------- */
+
+.sidebar {
+    width: var(--up-sidebar-width);
+    background: var(--up-sidebar-bg);
+    border-right: 1px solid var(--ui-border);
+    padding: 0.5rem 0;
+    backdrop-filter: none;
+    box-shadow: none;
+}
+
+html[data-theme="dark"] .sidebar {
+    background: var(--up-sidebar-bg);
+}
+
+.logo-area {
+    padding: 0.5rem 0.75rem 0.75rem;
+}
+
+.logo-area h1 {
+    font-size: 0.95rem;
+    font-weight: 600;
+    letter-spacing: 0;
+    color: var(--ui-text);
+    font-family: var(--font-body);
+}
+
+.nav-group {
+    margin-bottom: 0.75rem;
+}
+
+.nav-label {
+    padding: 0 0.75rem;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: color-mix(in oklch, var(--ui-text-muted) 70%, var(--ui-bg));
+    margin-bottom: 0.25rem;
+}
+
+.nav-item {
+    margin: 0 0.5rem;
+    padding: 0.375rem 0.5rem;
+    border-radius: 0.375rem;
+    border-left: none;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+    color: color-mix(in oklch, var(--ui-text) 78%, var(--ui-bg));
+    transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.nav-item:hover {
+    background: var(--ui-highlight);
+    color: var(--ui-text);
+}
+
+.nav-item.active {
+    background: var(--up-accent-bg);
+    color: var(--up-accent-fg);
+    border-left-color: transparent;
+    font-weight: 500;
+}
+
+.user-profile {
+    padding: 0.75rem;
+    border-top: 1px solid var(--ui-border);
+}
+
+.user-name {
+    font-size: 0.875rem;
+}
+
+.user-quota {
+    font-size: 0.75rem;
+}
+
+/* ---------- Page headings ---------- */
+
+.section-title {
+    font-size: 1.5rem;
+    line-height: 2rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+}
+
+.section-desc {
+    font-size: 0.875rem;
+    color: var(--ui-text-muted);
+    margin-top: 0.25rem;
+}
+
+.section-header {
+    margin-bottom: 1rem;
+}
+
+/* ---------- Cards ---------- */
+
+.settings-card,
+.balance-summary,
+.aff-stat-card,
+.aff-invite-area,
+.reward-description,
+.checkin-card,
+.model-card {
+    background: var(--ui-surface-solid);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--up-radius-sm);
+    box-shadow: none;
+}
+
+.aff-stat-card:hover {
+    transform: none;
+    box-shadow: var(--ui-shadow);
+}
+
+/* ---------- Tables ---------- */
+
+.table-scroll {
+    background: var(--ui-surface-solid);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--up-radius-sm);
+    overflow: auto;
+}
+
+.data-table {
+    border-collapse: collapse;
+    font-size: 0.875rem;
+}
+
+.data-table thead th {
+    background: var(--up-table-header);
+    color: var(--ui-text-muted);
+    font-size: 0.75rem;
+    font-weight: 500;
+    text-transform: none;
+    letter-spacing: 0;
+    padding: 0.6rem 0.75rem;
+    border-bottom: 1px solid var(--ui-border);
+}
+
+.data-table td {
+    padding: 0.6rem 0.75rem;
+    border-bottom: 1px solid color-mix(in oklch, var(--ui-border) 70%, transparent);
+}
+
+.data-table tbody tr:hover {
+    background: var(--ui-highlight);
+}
+
+/* ---------- Buttons ---------- */
+
+.action-btn,
+.btn-action,
+.btn-modal-primary,
+.btn-secondary,
+.btn-page,
+.btn-text-outline {
+    border-radius: var(--up-radius);
+    font-family: var(--font-body);
+    font-weight: 500;
+    font-size: 0.875rem;
+    letter-spacing: 0;
+    box-shadow: none;
+    transform: none;
+    transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.action-btn,
+.btn-action,
+.btn-modal-primary {
+    background: var(--ui-accent);
+    color: var(--up-primary-fg);
+    border: 1px solid transparent;
+    min-height: 2.25rem;
+    padding: 0.5rem 1rem;
+}
+
+.action-btn:hover,
+.btn-action:hover,
+.btn-modal-primary:hover {
+    background: color-mix(in oklch, var(--ui-accent) 85%, var(--ui-bg));
+    transform: none;
+    box-shadow: none;
+}
+
+.btn-secondary,
+.btn-text-outline {
+    background: var(--ui-surface-solid);
+    color: var(--ui-text);
+    border: 1px solid var(--ui-border);
+}
+
+.btn-secondary:hover,
+.btn-text-outline:hover {
+    background: var(--ui-highlight);
+    color: var(--ui-text);
+}
+
+.btn-modal-cancel {
+    background: transparent;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--up-radius);
+}
+
+/* ---------- Form controls (h-8, rounded, focus ring) ---------- */
+
+input[type="text"],
+input[type="email"],
+input[type="password"],
+input[type="number"],
+input[type="search"],
+input[type="datetime-local"],
+input[type="url"],
+select,
+textarea,
+.admin-input,
+.admin-select {
+    background: transparent;
+    border: 1px solid var(--ui-border);
+    border-radius: 0.5rem;
+    color: var(--ui-text);
+    font-size: 0.875rem;
+    padding: 0.375rem 0.625rem;
+    box-shadow: none;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+input[type="text"]:focus,
+input[type="email"]:focus,
+input[type="password"]:focus,
+input[type="number"]:focus,
+input[type="search"]:focus,
+input[type="datetime-local"]:focus,
+input[type="url"]:focus,
+select:focus,
+textarea:focus {
+    border-color: var(--ui-accent);
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--ui-accent) 50%, transparent);
+    outline: none;
+    transform: none;
+    background: transparent;
+}
+
+.input-group input {
+    padding: 0.5rem 0.625rem;
+    padding-right: 2.8rem;
+    border-radius: 0.5rem;
+    background: transparent;
+    box-shadow: none;
+}
+
+.field-label {
+    display: block;
+    font-size: 0.875rem;
+    font-weight: 500;
+    line-height: 1.25rem;
+    color: var(--ui-text);
+    margin: 0 0 0.375rem;
+}
+
+.input-group input:focus {
+    background: transparent;
+    box-shadow: 0 0 0 3px color-mix(in oklch, var(--ui-accent) 50%, transparent);
+    transform: none;
+}
+
+/* ---------- Login page ---------- */
+
+body {
+    /* login.css paints radial glows; neutralise them for the flat canvas. */
+    background: var(--ui-bg);
+}
+
+.main-wrapper {
+    max-width: 400px;
+    padding: 2.5rem 2rem;
+    border-radius: var(--up-radius-sm);
+    background: var(--ui-surface-solid);
+    border: 1px solid var(--ui-border);
+    box-shadow: none;
+    backdrop-filter: none;
+    align-items: stretch;
+}
+
+.main-wrapper .logo-area {
+    text-align: left;
+    padding-top: 0;
+    margin-bottom: 1.5rem;
+}
+
+.main-wrapper .logo-area::before {
+    display: none;
+}
+
+.main-wrapper .logo-area h1 {
+    font-size: 1.5rem;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+}
+
+.main-wrapper .logo-area p {
+    margin-top: 0.375rem;
+    font-size: 0.875rem;
+}
+
+.action-btn {
+    border-radius: var(--up-radius);
+    padding: 0.5rem 1rem;
+    min-height: 2.25rem;
+    margin-top: 0.75rem;
+}
+
+.oauth-btn {
+    border-radius: 0.5rem;
+    border: 1px solid var(--ui-border);
+    background: var(--ui-surface-solid);
+    color: var(--ui-text);
+}
+
+.oauth-btn:hover {
+    background: var(--ui-highlight);
+    transform: none;
+    box-shadow: none;
+}
+
+/* ---------- Tabs / chips / badges ---------- */
+
+.topup-tabs,
+.admin-tabs {
+    border-bottom: 1px solid var(--ui-border);
+    gap: 0.25rem;
+}
+
+.topup-tab-btn {
+    border: none;
+    border-radius: 0.375rem;
+    padding: 0.375rem 0.75rem;
+    font-size: 0.875rem;
+    color: var(--ui-text-muted);
+    background: transparent;
+}
+
+.topup-tab-btn.active {
+    background: var(--ui-highlight);
+    color: var(--ui-text);
+}
+
+.status-badge,
+.model-chip {
+    border-radius: 9999px;
+    font-weight: 500;
+}
+
+/* ---------- Modal ---------- */
+
+.modal-content {
+    border-radius: var(--up-radius-sm);
+    border: 1px solid var(--ui-border);
+    box-shadow: 0 10px 40px rgba(0, 0, 0, 0.12);
+}
+
+.modal-header,
+.modal-footer {
+    border-color: var(--ui-border);
+}
+
+/* ---------- Toast ---------- */
+
+.toast {
+    border-radius: 0.75rem;
+    border: 1px solid var(--ui-border);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+}
+
+/* ---------- Small screens: keep upstream mobile sidebar width ---------- */
+
+@media (max-width: 480px) {
+    :root {
+        --up-sidebar-width: 17rem;
+    }
+
+    .sidebar {
+        width: var(--up-sidebar-width);
+    }
+
+    .main-content {
+        padding: 3.5rem 1rem 1rem;
+    }
+}

@@ -1,0 +1,14 @@
+  NOT OK - registry response(): OpenAI client <- Anthropic channel keeps text and OpenAI shape :: Expected values to be strictly equal:
++ actual - expected
+
++ undefined
+- 'chat.completion'
+
+  NOT OK - registry response(): Anthropic client <- OpenAI channel keeps text and Anthropic shape :: Expected values to be strictly equal:
++ actual - expected
+
++ undefined
+- 'message'
+
+
+== RESULT: 0 passed, 2 failed ==

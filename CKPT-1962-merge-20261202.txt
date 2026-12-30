@@ -1,0 +1,12 @@
+CKPT newapi-1962-merge-20261202 (合入刀, 终态回执)
+UTC 2026-12-02T12:5xZ
+backend: remote (pi-remote 租约); workdir /work/newapi; lane /work/newapi/lane-1962merge-20261202-122712
+clone: --filter=tree:0 --no-checkout --single-branch -b migration/unit-chain-115-unblock-20261202 ; -c gc.auto=0
+sparse --cone: .github public reports scripts src tests tools tmp   (tools/tmp 必须有, 否则段142 假红)
+主头推前: 0c83732c ; 主头推后: e181fad (fast-forward, 无 force)
+合入提交 M: d7dd325 (--no-ff; first-parent 0c83732c; second parent f88ee4a)
+合入树: 87a14213 == merge-tree 预测树 (0 冲突, 真 rebase 树亦 == 87a14213)
+门禁: G1 树严格相等 / G2 守卫 52/52 rc=0 + scan 真形态 0 / G3 148 段双侧 (FAIL {115}->{}, 新增 FAIL 0,
+      SKIP {63,115,119,121}, 115 = SKIP-ENV 74/74 不计 PASS) / G4 1004 双侧 880/1004 (121/3) 名单 diff 0/0/0
+      / G5 消融 47ok/5fail rc=1 -> 还原 52/52 rc=0 / G6 revert -m 1 与 read-tree 树 == 9c606ce5 (合入前主头树)
+未验: 段115 真服务 74/74 未重跑(引用 2039); 生产支付配置/真实 D1 = CANNOT-TELL

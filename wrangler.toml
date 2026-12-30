@@ -1,0 +1,146 @@
+# newapi · Cloudflare-native NewAPI at newapi.stickland.top
+# Iteration 1 — Worker API backed by D1 + KV, static dashboard via Workers Assets.
+name = "newapi"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+# Static dashboard (NewAPI Lite frontend). Worker runs first so /api/* and /v1/*
+# are handled by the Worker; everything else falls through to ASSETS.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "newapi-db"
+database_id = "5322c9bc-c4da-4c64-bcf3-440ee6f70f29"
+
+[[kv_namespaces]]
+binding = "KV"
+id = "d6f6d0c919ec4f0397234bc124cb0aa0"
+
+# GAP-056: timestamped D1 dumps + latest.json manifest. Local `wrangler dev`
+# creates the bucket in .wrangler/state; production needs this bucket created
+# once with `wrangler r2 bucket create newapi-backups`.
+[[r2_buckets]]
+binding = "BACKUPS"
+bucket_name = "newapi-backups"
+
+[vars]
+APP_NAME = "NewAPI"
+API_NAME = "NewAPI"
+GITHUB_CLIENT_ID = "Ov23liyewC84QxEW67z1"
+QUOTA_PER_DOLLAR = "500000"
+ENVIRONMENT = "production"
+# Iteration 5: daily check-in (Upstream operation_setting.CheckinSetting)
+CHECKIN_ENABLED = "true"
+CHECKIN_MIN_QUOTA = "1000"
+CHECKIN_MAX_QUOTA = "10000"
+# Iteration 19: authentication failure rate limiting (upstream
+# middleware.CriticalRateLimit: 20 failures / 20 minutes). Set
+# AUTH_RATE_LIMIT_ENABLED = "false" to disable; MAX/WINDOW are optional.
+AUTH_RATE_LIMIT_ENABLED = "true"
+AUTH_RATE_LIMIT_MAX = "20"
+AUTH_RATE_LIMIT_WINDOW = "1200"
+# Iteration 22: model request rate limiting (upstream ModelRequestRateLimit*).
+# Disabled by default; admins can override every value at runtime through
+# GET/PUT /api/option/ (D1 wins over these env fallbacks).
+MODEL_RATE_LIMIT_ENABLED = "false"
+MODEL_RATE_LIMIT_DURATION_MINUTES = "1"
+MODEL_RATE_LIMIT_COUNT = "0"
+MODEL_RATE_LIMIT_SUCCESS_COUNT = "1000"
+MODEL_RATE_LIMIT_GROUP = "{}"
+# GAP-056: dashboard aggregation (/api/data/*) reads the write-time
+# quota_data pre-aggregation. The 1-day default window matches the upstream
+# dashboard; raise the cap (<=365) for wider reports.
+DATA_MAX_RANGE_DAYS = "31"
+# GAP-056 cron lane: read sealed hourly buckets from quota_data_hourly/flow and
+# compute the open hour live from logs. Set to "false" for the old write-time
+# quota_data-only read path (no schema/cron dependency on the dashboard).
+QUOTA_PREAGG_ENABLED = "true"
+# GAP-056: sampled operational metrics. Each rate is the fraction of events
+# recorded in memory; hourly buckets are flushed by the minute cron, never by
+# a relay response. Set DATA_OPS_METRICS_ENABLED = "false" to opt out.
+DATA_OPS_METRIC_SAMPLE_RATE = "0.05"
+DATA_OPS_KV_SAMPLE_RATE = "0.25"
+DATA_OPS_METRICS_ENABLED = "true"
+# Iteration 26: log export (upstream controller/log.go) and request ids
+# (middleware/request-id.go). Export windows are capped by
+# LogSetting.MaxRangeDays; regular users can be denied self-service export
+# while administrators keep access.
+LOG_MAX_RANGE_DAYS = "365"
+LOG_EXPORT_USER_ENABLED = "true"
+# Iteration 23: channel health probes (upstream controller/channel-test.go and
+# controller/channel-billing.go). Both auto switches mirror upstream defaults
+# (common/constants.go: AutomaticDisableChannelEnabled=false). Auto-disable
+# only flips status to 3 (auto-disabled) when the probe returns one of
+# CHANNEL_AUTO_DISABLE_STATUS_CODES or the error text matches a keyword.
+AUTO_DISABLE_CHANNEL_ENABLED = "false"
+AUTO_ENABLE_CHANNEL_ENABLED = "false"
+CHANNEL_AUTO_DISABLE_STATUS_CODES = "401"
+# CHANNEL_AUTO_DISABLE_KEYWORDS = "Your credit balance is too low,..."  # empty => upstream defaults
+
+# Iteration 32: relay retry + channel failover (upstream RetryTimes /
+# ShouldDisableChannel). RETRY_TIMES = extra attempts after the first (0..5);
+# 0 (default) keeps every relay a single attempt — zero behaviour change.
+# AUTO_DISABLE_CHANNEL opts into KV cooldown for disables-worthy upstream
+# faults (401 / quota keywords / network exceptions); default false.
+# CHANNEL_COOLDOWN_SEC (>=60) is the KV TTL before a cooled channel returns.
+RETRY_TIMES = "0"
+AUTO_DISABLE_CHANNEL = "false"
+CHANNEL_COOLDOWN_SEC = "60"
+
+# Iteration 39: per-key automatic disable for multi-key pools (upstream
+# model/channel.go handlerMultiKeyUpdate). A disable-worthy upstream fault (401 /
+# quota keywords / transport error) disables only the key that failed instead of
+# the whole channel, so the pool keeps serving on its remaining keys; the
+# channel itself flips to status 3 once no key is left. `AUTO_DISABLE_KEY` is
+# only the fallback for a fresh deployment — the D1 option
+# `AutomaticDisableKeyEnabled` (admin: PUT /api/option/) wins.
+AUTO_DISABLE_KEY = "false"
+
+# Iteration 34: SSE stream liveness & typed termination (issue #42).
+# SSE_HEARTBEAT_MS: emit an SSE comment (`: heartbeat`) every N ms of upstream
+# silence so proxies/agents can tell a stalled-but-alive stream from a dead one.
+# SSE_IDLE_TIMEOUT_MS: if no upstream data arrives within N ms, close with a
+# typed terminal event (finish_reason=error, error.type=upstream_timeout) and
+# settle billing exactly once. Both clamp to safe ranges; 0 disables. The
+# defaults (15s / 120s) match the issue recommendation and are safe to deploy.
+SSE_HEARTBEAT_MS = "15000"
+SSE_IDLE_TIMEOUT_MS = "120000"
+
+# SSRF (GAP-020 / R2 / R3). Protection is on, private + reserved + metadata
+# destinations are denied, and every channel hostname is re-vetted after DNS
+# resolution (DoH) plus on every redirect hop.
+#
+# The two lines below pin the HARDENED values and must not be relaxed here:
+#   SSRF_DNS_POST_RESOLVE = "true"   post-resolve DoH vetting on (default on in
+#                                    Workers anyway; pinned so a fork or an
+#                                    inherited .dev.vars cannot flip it)
+#   SSRF_ALLOW_PRIVATE_IP = "false"  loopback / RFC1918 / link-local denied
+#
+# Both are escape hatches. Setting SSRF_DNS_POST_RESOLVE to a falsy value or
+# SSRF_ALLOW_PRIVATE_IP to a truthy value silently removes half the SSRF gate
+# for EVERY channel. Do not edit them in this file: change them per deployment
+# with `wrangler secret put` / a dashboard override, and record a change ticket
+# (`--var` in a one-off deploy is gone at the next deploy). The Worker logs a
+# WARN naming the open hatch on its first request, so a bypassed deployment is
+# visible in Workers Logs; keep that line in place.
+SSRF_DNS_POST_RESOLVE = "true"
+SSRF_ALLOW_PRIVATE_IP = "false"
+
+# Secrets (set via `wrangler secret put`, NOT stored here):
+#   JWT_SECRET     - HMAC key for session cookies
+#   ADMIN_PASSWORD - bootstrap admin password (seed script)
+#   UPSTREAM_BASE_URL / UPSTREAM_API_KEY - optional LLM upstream for /v1 relay
+
+[observability]
+enabled = true
+head_sampling_rate = 1
+
+# Daily cleanup of expired auth_failures and model_rate_limits windows
+# (see src/index.js scheduled), plus the GAP-002 minute tick that polls
+# pending/running tasks, sweeps timeouts and refunds failures.
+[triggers]
+crons = ["17 3 * * *", "23 4 * * *", "* * * * *"]

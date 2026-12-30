@@ -1,0 +1,20 @@
+# G4 · 144 段逐段扫描（主头 314bb5c vs 合入准备头）
+## 主头侧 repoDir=/tmp/cgprep/main-wt 段数=144 耗时=176657ms
+## 准备侧 repoDir=lane-cgmergeprep-r2-20261202T0525Z 段数=144 耗时=140146ms
+## 段序列 sha256(JSON.stringify(segs)) main=1520155d0336476a95c1ab3bb7ca21ccccdfddba31dff58e62d502904b15328e prep=1520155d0336476a95c1ab3bb7ca21ccccdfddba31dff58e62d502904b15328e equal=True
+## 段序列 sha256(join \n)     = e16f76d2862ba03a0b540abd9753d126388302a8295fb7e129920f1a3394181a (双侧同)
+## FAIL 集 main=[115] prep=[115] 对称差=[] (rc!=0 判据)
+## 段 115 详情: cmd='node tests/test_subscription_payment.mjs' main_rc=2 prep_rc=2 main_ms=1313 prep_ms=1283
+## 段 115 尾部（根路径归一后逐字节相同）:
+```
+== target http://127.0.0.1:8787
+FATAL :: TypeError: fetch failed
+    at node:internal/deps/undici/undici:15456:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at async http (file://<ROOT>/tests/test_subscription_payment.mjs:139:11)
+    at async file://<ROOT>/tests/test_subscription_payment.mjs:216:18
+```
+## 段 115 环境断点实测: curl -m2 http://127.0.0.1:8787/ rc=7 (连接被拒); ss -ltn 无 8787 监听
+## 段 142 (凭证守卫) main_rc=0 prep_rc=0 main_ms=5269 prep_ms=26957 cmd='node tests/test_credential_scan_guard.mjs'
+## 逐段 rc 全表对比: 144/144 行 rc 相同（仅耗时不同，不计入判据）
+## rc 相同段数 = 144/144

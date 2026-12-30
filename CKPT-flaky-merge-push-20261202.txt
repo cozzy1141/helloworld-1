@@ -1,0 +1,9 @@
+utc=2026-12-02T10:20Z
+mode=normal-push-no-force
+code_head=684dc83cda47af108e256ff4b4c4a8adf3a56a6f
+report_head=f2f87264c5ee205cd18dcbbdc39b00838e5d999a
+main_after_report=f2f87264c5ee205cd18dcbbdc39b00838e5d999a refs/heads/migration/colab-20261126
+work_branch_after_report=f2f87264c5ee205cd18dcbbdc39b00838e5d999a refs/heads/migration/flaky-merge-20261202
+source_fix=d5574ce44ab8107ae562bc7522e8f7944d271081 refs/heads/migration/authz-gap024-flaky-fix-20261202 unchanged
+backtest=1004/1004 passed, 0 failed, 0 skipped, name-list diff 0
+marker=NEWAPI-FLAKY-MERGE-DONE

@@ -1,0 +1,3 @@
+autokey: 401 disables only the used key
+autokey: pool keeps serving on the remaining keys
+autokey: last key disables the channel

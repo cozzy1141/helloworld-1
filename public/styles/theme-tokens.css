@@ -1,0 +1,206 @@
+/* GAP-055 follow-up · single source of truth for light/dark design tokens.
+ *
+ * Upstream (web/src/styles/theme.css + theme-presets.css) keeps every colour in
+ * CSS custom properties and switches them by a `.dark`/`.light` class on <html>.
+ * The static site uses `html[data-theme="light|dark"]`; preferences.js toggles
+ * that attribute, honours `prefers-color-scheme` for `system` and persists the
+ * preference in localStorage. This file is loaded after every page stylesheet,
+ * so all aliases below resolve from the same canonical palette in both themes.
+ */
+:root {
+    color-scheme: light;
+
+    --ui-bg: #ffffff;
+    --ui-bg-alt: #fafafa;
+    --ui-surface: #ffffff;
+    --ui-surface-solid: #ffffff;
+    --ui-border: #e6e8eb;
+    --ui-text: #25272b;
+    --ui-text-muted: #565c66;
+    --ui-accent: #2563eb;
+    --ui-accent-strong: #1d4ed8;
+    --ui-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+    --ui-glow: 0 0 48px rgba(37, 99, 235, 0.10);
+    --ui-highlight: #f3f5f8;
+    --ui-highlight-strong: #e9edf3;
+    --ui-danger: #b42318;
+    --ui-success: #137a52;
+    --ui-warning: #8a5a00;
+    --ui-ambient-1: rgba(37, 99, 235, 0.05);
+    --ui-ambient-2: rgba(19, 122, 82, 0.04);
+
+    --up-sidebar-bg: #fafafa;
+    --up-primary-fg: #ffffff;
+    --up-accent-bg: #eff4ff;
+    --up-accent-fg: #1d4ed8;
+    --up-table-header: #f3f5f8;
+
+    --font-body: "Public Sans", "Manrope", -apple-system, BlinkMacSystemFont,
+        "Segoe UI", Roboto, "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-display: var(--font-body);
+    --theme-toggle-icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='4'/><line x1='12' y1='2' x2='12' y2='5'/><line x1='12' y1='19' x2='12' y2='22'/><line x1='2' y1='12' x2='5' y2='12'/><line x1='19' y1='12' x2='22' y2='12'/><line x1='4.2' y1='4.2' x2='6.4' y2='6.4'/><line x1='17.6' y1='17.6' x2='19.8' y2='19.8'/><line x1='4.2' y1='19.8' x2='6.4' y2='17.6'/><line x1='17.6' y1='6.4' x2='19.8' y2='4.2'/></svg>");
+}
+
+html[data-theme="dark"] {
+    color-scheme: dark;
+
+    --ui-bg: #1c1d20;
+    --ui-bg-alt: #222428;
+    --ui-surface: #292b30;
+    --ui-surface-solid: #292b30;
+    --ui-border: #3c4047;
+    --ui-text: #f2f4f7;
+    --ui-text-muted: #c2c8d0;
+    --ui-accent: #7aa2ff;
+    --ui-accent-strong: #a4c0ff;
+    --ui-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+    --ui-glow: 0 0 60px rgba(122, 162, 255, 0.10);
+    --ui-highlight: #30333a;
+    --ui-highlight-strong: #3a3e46;
+    --ui-danger: #ff9a8b;
+    --ui-success: #70d6a5;
+    --ui-warning: #f2c879;
+    --ui-ambient-1: rgba(122, 162, 255, 0.08);
+    --ui-ambient-2: rgba(112, 214, 165, 0.05);
+
+    --up-sidebar-bg: #17181b;
+    --up-primary-fg: #101216;
+    --up-accent-bg: #2b3550;
+    --up-accent-fg: #abc4ff;
+    --up-table-header: #32353c;
+    --theme-toggle-icon: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M21 12.8A8.5 8.5 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z'/></svg>");
+}
+
+/* Legacy aliases used by dashboard.css / index.css / login.css / admin.css.
+   Defining them once here prevents per-page dark-mode drift and low-contrast
+   text caused by hard-coded fallback colours. */
+:root {
+    --bg-body: var(--ui-bg);
+    --bg-sidebar: var(--ui-surface);
+    --bg-color: var(--ui-bg);
+    --bg-primary: var(--ui-bg);
+    --bg-secondary: var(--ui-bg-alt);
+    --bg-tertiary: var(--ui-highlight);
+    --text-primary: var(--ui-text);
+    --text-secondary: var(--ui-text-muted);
+    --text-muted: var(--ui-text-muted);
+    --accent-color: var(--ui-accent);
+    --accent-hover: var(--ui-accent-strong);
+    --accent: var(--ui-accent);
+    --accent-strong: var(--ui-accent-strong);
+    --border-color: var(--ui-border);
+    --table-header-bg: var(--ui-highlight);
+    --highlight-bg: var(--ui-highlight);
+    --danger-color: var(--ui-danger);
+    --success-color: var(--ui-success);
+    --card-bg: var(--ui-surface);
+    --card-solid: var(--ui-surface-solid);
+    --card-border: var(--ui-border);
+    --shadow: var(--ui-shadow);
+    --input-bg: var(--ui-surface);
+    --input-focus-bg: var(--ui-surface-solid);
+    --button-bg: var(--ui-accent);
+    --button-hover: var(--ui-accent-strong);
+}
+
+/* ---------- contrast + controls added by the GAP-055 follow-up ---------- */
+
+html[data-theme="dark"] .status-warning,
+html[data-theme="dark"] .field-hint.hint-warning,
+.status-warning,
+.field-hint.hint-warning {
+    color: var(--ui-warning);
+}
+
+.nav-label {
+    color: color-mix(in oklch, var(--ui-text-muted) 92%, var(--ui-bg));
+}
+
+.ui-controls .ui-lang-select {
+    appearance: none;
+    width: auto;
+    height: 2.4rem;
+    padding: 0 1.9rem 0 0.85rem;
+    font-size: 0.72rem;
+    letter-spacing: 0.04em;
+    text-transform: none;
+    background-image: linear-gradient(45deg, transparent 50%, var(--ui-text) 50%),
+        linear-gradient(135deg, var(--ui-text) 50%, transparent 50%);
+    background-position: calc(100% - 14px) 52%, calc(100% - 9px) 52%;
+    background-size: 5px 5px, 5px 5px;
+    background-repeat: no-repeat;
+    color-scheme: inherit;
+}
+
+.ui-controls .ui-lang-select option {
+    background: var(--ui-surface-solid);
+    color: var(--ui-text);
+}
+
+/* Dashboard stream status: visible in both themes, never solely colour-coded. */
+.stream-status {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin: 0.5rem 0 1rem;
+    padding: 0.55rem 0.85rem;
+    border: 1px solid var(--ui-border);
+    border-radius: var(--up-radius-sm, 0.75rem);
+    background: var(--ui-highlight);
+    color: var(--ui-text);
+    font-size: 0.82rem;
+}
+
+.stream-status.is-live .stream-indicator {
+    background: var(--ui-success);
+}
+
+.stream-status.is-degraded {
+    border-color: var(--ui-warning);
+    color: var(--ui-text);
+}
+
+.stream-status.is-degraded .stream-indicator {
+    background: var(--ui-warning);
+}
+
+.stream-indicator {
+    width: 0.55rem;
+    height: 0.55rem;
+    border-radius: 50%;
+    background: var(--ui-text-muted);
+    flex: none;
+}
+
+.stream-status .stream-message {
+    color: var(--ui-text);
+}
+
+.stream-status button {
+    margin-left: auto;
+}
+
+.admin-dashboard-summary {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 0.75rem;
+}
+
+.summary-card {
+    background: var(--ui-surface);
+    border: 1px solid var(--ui-border);
+    border-radius: var(--up-radius-sm, 0.75rem);
+    padding: 0.85rem 1rem;
+}
+
+.summary-label {
+    color: var(--ui-text-muted);
+    font-size: 0.78rem;
+}
+
+.summary-value {
+    color: var(--ui-text);
+    font-size: 1.25rem;
+    font-weight: 600;
+}

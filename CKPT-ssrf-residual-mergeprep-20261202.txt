@@ -1,0 +1,6 @@
+CKPT ssrf-residual-mergeprep UTC 2026-12-02T01:57Z
+lane_dir=/work/newapi/lane-ssrfmergeprep-20261202T015700Z
+base(main head at start)=f2a55c1a39b9fff2505aef1911ff02f8642c5e5b (drifted: 1877 landed; was 6cfe43d2)
+subject=8b2b259f94a6094992b519c28bed1fbaf3af0c8c
+rebase result HEAD=9005409
+note: src/index.js:6136 value-range untouched, now line 6149 (+13)

@@ -1,0 +1,312 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "newapi GAP-034 / GAP-035 HTTP surface (verification draft)",
+    "version": "0.1.0-draft",
+    "description": "由端点清单生成，非上游原生。来源：tests/test_gap034_token.mjs、tests/test_gap035_model_whitelist.mjs、tests/backtest_gap035_whitelist_e2e.py、tests/backtest_gap035_relay_realkey_e2e.py、reports/iteration-gap034-kvfix-20261130.md。仅用于本 lane 的 API Testing MCP 独立验证；不代表上游 NewAPI 原生 OpenAPI 文档。"
+  },
+  "servers": [{ "url": "http://127.0.0.1:9411" }],
+  "tags": [
+    { "name": "session" },
+    { "name": "gap034-token-admin" },
+    { "name": "gap034-kv-revocation" },
+    { "name": "gap035-relay" }
+  ],
+  "paths": {
+    "/api/user/login": {
+      "post": {
+        "tags": ["session"],
+        "summary": "Session login; Set-Cookie newapi_session is reused by admin/token routes",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LoginRequest" } } } },
+        "responses": {
+          "200": { "description": "success=true; data.id/data.username; Set-Cookie newapi_session", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiOk" } } } },
+          "401": { "description": "invalid credentials" }
+        }
+      }
+    },
+    "/api/token/": {
+      "get": {
+        "tags": ["gap034-token-admin"],
+        "parameters": [
+          { "name": "page", "in": "query", "schema": { "type": "integer", "default": 1 } },
+          { "name": "page_size", "in": "query", "schema": { "type": "integer", "default": 10, "maximum": 100, "description": "values >100 are capped to 100" } }
+        ],
+        "responses": {
+          "200": { "description": "items/total/page/page_size; keys masked", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenPage" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "post": {
+        "tags": ["gap034-token-admin", "gap034-kv-revocation"],
+        "summary": "Mint a token; full key returned exactly once (sk-..., 51 chars)",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenCreate" } } } },
+        "responses": {
+          "200": { "description": "success=true; data.id/data.key/data.accessed_time/data.model_limits_enabled", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiOk" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "put": {
+        "tags": ["gap034-token-admin"],
+        "summary": "Full update by body.id; query status_only=1 changes only status",
+        "parameters": [{ "name": "status_only", "in": "query", "schema": { "type": "integer", "enum": [1] } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenFullUpdate" } } } },
+        "responses": {
+          "200": { "description": "updated token view; never returns key_full", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiOk" } } } },
+          "400": { "description": "validation error: name too long / negative quota / missing id", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErr" } } } },
+          "404": { "description": "unknown id or foreign row" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/token/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/TokenId" }],
+      "get": {
+        "tags": ["gap034-token-admin"],
+        "responses": {
+          "200": { "description": "masked key; cross_group_retry / allow_user_quota_query round-trip", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiOk" } } } },
+          "404": { "description": "foreign row or deleted token" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      },
+      "put": {
+        "tags": ["gap034-token-admin"],
+        "summary": "Legacy partial update; must not reset disabled status",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "additionalProperties": true } } } },
+        "responses": { "200": { "description": "patched token view" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      },
+      "delete": {
+        "tags": ["gap034-token-admin", "gap034-kv-revocation"],
+        "description": "Strict KV invalidation before D1 soft-delete; subsequent relay auth must be 401",
+        "responses": { "200": { "description": "success=true" }, "404": { "description": "unknown/foreign row" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/token/search": {
+      "get": {
+        "tags": ["gap034-token-admin"],
+        "parameters": [
+          { "name": "keyword", "in": "query", "schema": { "type": "string" }, "description": "LIKE keyword; consecutive %, too few chars and >cap length fail cleanly" },
+          { "name": "token", "in": "query", "schema": { "type": "string" }, "description": "exact 51-char sk- key or wildcard prefix" }
+        ],
+        "responses": {
+          "200": { "description": "total/items; full key never returned", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TokenPage" } } } },
+          "400": { "description": "success=false with Chinese message matching /连续|至少|过长/", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiErr" } } } },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/token/auto-groups": {
+      "get": {
+        "tags": ["gap034-token-admin"],
+        "responses": { "200": { "description": "groups includes default; max_count=5" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/token/{id}/key": {
+      "parameters": [{ "$ref": "#/components/parameters/TokenId" }],
+      "post": {
+        "tags": ["gap034-token-admin"],
+        "responses": { "200": { "description": "data.key is the stored full key" }, "404": { "description": "foreign row" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/token/batch/keys": {
+      "post": {
+        "tags": ["gap034-token-admin"],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IdsBody" } } } },
+        "responses": {
+          "200": { "description": "data.keys id→key map; empty ids rejected; >100 ids rejected with /100/" },
+          "401": { "$ref": "#/components/responses/Unauthorized" }
+        }
+      }
+    },
+    "/api/token/batch": {
+      "post": {
+        "tags": ["gap034-token-admin", "gap034-kv-revocation"],
+        "description": "Batch soft-delete with strict KV invalidation; counts only caller rows",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/IdsBody" } } } },
+        "responses": { "200": { "description": "data = number deleted" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/api/audit/": {
+      "get": {
+        "tags": ["gap034-token-admin"],
+        "parameters": [
+          { "name": "page", "in": "query", "schema": { "type": "integer" } },
+          { "name": "page_size", "in": "query", "schema": { "type": "integer" } }
+        ],
+        "responses": { "200": { "description": "items contain token.create/update/status_update/delete/delete_batch/key_view/key_view_batch actions" }, "401": { "$ref": "#/components/responses/Unauthorized" } }
+      }
+    },
+    "/v1/models": {
+      "get": {
+        "tags": ["gap035-relay", "gap034-kv-revocation"],
+        "security": [{ "bearerAuth": [] }],
+        "responses": {
+          "200": { "description": "data[].id filtered by the shared model whitelist; also used to warm the KV token snapshot" },
+          "401": { "$ref": "#/components/responses/RelayUnauthorized" }
+        }
+      }
+    },
+    "/v1beta/openai/models": {
+      "get": {
+        "tags": ["gap035-relay"],
+        "security": [{ "bearerAuth": [] }],
+        "responses": { "200": { "description": "same whitelist-filtered model discovery as /v1/models" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" } }
+      }
+    },
+    "/v1/chat/completions": {
+      "post": {
+        "tags": ["gap035-relay", "gap034-kv-revocation"],
+        "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ChatRequest" } } } },
+        "responses": {
+          "200": { "description": "allowed model; local offline echo when no upstream configured" },
+          "400": { "description": "unknown model fails at the catalogue check before the whitelist", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayError" } } } },
+          "401": { "$ref": "#/components/responses/RelayUnauthorized" },
+          "403": { "$ref": "#/components/responses/RelayDenied" }
+        }
+      }
+    },
+    "/v1/responses": {
+      "post": {
+        "tags": ["gap035-relay"], "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "input": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "allowed" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "tags": ["gap035-relay"], "security": [{ "apiKeyAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "max_tokens": { "type": "integer" }, "messages": { "type": "array", "items": { "type": "object" } } } } } } },
+        "responses": { "200": { "description": "allowed" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/v1/completions": {
+      "post": {
+        "tags": ["gap035-relay"], "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "prompt": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "allowed" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/v1/embeddings": {
+      "post": {
+        "tags": ["gap035-relay", "gap034-kv-revocation"], "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "input": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "allowed" }, "400": { "description": "unknown model (catalogue pre-gate)" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/v1/moderations": {
+      "post": {
+        "tags": ["gap035-relay"], "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "input": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "allowed" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/v1/rerank": {
+      "post": {
+        "tags": ["gap035-relay"], "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "query": { "type": "string" }, "documents": { "type": "array", "items": { "type": "string" } } } } } } },
+        "responses": { "200": { "description": "allowed" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/v1/images/generations": {
+      "post": {
+        "tags": ["gap035-relay"], "security": [{ "bearerAuth": [] }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["model"], "properties": { "model": { "type": "string" }, "prompt": { "type": "string" }, "n": { "type": "integer" } } } } } },
+        "responses": { "200": { "description": "allowed" }, "401": { "$ref": "#/components/responses/RelayUnauthorized" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/mj/submit/imagine": {
+      "post": {
+        "tags": ["gap035-relay"],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["prompt"], "properties": { "prompt": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "mj_imagine allowed by the shared matcher" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/mj/insight-face/swap": {
+      "post": {
+        "tags": ["gap035-relay"],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "sourceBase64": { "type": "string" }, "targetBase64": { "type": "string" } } } } } },
+        "responses": { "200": { "description": "swap_face allowed" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    },
+    "/mj/submit/upload-discord-images": {
+      "post": {
+        "tags": ["gap035-relay"],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "properties": { "images": { "type": "array", "items": { "type": "string" } } } } } } },
+        "responses": { "200": { "description": "mj_upload allowed" }, "403": { "$ref": "#/components/responses/RelayDenied" } }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer", "description": "sk-... Worker-minted token" },
+      "apiKeyAuth": { "type": "apiKey", "in": "header", "name": "x-api-key" },
+      "sessionCookie": { "type": "apiKey", "in": "cookie", "name": "newapi_session" }
+    },
+    "parameters": {
+      "TokenId": { "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }
+    },
+    "responses": {
+      "Unauthorized": { "description": "missing session cookie → 401" },
+      "RelayUnauthorized": { "description": "401 error.type=authentication_error or invalid_request_error; never a whitelist verdict" },
+      "RelayDenied": {
+        "description": "403 error.type=permission_error, error.message contains 'model not allowed for this token'",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RelayError" } } }
+      }
+    },
+    "schemas": {
+      "LoginRequest": { "type": "object", "required": ["username", "password"], "properties": { "username": { "type": "string" }, "password": { "type": "string" } } },
+      "ApiOk": { "type": "object", "properties": { "success": { "type": "boolean" }, "message": { "type": "string" }, "data": { "type": "object" } } },
+      "ApiErr": { "type": "object", "properties": { "success": { "type": "boolean" }, "message": { "type": "string" }, "data": {} } },
+      "IdsBody": { "type": "object", "required": ["ids"], "properties": { "ids": { "type": "array", "items": { "type": "integer" }, "minItems": 1, "maxItems": 100 } } },
+      "TokenCreate": {
+        "type": "object", "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "maxLength": 50 },
+          "unlimited_quota": { "type": "boolean" },
+          "remain_quota": { "type": "integer", "minimum": 0 },
+          "model_limits": { "type": "string" },
+          "allow_ips": { "type": "array", "items": { "type": "string" } },
+          "group": { "type": "string" },
+          "cross_group_retry": { "type": "boolean" },
+          "allow_user_quota_query": { "type": "boolean" },
+          "expired_time": { "type": "integer" }
+        }
+      },
+      "TokenFullUpdate": {
+        "type": "object", "required": ["id"],
+        "properties": {
+          "id": { "type": "integer" },
+          "name": { "type": "string", "maxLength": 50 },
+          "unlimited_quota": { "type": "boolean" },
+          "remain_quota": { "type": "integer", "minimum": 0 },
+          "model_limits": { "type": "string" },
+          "model_limits_enabled": { "type": "integer", "enum": [0, 1] },
+          "allow_ips": { "type": "string" },
+          "group": { "type": "string" },
+          "cross_group_retry": { "type": "boolean" },
+          "expired_time": { "type": "integer" },
+          "status": { "type": "integer" }
+        }
+      },
+      "TokenPage": {
+        "type": "object",
+        "properties": {
+          "data": { "type": "object", "properties": { "page": { "type": "integer" }, "page_size": { "type": "integer" }, "total": { "type": "integer" }, "items": { "type": "array", "items": { "type": "object" } } } }
+        }
+      },
+      "ChatRequest": {
+        "type": "object", "required": ["model"],
+        "properties": { "model": { "type": "string" }, "messages": { "type": "array", "items": { "type": "object" } } }
+      },
+      "RelayError": {
+        "type": "object",
+        "properties": {
+          "error": {
+            "type": "object",
+            "properties": { "type": { "type": "string" }, "code": { "type": "string" }, "message": { "type": "string" } }
+          }
+        }
+      }
+    }
+  }
+}

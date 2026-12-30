@@ -1,0 +1,121 @@
+audio: channel model_mapping saved
+audio: mock upstream channel created
+audio: model_mapping rewrites upstream model
+audio: upstream STT request carries model
+audio: upstream STT text passes through
+audio: upstream speech bytes pass through
+audio: upstream speech received model/input
+autokey: fixture pool created
+channel-health: ?disable=1 moves a 401 channel to auto-disabled (3)
+channel-health: ?enable=1 restores an auto-disabled channel
+channel-health: ?endpoint=responses probes /v1/responses
+channel-health: ?model= overrides and persists the probe model
+channel-health: HTTP 200 + error envelope is a failure
+channel-health: bad key fails with the upstream 401 message
+channel-health: balance = hard_limit - usage/100 (42.5)
+channel-health: balance failure records the HTTP error
+channel-health: balance persisted on the channel
+channel-health: balance_error persisted for the console
+channel-health: batch balance refreshes and reports failures
+channel-health: batch marks the bad key as failed
+channel-health: batch test summary counts
+channel-health: channel without models fails with a clear message
+channel-health: disabled channel can still be tested
+channel-health: failed probe keeps status when auto-disable is off
+channel-health: non-OpenAI channel rejects balance query
+channel-health: plaintext key still masked after probe
+channel-health: probe and balance are audited
+channel-health: type=14 channel probes /v1/messages (x-api-key)
+channel-health: unsupported endpoint is rejected locally
+completions: mock upstream channel created
+completions: model_mapping rewrites upstream model
+completions: model_mapping saved
+completions: upstream request carries model
+completions: upstream result passes through
+completions: upstream usage billed (7+5)x10=120
+email: code is 6 numeric digits
+email: code single-use (reuse rejected)
+email: config verification enabled locally
+email: duplicate email rejected
+email: expired code rejected
+email: new password works after reset
+email: old password no longer works after reset
+email: register with valid code succeeds
+email: register without code rejected
+email: reset success returns new password
+email: reset token is 32 hex chars
+email: reset unknown email leaks no token
+embeddings: channel model_mapping saved
+embeddings: consume log records upstream channel id
+embeddings: mock upstream channel created
+embeddings: model_mapping rewrites upstream model
+embeddings: no consume log for a failed upstream request
+embeddings: upstream error releases the quota reservation
+embeddings: upstream error status/body relayed
+embeddings: upstream request routes to selected channel
+embeddings: upstream usage.prompt_tokens drives billing (7*10=70)
+embeddings: upstream vectors pass through byte-for-byte
+gemini-stream: converted stream ends with tool_calls finish
+gemini-stream: fragmented functionCall args reach chat as one call
+gemini: HTTP 200 soft error is relayed without a charge
+gemini: consume log records channel, cached and thoughts
+gemini: merged stream usage lands in the consume log
+gemini: model_mapping rewrites the upstream model in the URL
+gemini: split-usage frames are relayed verbatim
+gemini: streaming bills prompt + candidates + thoughts (41)
+gemini: streaming merges usage across frames (prompt kept, 34)
+gemini: type-24 channel created
+gemini: type-24 filter beats a higher-priority type-1 channel
+gemini: upstream 400 relays the Google error envelope
+gemini: upstream SSE is relayed with final usageMetadata
+gemini: upstream error releases the reservation
+gemini: upstream payload passes through unchanged
+gemini: usageMetadata maps cached/thoughts and bills 313 (oracle)
+images: HTTP 200 soft error is relayed without a charge
+images: channel model_mapping saved
+images: consume log records the upstream channel id
+images: mock upstream channel created
+images: model_mapping rewrites the upstream model
+images: upstream error releases the quota reservation
+images: upstream error status/body relayed
+images: upstream image data passes through unchanged
+images: upstream request routes to the selected channel
+moderations: HTTP-200 soft error relayed without settlement
+moderations: channel model_mapping saved
+moderations: mock upstream channel created
+moderations: model_mapping rewrites upstream model
+moderations: no consume log for a soft-error request
+moderations: upstream non-2xx status relayed
+moderations: upstream request routes to selected channel
+moderations: upstream results pass through + flagged header
+moderations: upstream usage drives billing (7*10=70)
+oauth aff: inviter aff_count +1
+oauth aff: inviter aff_quota +100000
+oauth callback: 200 + success
+oauth callback: created=1 on first login
+oauth callback: oracle verifies session
+oauth callback: repeat login created=0
+oauth callback: returns new user id
+oauth callback: session cookie issued
+oauth user: github_id linked
+oauth user: self accessible with cookie
+pxr: HTTP-200 soft error on chat is relayed and never charged
+pxr: converted soft error writes no consume log
+pxr: previous_response_id reaches a same-wire Responses channel
+pxr: probe channel and group token created
+pxr: soft error exposes the envelope status header
+pxr: soft error is rendered in the client protocol envelope
+pxr: soft error writes no consume log
+pxr: the same cross-wire call without the reference reaches the channel
+pxr: unpriced model admitted when its channel names it (no offline echo)
+pxr: unpriced model request is billed
+quota reserve: upstream failure does not debit the wallet
+quota reserve: upstream failure releases the token hold
+quota reserve: upstream network failure returns 502
+rerank: channel model_mapping saved
+rerank: mock upstream channel created
+rerank: model_mapping rewrites upstream model
+rerank: no consume log for a failed upstream request
+rerank: upstream error releases the quota reservation
+rerank: upstream error status/body relayed
+rerank: upstream request routes to selected channel

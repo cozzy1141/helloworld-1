@@ -1,0 +1,16 @@
+# G3 entropy thresholds unchanged
+merged tree tools/scan-credentials.mjs sha256=54255558416d68db537da5bbddae4ef8179d73a44baf3e3abd23e0db0556e04b
+subject 9a1b01d6 blob=18c08d682dc432212e11a7bf6ebd022b515f56cd  merged blob=18c08d682dc432212e11a7bf6ebd022b515f56cd
+r2 lineage (b808a7f8 -> 9a1b01d6) diff on tools/scan-credentials.mjs: 0 file(s)
+
+$ grep -n 'shannon' tools/scan-credentials.mjs
+176:function shannon(s) {
+262:    if (shannon(match) < 3.0) return 'false-positive:low-entropy';
+286:    if (shannon(match.replace(/=+$/, '')) < 4.0) return 'false-positive:low-entropy';
+
+$ git diff c70f8dc b808a7f8 -- tools/scan-credentials.mjs | grep -E '^[-+].*(3\.0|4\.0|shannon)'
+- *   entropy-hex             纯 hex ≥32（熵 ≥3.0）—— git-sha1 长度 / 哈希上下文 /
+- *   entropy-b64             带 padding 的 base64 ≥40（熵 ≥4.0）
++ *   entropy-hex             纯 hex ≥32（熵 ≥3.0）—— 「小写 40 位且非凭据绑定」的 git-sha1 /
++ *   entropy-b64             base64 ≥40（padding 可缺省，熵 ≥4.0）
+(only doc-comment lines change; numeric thresholds 3.0 / 4.0 untouched)

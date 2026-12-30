@@ -1,0 +1,21 @@
+# G1 · rebase 与补丁等价（产品提交 750dd41）
+## 命令: git rebase --onto 0be3197 314bb5c   (0be3197 = 主头 314bb5c + 本刀开工自证)
+## merge-base(314bb5c, b808a7f8) = 314bb5c8afc0b7ade644483516f43d942eb69891
+## is-ancestor(314bb5c, b808a7f8) = YES  => 纯 rebase 到主头是恒等映射；本刀 rebase 到主头+自证提交，语义等价
+## rebase 结果: 9/9 成功，冲突 0，rerere 0，中断 0 (REBASE_RC=0)
+
+| # | patch-id | old (r2 原) | new (rebase 后) | 补丁等价 |
+|---|---|---|---|---|
+| 1 | `aa6063a325676c64…` | `b3cd3ac` chore(ckpt): cred-guard- | `fba4ceb` chore(ckpt): cred-guard- | MATCH |
+| 2 | `434ea28764dcfa61…` | `05a2d3e` feat(cred-guard): D7 收紧凭 | `c35cbc2` feat(cred-guard): D7 收紧凭 | MATCH |
+| 3 | `642a2334c5cb29d6…` | `c70f8dc` docs(cred-guard): 补 ls-r | `71952bb` docs(cred-guard): 补 ls-r | MATCH |
+| 4 | `5c05ad9dfee173e6…` | `4939c0a` chore(guardr2): 开工自证 基线主 | `ce75844` chore(guardr2): 开工自证 基线主 | MATCH |
+| 5 | `e0508e2f77f62419…` | `b0846d0` docs(guardr2): 报告脚手架（三缺口 | `550de98` docs(guardr2): 报告脚手架（三缺口 | MATCH |
+| 6 | `5b072a329707e081…` | `526f34c` test(guardr2): 独立矩阵/断言集（ | `9bb7307` test(guardr2): 独立矩阵/断言集（ | MATCH |
+| 7 | `263660fa309ba537…` | `4176c68` fix(cred-guard-r2): 闭合 1 | `1e5893a` fix(cred-guard-r2): 闭合 1 | MATCH |
+| 8 | `c7c18dc24ac6e32c…` | `3bee415` docs(cred-guard-r2): 三缺口 | `0778706` docs(cred-guard-r2): 三缺口 | MATCH |
+| 9 | `aa4d364dfeb36c2f…` | `b808a7f` docs(cred-guard-r2): 收尾回 | `750dd41` docs(cred-guard-r2): 收尾回 | MATCH |
+
+## 产品面等价: git diff 750dd41 b808a7f8 -- tools tests src 文件数 = 0
+## 树差异仅在: reports/newapi-cred-guard-mergeprep-r2-20261202-ack.md
+## 产品提交树: 1baccf095f8c9097b28cc9bb2374530a4a34df16
