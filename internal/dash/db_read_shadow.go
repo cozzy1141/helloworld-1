@@ -64,6 +64,7 @@ type DBReadShadowFreshness struct {
 	Status  string                        `json:"status"`
 	MaxAgeS *int64                        `json:"max_age_s"`
 	Sources []DBReadShadowSourceFreshness `json:"sources"`
+	Reason  string                        `json:"reason"`
 }
 
 type DBReadShadowPool struct {
@@ -174,10 +175,14 @@ func shadowFreshness(sources []DBReadShadowSourceFreshness) DBReadShadowFreshnes
 		}
 	}
 	switch {
+	case len(sources) == 0:
+		out.Reason = "no freshness sources observed"
 	case hasUnknown:
 		out.Status = DBReadShadowStatusUnknown
+		out.Reason = "one or more sources unobserved"
 	case hasStale:
 		out.Status = DBReadShadowStatusStale
+		out.Reason = "one or more sources stale"
 	}
 	return out
 }
@@ -267,6 +272,8 @@ func dbReadShadowBaseReport(dbPath string, nowMS int64) DBReadShadowReport {
 		LegacyRetireDate:   DBReadShadowLegacyRetireDate,
 		CompareMode:        DBReadCompareLegacyVsDB,
 		EvidenceReason:     "not_applied",
+		Pools:              []DBReadShadowPool{},
+		Freshness:          shadowFreshness(nil),
 		Residuals:          []DBReadShadowResidual{},
 		ExitCriteria:       dbReadShadowExitCriteria(),
 	}
