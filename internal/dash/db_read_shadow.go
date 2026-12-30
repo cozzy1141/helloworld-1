@@ -174,17 +174,23 @@ func shadowFreshness(sources []DBReadShadowSourceFreshness) DBReadShadowFreshnes
 			out.MaxAgeS = &age
 		}
 	}
-	switch {
-	case len(sources) == 0:
-		out.Reason = "no freshness sources observed"
-	case hasUnknown:
-		out.Status = DBReadShadowStatusUnknown
-		out.Reason = "one or more sources unobserved"
-	case hasStale:
-		out.Status = DBReadShadowStatusStale
-		out.Reason = "one or more sources stale"
-	}
+	out.Status, out.Reason = freshnessVerdict(len(sources), hasUnknown, hasStale)
 	return out
+}
+
+// freshnessVerdict is the single status+reason derivation for the freshness
+// aggregate: a null max_age_s always carries its judging reason.
+func freshnessVerdict(n int, hasUnknown, hasStale bool) (string, string) {
+	switch {
+	case n == 0:
+		return DBReadShadowStatusUnknown, "no freshness sources observed"
+	case hasUnknown:
+		return DBReadShadowStatusUnknown, "one or more sources unobserved"
+	case hasStale:
+		return DBReadShadowStatusStale, "one or more sources stale"
+	default:
+		return "ok", ""
+	}
 }
 
 func makeShadowMetric(legacy, db *int64, detail string) DBReadShadowMetric {
