@@ -63,9 +63,7 @@ func (c *Collector) recordLaneQueueBackpressure(v *lanequeue.View, now time.Time
 func laneQueueSample(st lanequeue.Stats, now time.Time) bridgedb.BackpressureSample {
 	var oldestMS int64
 	if st.OldestQueuedMS > 0 {
-		if age := now.UnixMilli() - st.OldestQueuedMS; age > 0 {
-			oldestMS = age
-		}
+		oldestMS = max(int64(0), now.UnixMilli()-st.OldestQueuedMS)
 	}
 	return bridgedb.BackpressureSample{
 		ObservedAtMS: now.UnixMilli(),
