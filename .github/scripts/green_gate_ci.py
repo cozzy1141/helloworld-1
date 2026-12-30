@@ -267,13 +267,14 @@ def main_inner():
     build = run("go build ./...", timeout=600, stage="build"); cmds.append(build)
     # base 差分: worktree 跑同命令取基线
     # cand-first: vet/test/property 并行跑 cand, 有发现才补 base 差分
-    with ThreadPoolExecutor(max_workers=3) as ex:
+    with ThreadPoolExecutor(max_workers=2) as ex:
         f = {k: ex.submit(run, *a) for k, a in {
             "cand_vet": ("go vet ./...", ".", 600, "vet-cand"),
-            "cand_test": ("go test ./...", ".", 600, "test-cand"),
             "prop": ("go test -run 'Property|Rapid|Gopter' -count=1 ./...", ".", 600, "property"),
         }.items()}
-        cand_vet, cand_test, prop = f["cand_vet"].result(), f["cand_test"].result(), f["prop"].result()
+        cand_vet, prop = f["cand_vet"].result(), f["prop"].result()
+    # acp-remote timing测忌三路并行负载: 全量test独占runner串行跑
+    cand_test = run("go test ./...", ".", 600, "test-cand")
     empty = {"out": "", "rc": 0, "cmd": "skipped-cand-clean", "dur_s": 0}
     base_vet = base_test = empty
     want_base = needs_base(vet_findings(cand_vet["out"])) or needs_base(test_fails(cand_test["out"]))
@@ -284,10 +285,8 @@ def main_inner():
         if w["rc"] != 0 or not os.path.isdir("/tmp/base-wt"):
             print(f"[green-gate] base worktree failed rc={w['rc']} out={w['out'][-500:]}", flush=True)
             return emit("error", [f"base worktree rc={w['rc']}"])
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            fv = ex.submit(run, "go vet ./...", "/tmp/base-wt", 600, "vet-base")
-            ft = ex.submit(run, "go test ./...", "/tmp/base-wt", 600, "test-base")
-            base_vet, base_test = fv.result(), ft.result()
+        base_vet = run("go vet ./...", "/tmp/base-wt", 600, "vet-base")
+        base_test = run("go test ./...", "/tmp/base-wt", 600, "test-base")
     for _n,_c in (("cand_test",cand_test),("base_test",base_test),("property",prop)):
         _fl=fail_lines(_c["out"])
         if _fl: print(f"[green-gate] {_n} fail_lines={_fl}", flush=True)
