@@ -163,6 +163,27 @@ def _skip_cover_cmd(script, enforce):
     return (f"python3 {script} --diff /tmp/skip-cover.diff --skip-budget {budget}"
             + (" --enforce" if enforce else ""))
 
+def skip_cover_probe(out):
+    """Structured true-row probe from skip_cover JSON; unparseable=UNKNOWN, never 0."""
+    data = None
+    for line in reversed((out or "").splitlines()):
+        try:
+            v = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(v, dict) and "verdict" in v:
+            data = v; break
+    if data is None:
+        return {"verdict": "UNKNOWN", "mode": None, "skips": None, "coverage": "UNKNOWN",
+                "violations_n": None, "warnings_n": None,
+                "keyword": "skip_cover_probe verdict=UNKNOWN"}
+    verdict = data.get("verdict") or "UNKNOWN"
+    return {"verdict": verdict, "mode": data.get("mode"), "skips": data.get("skips"),
+            "coverage": data.get("coverage") or "UNKNOWN",
+            "violations_n": len(data.get("violations") or []),
+            "warnings_n": len(data.get("warnings") or []),
+            "keyword": f"skip_cover_probe verdict={verdict} skips={data.get('skips')} coverage={data.get('coverage') or 'UNKNOWN'}"}
+
 def skip_cover_gate(base):
     """tdd-rigor-3 caller: skip budget+diff cover on candidate diff. Shadow default; SKIP_COVER_ENFORCE=1 blocks."""
     script = Path("scripts/tdd-rigor-3-skip-cover/skip_cover.py")
@@ -172,7 +193,9 @@ def skip_cover_gate(base):
     Path("/tmp/skip-cover.diff").write_text(diff["out"])
     enforce = os.environ.get("SKIP_COVER_ENFORCE") == "1"
     r = run(_skip_cover_cmd(script, enforce))
-    return _gate("enforce" if enforce else "shadow", r)
+    g = _gate("enforce" if enforce else "shadow", r); g["probe"] = skip_cover_probe(r["out"])
+    print(g["probe"]["keyword"], flush=True)
+    return g
 
 def trunk_drills_gate():
     """trunk-gate-11 caller: three drills (bad-image/bad-combination/revert) acceptance in gate."""
