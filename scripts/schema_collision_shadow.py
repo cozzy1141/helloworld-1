@@ -72,15 +72,15 @@ def read_source(repo, owner, sha, path):
 def verdict_line(verdict):
     """单行可 grep 判词 (trunk-gate-8 真行关键词): schema_collision VERDICT=..."""
     sources = verdict.get("sources") or []
-    present = sum(1 for s in sources if s.get("present"))
-    line = (f"schema_collision VERDICT={verdict.get('verdict')} "
-            f"mode={verdict.get('mode')} schemas={verdict.get('schemas', 0)} "
-            f"entries={verdict.get('entries', 0)} "
-            f"violations={len(verdict.get('violations') or [])} "
-            f"sources_present={present}/{len(sources)}")
+    fields = [("VERDICT", verdict.get("verdict")), ("mode", verdict.get("mode")),
+              ("schemas", verdict.get("schemas", 0)),
+              ("entries", verdict.get("entries", 0)),
+              ("violations", len(verdict.get("violations") or [])),
+              ("sources_present",
+               f"{sum(1 for s in sources if s.get('present'))}/{len(sources)}")]
     if verdict.get("reason"):
-        line += " reason=" + "_".join(str(verdict["reason"]).split())
-    return line
+        fields.append(("reason", "_".join(str(verdict["reason"]).split())))
+    return "schema_collision " + " ".join(f"{k}={v}" for k, v in fields)
 
 
 def _summary(verdict):
