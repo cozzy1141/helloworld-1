@@ -94,6 +94,17 @@ class ExtraGates(unittest.TestCase):
         wf=WorkflowStructure.wf
         self.assertIn("SKIP_COVER_ENFORCE",wf)
         self.assertIn("SKIP_COVER_BUDGET",wf)
+
+class ChangedPyTests(unittest.TestCase):
+    def test_deleted_files_excluded(self):
+        # run52799933838: base...HEAD diff含已删scripts/trunk/test_*.py, 运行rc2误红
+        orig=gg.run
+        gg.run=lambda *a,**k: {"out":".github/scripts/test_green_gate_ci.py\nscripts/trunk/test_trunk_hook.py\n","rc":0}
+        try:
+            self.assertEqual(gg.changed_py_tests("base"),
+                [".github/scripts/test_green_gate_ci.py"])
+        finally:
+            gg.run=orig
 if __name__ == "__main__":
     unittest.main()
 
