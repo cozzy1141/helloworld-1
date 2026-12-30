@@ -278,11 +278,11 @@ def main_inner():
     base_vet = base_test = empty
     if needs_base(vet_findings(cand_vet["out"])) or needs_base(test_fails(cand_test["out"])):
         run(f"git fetch -q origin {base} || true", timeout=300, stage="base-fetch")
-    run("git worktree remove --force /tmp/base-wt || true", timeout=120, stage="base-wt-clean")
-    w = run(f"git worktree add -f /tmp/base-wt {base}", timeout=300, stage="base-worktree")
-    if w["rc"] != 0 or not os.path.isdir("/tmp/base-wt"):
-        print(f"[green-gate] base worktree failed rc={w['rc']} out={w['out'][-500:]}", flush=True)
-        return 1
+        run("git worktree remove --force /tmp/base-wt || true", timeout=120, stage="base-wt-clean")
+        w = run(f"git worktree add -f /tmp/base-wt {base}", timeout=300, stage="base-worktree")
+        if w["rc"] != 0 or not os.path.isdir("/tmp/base-wt"):
+            print(f"[green-gate] base worktree failed rc={w['rc']} out={w['out'][-500:]}", flush=True)
+            return emit("error", [f"base worktree rc={w['rc']}"])
         with ThreadPoolExecutor(max_workers=2) as ex:
             fv = ex.submit(run, "go vet ./...", "/tmp/base-wt", 600, "vet-base")
             ft = ex.submit(run, "go test ./...", "/tmp/base-wt", 600, "test-base")
