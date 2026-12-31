@@ -155,6 +155,16 @@ def changed_py_tests(base):
     return [f for f in r["out"].splitlines()
             if f.endswith(".py") and Path(f).exists()]
 
+def property_status(rc, out):
+    # go test -run Property ./...: 多数包无匹配测输出 [no tests to run],
+    # 任一包真跑 (ok 行无该标记) 即 pass; 全部无测才 skipped (pr354/tdd-rigor-4)
+    if rc != 0:
+        return "fail"
+    # ok 行以 [no tests to run] 结尾 = 该包无匹配测; 其余 ok = 真跑过
+    ran = any(l.startswith("ok") and not l.rstrip().endswith("[no tests to run]")
+              for l in (out or "").splitlines())
+    return "pass" if ran else "skipped"
+
 def _gate(status, r):
     return {"status": status, "rc": r["rc"], "out": r["out"][-2000:]}
 
@@ -295,8 +305,7 @@ def main_inner():
     vet_new = [f for f in vet_findings(cand_vet["out"]) if f not in vet_findings(base_vet["out"])]
     test_new = [f for f in test_fails(cand_test["out"]) if f not in test_fails(base_test["out"])]
     cmds.append(prop)
-    prop_status = "pass" if prop["rc"] == 0 and "no tests to run" not in prop["out"] else \
-                  ("skipped" if prop["rc"] == 0 else "fail")
+    prop_status = property_status(prop["rc"], prop["out"])
     py, sc, td = extra_gates(base, cmds)
     # 变异: gremlins 对改动包, 阈值门
     threshold = float(os.environ.get("MUTATION_THRESHOLD", "90"))
