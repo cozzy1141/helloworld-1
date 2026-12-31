@@ -160,7 +160,8 @@ def property_status(rc, out):
     # 任一包真跑 (ok 行无该标记) 即 pass; 全部无测才 skipped (pr354/tdd-rigor-4)
     if rc != 0:
         return "fail"
-    ran = any(l.startswith("ok") and "[no tests to run]" not in l
+    # ok 行以 [no tests to run] 结尾 = 该包无匹配测; 其余 ok = 真跑过
+    ran = any(l.startswith("ok") and not l.rstrip().endswith("[no tests to run]")
               for l in (out or "").splitlines())
     return "pass" if ran else "skipped"
 
