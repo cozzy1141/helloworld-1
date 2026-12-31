@@ -79,32 +79,32 @@ func (c *Collector) recordLaneQueueBackpressure(v *lanequeue.View, now time.Time
 		return
 	}
 	if _, err := os.Stat(path); err != nil {
-		bpWriterFailOnce.Do(func() {
-			fmt.Fprintf(os.Stderr, "dash: backpressure writer idle: unified DB %s unavailable: %v\n", path, err)
-		})
+		logBPWriterIdle("unified DB %s unavailable: %v", path, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	store, err := bridgedb.OpenPassiveReadOnly(ctx, path)
 	if err != nil {
-		bpWriterFailOnce.Do(func() {
-			fmt.Fprintf(os.Stderr, "dash: backpressure writer idle: open %s: %v\n", path, err)
-		})
+		logBPWriterIdle("open %s: %v", path, err)
 		return
 	}
 	view, err := lanequeue.UnifiedViewFromStore(ctx, store, 100, 0, false)
 	_ = store.Close()
 	if err != nil || view == nil || view.Missing {
-		bpWriterFailOnce.Do(func() {
-			fmt.Fprintf(os.Stderr, "dash: backpressure writer idle: lane queue read: %v\n", err)
-		})
+		logBPWriterIdle("lane queue read: %v", err)
 		return
 	}
 	bpWriterActiveOnce.Do(func() {
 		fmt.Fprintf(os.Stderr, "dash: backpressure writer active subject=lane-queue db=%s\n", path)
 	})
 	c.writeBackpressureSample(laneQueueSample(view.Stats, now))
+}
+
+func logBPWriterIdle(format string, args ...any) {
+	bpWriterFailOnce.Do(func() {
+		fmt.Fprintf(os.Stderr, "dash: backpressure writer idle: "+format+"\n", args...)
+	})
 }
 
 func (c *Collector) backpressureWritePath() string {
