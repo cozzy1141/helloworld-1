@@ -26,6 +26,12 @@ const (
 	ReadEnv = "BRIDGE_DB_READ"
 )
 
+// defaultOnDomains are enabled in code when BRIDGE_DB_ENABLE is unset.
+// trunk-gate-12: deploy recreates containers copying the old env (compose
+// not involved), so a compose-only default never reaches production;
+// explicit BRIDGE_DB_ENABLE still wins (off = rollback).
+var defaultOnDomains = map[string]bool{"backpressure": true}
+
 // EnabledFor reports whether a domain should dual-write into the unified DB.
 // BRIDGE_DB_ENABLE wins when set; otherwise BRIDGE_DB_DUAL_WRITE or an explicit
 // BRIDGE_DB path opts the domain in. This keeps all existing deployments
@@ -34,11 +40,7 @@ func EnabledFor(domain string) bool {
 	if v := strings.TrimSpace(os.Getenv(EnableEnv)); v != "" {
 		return domainListed(v, domain)
 	}
-	// trunk-gate-12: backpressure writer is default-on in code. Deploy
-	// recreates containers copying the old env (compose not involved), so a
-	// compose-only default never reaches production. Explicit
-	// BRIDGE_DB_ENABLE above still wins (off = rollback).
-	if strings.EqualFold(strings.TrimSpace(domain), "backpressure") {
+	if defaultOnDomains[strings.ToLower(strings.TrimSpace(domain))] {
 		return true
 	}
 	if truthy(os.Getenv(DualWriteEnv)) {
