@@ -34,6 +34,13 @@ func EnabledFor(domain string) bool {
 	if v := strings.TrimSpace(os.Getenv(EnableEnv)); v != "" {
 		return domainListed(v, domain)
 	}
+	// trunk-gate-12: backpressure writer is default-on in code. Deploy
+	// recreates containers copying the old env (compose not involved), so a
+	// compose-only default never reaches production. Explicit
+	// BRIDGE_DB_ENABLE above still wins (off = rollback).
+	if strings.EqualFold(strings.TrimSpace(domain), "backpressure") {
+		return true
+	}
 	if truthy(os.Getenv(DualWriteEnv)) {
 		return true
 	}
