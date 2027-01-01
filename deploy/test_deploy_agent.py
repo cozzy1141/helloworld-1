@@ -1168,7 +1168,7 @@ else:
             proc, events, summary = self._run(tmp, bindir, log)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(summary["mode"], "apply")
-            self.assertEqual(summary["images"]["deleted"], 1)
+            self.assertEqual(summary["images"]["deleted"], 2)
             self.assertEqual(summary["bak_containers"]["deleted"], 1)
             self.assertEqual(summary["db_snapshots"]["deleted"], 2)
             self.assertEqual(sorted(p.name for p in snaps.iterdir()
@@ -1176,6 +1176,7 @@ else:
                              ["bridge-run3.db"])
             self.assertEqual(log.read_text().splitlines(),
                              ["image-rm sha256:old1",
+                              "image-rm sha256:r2",
                               "container-rm bridge-relay-bak-dead1"])
 
     def test_failed_or_rolled_back_paths_never_delete(self) -> None:

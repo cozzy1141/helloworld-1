@@ -178,18 +178,18 @@ def _cnb_errors(text):
     required = (
         # control first: the broker-critical image lands even if a later
         # target fails (0adf5ce); each target is attempted independently.
-        ("for target in control relay", 3,
+        ("for target in control relay", 4,
          "CNB docker loop must publish control first (main/PR/tag)"),
-        ("--file deploy/docker/Dockerfile", 3,
+        ("--file deploy/docker/Dockerfile", 4,
          "CNB docker builds must use deploy/docker/Dockerfile"),
-        ('--target "$target"', 3,
+        ('--target "$target"', 4,
          "CNB docker builds must build each loop target (incl. control)"),
-        ("ghcr.io/stickland1101/bridge-${target}", 3,
+        ("ghcr.io/stickland1101/bridge-${target}", 4,
          "CNB docker must publish ghcr.io/stickland1101/bridge-<target>"),
-        ('"${IMAGE}:latest"', 3, "CNB docker must publish the :latest tag"),
-        ('"${IMAGE}:sha-${SHORT7}"', 3,
+        ('"${IMAGE}:latest"', 4, "CNB docker must publish the :latest tag"),
+        ('"${IMAGE}:sha-${SHORT7}"', 4,
          "CNB docker must publish the sha-<7-char> tag"),
-        ("--push", 2,
+        ("--push", 3,
          "CNB main/tag docker pipelines must --push the images"),
     )
     for needle, min_count, why in required:
@@ -224,7 +224,7 @@ class ControlGitImageTest(unittest.TestCase):
 
     def test_git_in_other_stages_does_not_count(self):
         """The build/executor git tokens must not mask a control-stage gap."""
-        mutated = self.text.replace("bash git python3", "bash python3", 1)
+        mutated = self.text.replace("RUN apk add --no-cache git\n", "", 1)
         self.assertNotEqual(self.text, mutated)
         # build (line ~26) and executor still apk-install git after mutation.
         self.assertIn("apk add --no-cache git ca-certificates", mutated)
@@ -234,13 +234,13 @@ class ControlGitImageTest(unittest.TestCase):
     def test_mutations_are_detected(self):
         mutations = {
             "git package token removed from control apk": (
-                "bash git python3", "bash python3"),
+                "RUN apk add --no-cache git\n", ""),
             "git --version smoke removed": (
                 "    && git --version >/dev/null 2>&1 \\\n"
                 if "    && git --version >/dev/null 2>&1 \\\n" in self.text
                 else "    && git --version >/dev/null 2>&1\n", ""),
             "control stage renamed away": (
-                "FROM alpine:3.22 AS control", "FROM alpine:3.22 AS glue"),
+                "FROM ${BRIDGE_BASE_IMAGE} AS control", "FROM ${BRIDGE_BASE_IMAGE} AS glue"),
         }
         for label, (old, new) in mutations.items():
             with self.subTest(mutation=label):
@@ -271,7 +271,7 @@ class ControlGitPipelineTest(unittest.TestCase):
               "target: [relay, executor, lane]")),
             ("GHA loses main trigger",
              (gha, _gha_errors),
-             ("branches: [main]", "branches: [beta]")),
+             ("branches: [main, feature-bridge]", "branches: [beta]")),
             ("CNB loop loses control-first",
              (cnb, _cnb_errors),
              ("for target in control relay",

@@ -380,6 +380,10 @@ ENTRYPOINT ["/usr/local/bin/entrypoint-a2a-server.sh"]
 #   dash 读不到 backends.json、executor-link 的 ssh 连不上执行端。
 FROM ${BRIDGE_BASE_IMAGE} AS control
 
+# git explicitly in control stage (cred-broker push runtime); base image
+# may already carry it, apk add is then a no-op guarantee.
+RUN apk add --no-cache git
+
 RUN mkdir -p /home/bridge \
     && chown 1000:1000 /home/bridge \
     && addgroup -g 1000 collin \

@@ -103,7 +103,7 @@
       ]
     },
     "cred-broker": {
-      "container_hash": "c194f331f27a2f6cc84620ce72c39763d1bbadd566c8fbc03b2c584d97973c7d",
+      "container_hash": "d773505d8c28f41b3fde33043d4a3ea5c1b9b3088be7d3abb1e4823afb8b2439",
       "container_name": "bridge-cred-broker",
       "default_enabled": false,
       "definition": {
@@ -127,10 +127,8 @@
           "retries": "3",
           "start_period": "5s",
           "test": [
-            "CMD",
-            "curl",
-            "-fsS",
-            "http://127.0.0.1:18996/healthz"
+            "CMD-SHELL",
+            "test -S /home/bridge/.local/state/bridge/cred-broker/admin.sock && curl -fsS http://127.0.0.1:18996/healthz"
           ],
           "timeout": "3s"
         },
@@ -284,10 +282,10 @@
           "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW": "${BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW:-}",
           "BRIDGE_DASH_DB_READ_SHADOW_LEDGER": "${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-/home/bridge/.local/state/bridge/dash-db-read-shadow.jsonl}",
           "BRIDGE_DASH_SNAPSHOTS_WRITE": "${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}",
+          "BRIDGE_DB_ENABLE": "${BRIDGE_DB_ENABLE:-backpressure}",
           "BRIDGE_OS_RELEASE": "/host-os-release",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
-          "HOME": "/home/bridge",
-          "BRIDGE_DB_ENABLE": "${BRIDGE_DB_ENABLE:-backpressure}"
+          "HOME": "/home/bridge"
         },
         "healthcheck": {
           "interval": "15s",
