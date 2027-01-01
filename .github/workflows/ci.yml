@@ -1,0 +1,13 @@
+name: ci
+on: [push, pull_request, workflow_dispatch]
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: unit+regression
+        run: python3 -m unittest discover -s scripts/session_actions -v
+      - name: smoke envelope
+        run: python3 scripts/session_actions/run_session.py --task-id ci-smoke --mode smoke --out-dir session-out && cat session-out/envelope.json

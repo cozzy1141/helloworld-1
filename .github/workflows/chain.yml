@@ -1,0 +1,91 @@
+# 全链: Actions 跑 agent -> TDD -> 构建 GHCR -> 部署新端 (digest pin)
+# canary 默认 deploy=false 只跑 agent+TDD+构建校验; deploy=true 须 secret
+# DEPLOY_SSH_KEY/DEPLOY_HOST + 预算门过, 缺失 fail-closed 不部署.
+name: chain
+on:
+  workflow_dispatch:
+    inputs:
+      task_id: {description: "task-table 行 id", required: true}
+      task_ref: {description: "仓内任务书指针", default: ""}
+      mode: {description: "smoke|pi|canary", default: "canary"}
+      parallel: {description: "单job多pi路数", default: "4"}
+      deploy: {description: "true 才部署新端", default: "false"}
+      traffic_gb: {description: "新端当日已用流量GB", default: "0"}
+      image_gb: {description: "待拉镜像GB", default: "0.7"}
+      disk_used_pct: {description: "新端df已用%", default: "36"}
+permissions: {contents: read, packages: write}
+concurrency: {group: "chain-${{ inputs.task_id }}", cancel-in-progress: false}
+jobs:
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: inputs.mode == 'pi'
+        with: {node-version: "22"}
+      - if: inputs.mode == 'pi'
+        run: npm install -g @mariozechner/pi-coding-agent
+      - env: {SESSION_PI_API_KEY: "${{ secrets.SESSION_PI_API_KEY }}"}
+        run: >
+          python3 scripts/session_actions/run_session.py
+          --task-id "${{ inputs.task_id }}" --mode "${{ inputs.mode }}"
+          --task-ref "${{ inputs.task_ref }}" --parallel "${{ inputs.parallel }}"
+          --out-dir session-out
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with: {name: "chain-agent-${{ inputs.task_id }}", path: session-out/, retention-days: 14}
+  tdd:
+    needs: agent
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: session-actions tests (integration/acceptance/regression)
+        run: python3 -m unittest discover -s scripts/session_actions -v
+      - name: budget gate
+        run: >
+          python3 scripts/session_actions/budget.py
+          --traffic-gb "${{ inputs.traffic_gb }}"
+          --image-gb "${{ inputs.image_gb }}"
+          --disk-used-pct "${{ inputs.disk_used_pct }}"
+  build:
+    needs: tdd
+    if: inputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs: {digest: "${{ steps.build.outputs.digest }}"}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with: {registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}"}
+      - id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          target: control
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/bridge-control:${{ github.sha }}
+  deploy:
+    needs: build
+    if: inputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DEPLOY_HOST: "${{ secrets.DEPLOY_HOST }}"
+      DIGEST: "${{ needs.build.outputs.digest }}"
+    steps:
+      - name: fail-closed without deploy secret
+        run: |
+          if [ -z "$DEPLOY_HOST" ] || [ -z "${{ secrets.DEPLOY_SSH_KEY }}" ]; then
+            echo "blocked: missing DEPLOY_HOST/DEPLOY_SSH_KEY secret"; exit 1; fi
+          echo "deploy digest-pin ghcr.io/${{ github.repository_owner }}/bridge-control@$DIGEST to new server (budget gate passed in tdd job)"
+      - name: pull digest-pinned image on new server
+        env: {DEPLOY_SSH_KEY: "${{ secrets.DEPLOY_SSH_KEY }}"}
+        run: |
+          install -m 600 /dev/null /tmp/deploy_key
+          printf '%s' "$DEPLOY_SSH_KEY" > /tmp/deploy_key
+          ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "$DEPLOY_HOST" \
+            "docker pull ghcr.io/${{ github.repository_owner }}/bridge-control@$DIGEST && df -h / | tail -1"
+          rm -f /tmp/deploy_key
