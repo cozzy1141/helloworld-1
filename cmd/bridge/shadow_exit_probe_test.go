@@ -68,3 +68,17 @@ func TestCmdFlagAuditShadowExitProbeBranch(t *testing.T) {
 		t.Fatalf("spawn-probe must not print shadow-exit-probe: %q", out2)
 	}
 }
+
+// Boundary: empty args must not print probe nor panic (len>0 guard).
+func TestCmdFlagAuditEmptyArgsNoProbe(t *testing.T) {
+	r, w, _ := os.Pipe()
+	old := os.Stdout
+	os.Stdout = w
+	cmdFlagAudit(nil)
+	os.Stdout = old
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	if strings.Contains(string(out), "shadow-exit-probe") {
+		t.Fatalf("empty args must not print probe: %q", out)
+	}
+}
