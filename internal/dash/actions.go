@@ -91,35 +91,44 @@ type dispatchRecord struct {
 	UpdatedAt  time.Time `json:"updated_at"`
 }
 
-var actionsDispatches = struct {
-	sync.Mutex
-	m map[string]*dispatchRecord
-}{m: map[string]*dispatchRecord{}}
-
-func putDispatchRecord(rec *dispatchRecord) {
-	actionsDispatches.Lock()
-	defer actionsDispatches.Unlock()
-	actionsDispatches.m[rec.DispatchID] = rec
+// dispatchRecordStore is the single-writer in-memory dispatch state
+// store; handlers and the dispatch goroutine only touch it via these
+// methods, so record mutation stays under one lock.
+type dispatchRecordStore struct {
+	mu sync.Mutex
+	m  map[string]*dispatchRecord
 }
 
-func getDispatchRecord(id string) (dispatchRecord, bool) {
-	actionsDispatches.Lock()
-	defer actionsDispatches.Unlock()
-	rec, ok := actionsDispatches.m[id]
+func newDispatchRecordStore() *dispatchRecordStore {
+	return &dispatchRecordStore{m: map[string]*dispatchRecord{}}
+}
+
+func (s *dispatchRecordStore) put(rec *dispatchRecord) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.m[rec.DispatchID] = rec
+}
+
+func (s *dispatchRecordStore) get(id string) (dispatchRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.m[id]
 	if !ok {
 		return dispatchRecord{}, false
 	}
 	return *rec, true
 }
 
-func updateDispatchRecord(id string, fn func(*dispatchRecord)) {
-	actionsDispatches.Lock()
-	defer actionsDispatches.Unlock()
-	if rec, ok := actionsDispatches.m[id]; ok {
+func (s *dispatchRecordStore) update(id string, fn func(*dispatchRecord)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.m[id]; ok {
 		fn(rec)
 		rec.UpdatedAt = time.Now().UTC()
 	}
 }
+
+var actionsDispatches = newDispatchRecordStore()
 
 // actionsAddChecks echoes add-time probes. Remote branch/workflow/ref
 // checks need token resolution (broker resolve is dispatch-scoped), so
@@ -199,7 +208,7 @@ func (c *Collector) handleActions(w http.ResponseWriter, r *http.Request) {
 		if !c.requireAdminRole(w, r, "actions.dispatch.get", "") {
 			return
 		}
-		rec, ok := getDispatchRecord(parts[1])
+		rec, ok := actionsDispatches.get(parts[1])
 		if !ok {
 			writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "dispatch not found"})
 			return
@@ -251,17 +260,17 @@ func (c *Collector) handleActionsDispatchTest(w http.ResponseWriter, r *http.Req
 	taskBook := "# actions canary\nReply with envelope verdict=done.\n"
 	dispatchID := actionsdispatch.NewDispatchID(taskID)
 	now := time.Now().UTC()
-	putDispatchRecord(&dispatchRecord{DispatchID: dispatchID, AccountID: accountID, TaskID: taskID,
+	actionsDispatches.put(&dispatchRecord{DispatchID: dispatchID, AccountID: accountID, TaskID: taskID,
 		Status: "queued", CreatedAt: now, UpdatedAt: now})
 	c.audit(r, "actions.dispatch-test", accountID, true, dispatchID)
 	d := &actionsdispatch.Dispatcher{Store: store, ResolveToken: c.actionsResolveToken,
 		GitHubBase: c.cfg.ActionsGitHubBaseURL}
 	go func() {
-		updateDispatchRecord(dispatchID, func(rec *dispatchRecord) { rec.Status = "running" })
+		actionsDispatches.update(dispatchID, func(rec *dispatchRecord) { rec.Status = "running" })
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 		res, err := d.DispatchTo(ctx, accountID, dispatchID, taskID, taskBook)
-		updateDispatchRecord(dispatchID, func(rec *dispatchRecord) {
+		actionsDispatches.update(dispatchID, func(rec *dispatchRecord) {
 			rec.RunID, rec.RunURL, rec.Verdict = res.RunID, res.RunURL, res.Verdict
 			if err != nil {
 				rec.Status = "failed"
