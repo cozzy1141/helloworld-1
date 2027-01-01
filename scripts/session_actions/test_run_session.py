@@ -90,3 +90,45 @@ class TestBudget(unittest.TestCase):
                                       disk_used_pct=36)["ok"])
         self.assertFalse(budget.check(traffic_gb=1.0, image_gb=0.7,
                                       disk_used_pct=75)["ok"])
+
+
+class TestPatchUntracked(unittest.TestCase):
+    """S5 regression: pi 新建 untracked 文件必须进 patch + envelope 文件清单."""
+
+    def test_collect_patch_includes_untracked(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            def git(*a):
+                subprocess.run(["git", "-C", d, "-c", "user.email=t@t",
+                                "-c", "user.name=t", *a], check=True,
+                               capture_output=True)
+            git("init", "-q")
+            with open(os.path.join(d, "tracked.txt"), "w") as f:
+                f.write("old\n")
+            git("add", "-A"); git("commit", "-qm", "init")
+            with open(os.path.join(d, "tracked.txt"), "w") as f:
+                f.write("new\n")
+            with open(os.path.join(d, "brand_new.txt"), "w") as f:
+                f.write("untracked-content\n")
+            out = os.path.join(d, "session-out")
+            patch, files = rs.collect_patch(d, out)
+            self.assertIn("brand_new.txt", files)
+            self.assertIn("tracked.txt", files)
+            self.assertIn("untracked-content", patch)
+            with open(os.path.join(out, "patch.diff")) as f:
+                self.assertIn("untracked-content", f.read())
+
+
+class TestSessionYmlConsistency(unittest.TestCase):
+    """S4 wiring: staging 与线上 session.yml 单一真相守卫."""
+
+    def test_session_yml_online_features(self):
+        root = os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))))
+        with open(os.path.join(root, ".github/workflows/session.yml")) as f:
+            y = f.read()
+        self.assertIn("push:", y)
+        self.assertIn("feature-agent-test", y)
+        self.assertIn("inputs.task_id || 'actions-lease-smoke'", y)
+        self.assertIn("load.stickland.top/v1", y)
+        self.assertIn('"apiKey":"SESSION_PI_API_KEY"', y)
