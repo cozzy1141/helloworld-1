@@ -1,0 +1,10 @@
+# 运行依赖（爬虫 + 验证流水线）
+httpx>=0.27
+fastapi>=0.110          # 仅 serve / tv_api.py 需要
+uvicorn>=0.27
+pandas>=2.1
+numpy>=1.26
+pyarrow>=14.0           # parquet 缓存
+# Pine 运行时在 node/ 里单独装：cd node && npm install（版本锁 0.13.1）
+#
+# 开发依赖见 requirements-dev.txt（pytest）。统计实现自带正态近似，不需要 scipy。

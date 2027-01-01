@@ -1,0 +1,9 @@
+{
+  "name": "tv-validate-bridge",
+  "private": true,
+  "type": "module",
+  "description": "PineTS 执行桥：.pine + OHLCV → trades/plots JSON（供 validate/ 调用）",
+  "dependencies": {
+    "pinets": "0.13.1"
+  }
+}

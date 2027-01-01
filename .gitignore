@@ -1,0 +1,11 @@
+.env
+venv/
+__pycache__/
+data/
+*.pyc
+.httpcache/
+*.egg-info/
+.pytest_cache/
+.venv/
+node_modules/
+*.parquet
