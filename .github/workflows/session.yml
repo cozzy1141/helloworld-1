@@ -5,7 +5,7 @@
 name: session
 on:
   push:
-    branches: [feature-agent-test]
+    branches: [feature-agent-test, feature-agent-pi]
   workflow_dispatch:
     inputs:
       task_id: {description: "task-table 行 id", required: false, default: "actions-lease-smoke"}
@@ -47,8 +47,8 @@ jobs:
         run: >
           python3 scripts/session_actions/run_session.py
           --task-id "${{ inputs.task_id || 'actions-lease-smoke' }}"
-          --mode "${{ inputs.mode || 'smoke' }}"
-          --task-ref "${{ inputs.task_ref }}"
+          --mode "${{ inputs.mode || 'pi' }}"
+          --task-ref "canary-task.md"
           --model "${{ inputs.model }}"
           --timeout-minutes "${{ inputs.timeout_minutes || '60' }}" --parallel "${{ inputs.parallel || '1' }}"
           --out-dir session-out
