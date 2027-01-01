@@ -33,6 +33,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -287,6 +288,21 @@ func cmdBootstrap(ctx context.Context, args []string, socket string, watch bool,
 		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
 		return 2
 	}
+	// Deploy race root fix (plan-220774ea): bounded wait for broker
+	// admin.sock HTTP readiness before first bootstrap attempt; no fixed
+	// sleep, timeout fail-fast with deploy_race_ok=false.
+	waitS := 30
+	if v := strings.TrimSpace(getenv("BRIDGE_CRED_ADMIN_WAIT_S")); v != "" {
+		if n, perr := strconv.Atoi(v); perr == nil && n >= 0 {
+			waitS = n
+		}
+	}
+	waitStart := time.Now()
+	if werr := credbroker.WaitAdminSockReady(ctx, *sock, time.Duration(waitS)*time.Second); werr != nil {
+		fmt.Fprintf(stderr, "cred-lease: deploy_race_ok=false broker_admin_sock_not_ready sock=%s: %v\n", *sock, werr)
+		return 1
+	}
+	fmt.Fprintf(stdout, "broker_admin_sock_ready sock=%s waited_s=%.3f deploy_race_ok=true\n", *sock, time.Since(waitStart).Seconds())
 	client, err := credbroker.NewLeaseClient(*sock)
 	if err != nil {
 		fmt.Fprintf(stderr, "cred-lease: %v\n", err)
