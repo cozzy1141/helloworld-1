@@ -8,7 +8,7 @@ on:
     branches: [feature-agent-test]
   workflow_dispatch:
     inputs:
-      task_id: {description: "task-table 行 id", required: true}
+      task_id: {description: "task-table 行 id", required: false, default: "actions-lease-smoke"}
       task_ref: {description: "仓内任务书相对路径指针(空=smoke)", default: ""}
       mode: {description: "smoke|pi|canary", default: "smoke"}
       parallel: {description: "单job多pi并行路数1-32", default: "1"}
