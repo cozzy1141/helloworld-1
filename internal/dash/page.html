@@ -2441,7 +2441,7 @@ body.modal-open .content{overflow:hidden}
     var dataMissing=!!(ov&&ov.data_source_missing);
     var ovSessStatus=(ov&&ov.sessions_status)||'';
     var badSources=((ov&&ov.data_sources)||[]).filter(function(s){
-      return s&&s.expected&&s.status!=='ok';
+      return s&&s.expected&&s.status!=='ok'&&(!s.mode||s.mode==='active');
     });
     var badSourceNames=badSources.map(function(s){return s.label||s.source});
     var memSum=0,memWorst=0,memWorstName='',loadSum=0,cores=0;
@@ -2490,7 +2490,7 @@ body.modal-open .content{overflow:hidden}
     }
     if(badSourceNames.length){
       caption+=' · <span class="bad" title="'+esc(badSources.map(function(s){
-        return (s.label||s.source)+': '+(s.status==='error'?'Error':'No Data')+
+        return (s.label||s.source)+': '+(s.status==='error'?'Error':s.status==='stale'?'Stale':'No Data')+
           (s.error?(' - '+s.error):'')+(s.age_s!=null?(' · '+s.age_s+'s'):'');
       }).join('\n'))+'">No Data/Error '+badSources.length+' 源</span>';
     }
@@ -2508,11 +2508,15 @@ body.modal-open .content{overflow:hidden}
           var sessErr=sessStatus==='error';
           var sessStale=!!p.data_source_stale||sessStatus==='stale';
           var sessTitle=p.sessions_error||p.incomplete_note||'数据源缺失';
+          var mode=p.mode||'active';
+          var modeLabel=mode==='cold_standby'?'冷备':mode==='disabled'?'停用':'';
           if(p.sessions_age_s!=null) sessTitle+=' · age '+p.sessions_age_s+'s';
-          var warn=(sessErr||sessNoData)?(' <span class="bad" title="'+esc(sessTitle)+'">'+(sessErr?'Error':'No Data')+'</span>'):
+          var warn=modeLabel?(' <span class="muted">'+modeLabel+'</span>'):
+            (sessErr||sessNoData)?(' <span class="bad" title="'+esc(sessTitle)+'">'+(sessErr?'Error':'No Data')+'</span>'):
             (sessStale?' <span class="bad" title="'+esc(sessTitle)+'">Stale过期</span>':
             (p.incomplete?' <span class="bad" title="'+esc(p.incomplete_note||'探活失败')+'">数据不完整</span>':''));
-          var sessCell=sessErr?('<span class="bad" title="'+esc(sessTitle)+'">Error</span>'):
+          var sessCell=modeLabel?esc(modeLabel):
+            sessErr?('<span class="bad" title="'+esc(sessTitle)+'">Error</span>'):
             sessNoData?('<span class="bad" title="'+esc(sessTitle)+'">No Data</span>'):
             esc((Number(p.sessions)||0)+' / '+(Number(p.max_sessions)?String(p.max_sessions):'—'));
           return '<span class="pool-chip'+(p.incomplete?' is-incomplete':'')+'">'+

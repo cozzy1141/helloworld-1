@@ -286,6 +286,7 @@
           "BRIDGE_DASH_SNAPSHOTS_WRITE": "${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}",
           "BRIDGE_OS_RELEASE": "/host-os-release",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
+          "BRIDGE_DASH_POOL_MODES": "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}",
           "HOME": "/home/bridge",
           "BRIDGE_DB_ENABLE": "${BRIDGE_DB_ENABLE:-backpressure}"
         },
@@ -343,6 +344,7 @@
         "BRIDGE_DASH_DB_READ_MARKER",
         "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW",
         "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
+        "BRIDGE_DASH_POOL_MODES",
         "BRIDGE_DASH_SNAPSHOTS_WRITE",
         "BRIDGE_DB_ENABLE",
         "BRIDGE_OS_RELEASE",
@@ -381,6 +383,7 @@
           "BRIDGE_DASH_DB_READ_MARKER": "/tmp/dash-db-read-applied.json",
           "BRIDGE_DASH_DB_READ_SHADOW_LEDGER": "/tmp/dash-db-read-shadow.jsonl",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
+          "BRIDGE_DASH_POOL_MODES": "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}",
           "HOME": "/home/bridge"
         },
         "healthcheck": {
@@ -427,6 +430,7 @@
         "BRIDGE_DASH_DB_READ_ENABLE",
         "BRIDGE_DASH_DB_READ_MARKER",
         "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
+        "BRIDGE_DASH_POOL_MODES",
         "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],
