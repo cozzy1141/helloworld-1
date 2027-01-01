@@ -85,6 +85,17 @@ def _changed_paths(workspace):
             if ln.strip()]
 
 
+def _phase_artifacts(phase, workspace, changed, out):
+    artifacts = {"changed_paths": changed,
+                 "phase_violations": phase_violations(phase, changed)}
+    if phase == "red":
+        artifacts["test_blob_freeze"] = _freeze_list(
+            workspace, [p for p in changed if is_test_path(p)])
+        artifacts["failures"] = [ln.strip() for ln in out.splitlines()
+                                 if "FAIL" in ln or "Error" in ln][:50]
+    return artifacts
+
+
 def _freeze_list(workspace, paths):
     import hashlib
     items = []
@@ -199,16 +210,10 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
                           capture_output=True, text=True)
     with open(os.path.join(out_dir, "patch.diff"), "w") as f:
         f.write(diff.stdout)
-    changed = _changed_paths(workspace)
-    violations = phase_violations(phase, changed)
-    artifacts = {"changed_paths": changed,
-                 "phase_violations": violations}
-    if phase == "red":
-        artifacts["test_blob_freeze"] = _freeze_list(
-            workspace, [p for p in changed if is_test_path(p)])
-        artifacts["failures"] = [ln.strip() for ln in out.splitlines()
-                                 if "FAIL" in ln or "Error" in ln][:50]
-    verdict = "done" if rc == 0 and not violations else "failed"
+    artifacts = _phase_artifacts(phase, workspace,
+                                 _changed_paths(workspace), out)
+    verdict = ("done" if rc == 0 and not artifacts["phase_violations"]
+               else "failed")
     return _write_envelope(out_dir, {**base,
         "verdict": verdict, "pi_rc": rc,
         "phase_artifacts": artifacts,
