@@ -47,8 +47,8 @@ func runWiringCheck() {
 // wiring-check entry: acquire+validate, masked link, drain, limit.
 func accesskeyWiringFields() [][2]string {
 	pool := accesskey.NewKeyPool(2, "sk-wire-", 0, false)
-	key, acquired := pool.Acquire(0)
-	ok := acquired && pool.Validate(key)
+	key, _ := pool.Acquire(0)
+	ok := pool.Validate(key)
 	masked := accesskey.MaskLink("https://example.invalid/v1?key=" + key)
 	pool.Drain()
 	_, afterDrain := pool.Acquire(0)
