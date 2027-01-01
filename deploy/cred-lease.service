@@ -1,0 +1,18 @@
+[Unit]
+Description=cred-lease service (waits for broker admin.sock readiness)
+After=network-online.target broker.service
+Wants=network-online.target
+Requires=broker.service
+
+[Service]
+Type=simple
+Environment=BROKER_ADMIN_SOCK=/run/broker/admin.sock
+Environment=BROKER_READY_TIMEOUT=30
+ExecStartPre=/usr/bin/python3 /opt/helloworld/scripts/session_actions/deploy_readiness.py --sock /run/broker/admin.sock --timeout 30 --check-only
+TimeoutStartSec=45s
+ExecStart=/usr/local/bin/cred-lease
+Restart=on-failure
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target

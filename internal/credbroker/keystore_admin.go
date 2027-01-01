@@ -8,10 +8,11 @@ import (
 	"time"
 )
 
-// Admin-socket keystore management (0600 unix socket only). These routes never
-// expose a decrypt/resolve endpoint: they list metadata, import/update/rotate a
-// value into ciphertext, or delete an entry. Decryption stays inside broker
-// data-plane credential injection.
+// Admin-socket keystore management (0600 unix socket only): list metadata,
+// import/update/rotate a value into ciphertext, delete an entry, and —
+// decision A (2027-01-01) — resolve only kind=github-actions entries inside
+// their repo/ref policy for the dash Actions dispatcher, audited per use.
+// No other kind is resolvable on any socket.
 
 type keystorePutRequest struct {
 	Actor           string   `json:"actor"`
@@ -157,4 +158,79 @@ func keystoreErrMessage(err error) string {
 		return err.Error()
 	}
 	return fmt.Sprintf("%v", err)
+}
+
+// keystoreResolveRequest is the decision-A resolve contract: only
+// kind=github-actions entries, only for a repo/ref inside the entry policy.
+type keystoreResolveRequest struct {
+	Actor string `json:"actor"`
+	Name  string `json:"name"`
+	Kind  string `json:"kind"`
+	Repo  string `json:"repo"`
+	Ref   string `json:"ref"`
+}
+
+// handleKeystoreResolve returns one github-actions token to the dash
+// dispatcher over the 0600 admin socket. The value exists only in this
+// response and the dispatcher's memory for one dispatch; it is never
+// logged, and every allow/deny is audited (ResolveEntrySecret writes the
+// key.use row and fails closed if it cannot).
+func (s *Server) handleKeystoreResolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeKeystoreJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if s.Keys == nil {
+		writeKeystoreJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "keystore unavailable"})
+		return
+	}
+	var req keystoreResolveRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&req); err != nil {
+		writeKeystoreJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "bad json"})
+		return
+	}
+	deny := func(status int, code string) {
+		_ = s.Keys.auditKey(Event{Actor: req.Actor, Event: "key.resolve", Entry: req.Name,
+			Kind: req.Kind, Decision: "deny", Result: "denied", Code: code, Repo: req.Repo, Ref: req.Ref})
+		writeKeystoreJSON(w, status, map[string]any{"ok": false, "error": code})
+	}
+	if req.Kind != KeyKindGitHubActions {
+		deny(http.StatusForbidden, "resolve-kind-not-allowed")
+		return
+	}
+	entry, err := s.Keys.Get(req.Name)
+	if err != nil {
+		deny(http.StatusNotFound, "entry-not-found")
+		return
+	}
+	if entry.Kind != KeyKindGitHubActions {
+		deny(http.StatusForbidden, "entry-kind-not-github-actions")
+		return
+	}
+	if !containsOp(entry.Policy.Ops, OpDispatch) {
+		deny(http.StatusForbidden, "dispatch-op-not-allowed")
+		return
+	}
+	repoOK := false
+	for _, p := range entry.Policy.Repos {
+		if p == req.Repo || globMatch(p, req.Repo) {
+			repoOK = true
+		}
+	}
+	refOK := false
+	for _, p := range entry.Policy.Refs {
+		if matchRef(p, req.Ref) {
+			refOK = true
+		}
+	}
+	if !repoOK || !refOK {
+		deny(http.StatusForbidden, "repo-or-ref-outside-policy")
+		return
+	}
+	secret, err := s.Keys.ResolveEntrySecret(req.Name)
+	if err != nil {
+		writeKeystoreJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": keystoreErrMessage(err)})
+		return
+	}
+	writeKeystoreJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name, "secret": secret})
 }

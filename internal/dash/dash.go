@@ -228,6 +228,8 @@ type Viewer struct {
 	AgentsOn bool `json:"agents_on"`
 	// CredsOn 表示服务端启用了凭据密钥库视图（仅 admin 可见）。
 	CredsOn bool `json:"creds_on"`
+	// ActionsOn 表示启用了 GitHub Actions 派发账号区块（仅 admin 可见）。
+	ActionsOn bool `json:"actions_on"`
 	// ExecutorOn 表示启用了执行端安装控制层（读写 colab-lab 契约目录）。
 	ExecutorOn bool `json:"executor_on"`
 	// DevicesOn 表示启用了设备注册码/删除/隐藏控制（管理员可写）。
@@ -508,6 +510,17 @@ type Config struct {
 	// <state>/cred-broker/admin.sock）。配置后 dash 的密钥库列表/增删改轮换
 	// 全部走 broker 接口，dash 进程无需也不持有 master.key。
 	CredsBrokerSocket string
+	// ActionsAccountsPath 是 GitHub Actions 派发账号表 JSON（只存 cred ref，
+	// 不存 token 明文）。空表示关闭 Actions 区块。
+	ActionsAccountsPath string
+	// ActionsGitHubBaseURL 可覆盖 GitHub API base（测试注入）；空=api.github.com。
+	ActionsGitHubBaseURL string
+	// ActionsTokenResolver 可注入 token 解析（测试用）；nil 时经 cred-broker
+	// 0600 admin socket resolve（kind=github-actions 白名单+policy+审计）。
+	ActionsTokenResolver func(ctx context.Context, ref, repo, branch string) (string, error)
+	// DashPassword 是 dash 登录密码（env BRIDGE_DASH_PASSWORD 注入）。
+	// 空=保持现状不设门；设置后全部页面/API 需登录，仅 /healthz 豁免。
+	DashPassword string
 	// CredsStorePath 是旧版直连密钥库目录（含 keys.json）。仅在未配置
 	// CredsBrokerSocket 的逃生期保留；与 CredsKeyFile 同时给出才启用。
 	CredsStorePath string
@@ -1584,6 +1597,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
+		case strings.Contains(p, "/api/actions/"):
+			c.handleActions(w, r)
 		case strings.HasSuffix(p, "/api/creds/events"):
 			c.handleCredsEvents(w, r)
 		case strings.HasSuffix(p, "/api/creds/audit"):
@@ -1650,7 +1665,9 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 	if c.enroll != nil {
 		auth = c.allowDeviceRedeem(auth)
 	}
-	return auth
+	// 密码门最外层：BRIDGE_DASH_PASSWORD 设置时全部页面/API 先登录
+	// （/healthz 豁免探针）；未设置原样放行，现状不变。
+	return c.passwordGate(auth)
 }
 
 func (c *Collector) allowDeviceRedeem(next http.Handler) http.Handler {
@@ -1716,6 +1733,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.SettingsOn = c.cfg.SchedPolicyPath != "" || c.cfg.BackendsPath != ""
 	v.AgentsOn = c.agentsEnabled()
 	v.CredsOn = c.credsEnabled()
+	v.ActionsOn = c.actionsEnabled()
 	v.ExecutorOn = c.executorConfigDir() != ""
 	return v
 }

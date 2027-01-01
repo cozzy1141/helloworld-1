@@ -665,6 +665,28 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .qrow .pid{color:var(--muted);font-family:var(--font-mono)}
 .q-ts{color:var(--muted);font-size:11px}
 .empty-inline{padding:20px;border:1px dashed var(--line);border-radius:var(--radius-control);color:var(--muted);font-size:12px;text-align:center}
+/* GitHub Actions 账号卡片：手机单列、深灰、触控 >=44px、无二级标签 */
+.actions-cards{display:grid;grid-template-columns:1fr;gap:12px}
+.act-card{border:1px solid var(--line);border-radius:var(--radius-panel);background:var(--surface);padding:14px;display:grid;gap:10px}
+.act-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.act-name{font-size:15px;font-weight:600;overflow-wrap:anywhere}
+.act-health{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
+.act-health.ok{background:var(--success,#3fb950)}
+.act-health.degraded{background:var(--warning,#d29922)}
+.act-health.down{background:var(--danger,#f85149)}
+.act-rows{display:grid;gap:4px;font-size:13px}
+.act-row{display:flex;justify-content:space-between;gap:16px}
+.act-row span:first-child{color:var(--muted);flex:none}
+.act-row span:last-child{text-align:right;overflow-wrap:anywhere;min-width:0}
+.act-ops{display:flex;gap:8px;flex-wrap:wrap}
+.act-ops .btn{flex:1 1 auto}
+#actions .btn{min-height:44px;padding:8px 14px}
+#actions .input{min-height:44px;padding:8px 10px;font-size:14px;width:100%}
+#actions label{display:grid;gap:6px;font-size:13px;color:var(--muted)}
+.act-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px}
+.act-status{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.act-verdict{font-weight:600;color:var(--text)}
+@media (max-width:640px){.act-form{grid-template-columns:1fr}.act-ops .btn{flex:1 1 30%}}
 
 /* ---------- 提示 / 空态 ---------- */
 .notice{
@@ -1140,6 +1162,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="11" rx="2"/><path d="M12 8V4M9 4h6M8 13h.01M16 13h.01"/></svg>
         <span>Agents</span>
       </a>
+      <a class="nav-link" data-sec="actions" href="#actions" id="navActions" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3.5-9 5"/></svg>
+        <span>GitHub Actions</span>
+      </a>
       <a class="nav-link" data-sec="creds" href="#creds" id="navCreds" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/></svg>
         <span>密钥库</span>
@@ -1426,7 +1452,8 @@ body.modal-open .content{overflow:hidden}
               </div>
               <label style="color:var(--muted);font-size:12px">est_mb（按 agent 的远端内存预算，JSON 对象） <textarea id="scRemoteEst" class="input" spellcheck="false"></textarea></label>
             </div>
-            <div class="sched-group"><h3>临时执行端策略段（独立的更保守准入）</h3>
+            <div class="sched-group"><h3>脚本运行策略段（临时执行端，独立的更保守准入）</h3>
+              <div class="notice">session 派发默认走 GitHub Actions，临时执行端只跑脚本类任务；本段只管脚本运行的准入。</div>
               <div class="notice" id="scLeasedHint"></div>
               <div class="sched-grid">
                 <label>max_load_per_cpu <input id="scLeasedMaxLoad" class="input" type="number" min="0" step="0.1"></label>
@@ -1560,6 +1587,34 @@ body.modal-open .content{overflow:hidden}
         <div class="panel" style="margin-top:12px">
           <div class="panel-head"><div><h2>操作队列</h2><p>agent-ops.jsonl（最近 50 条；pending 等待 reconcile 消费）</p></div></div>
           <div class="panel-body"><div id="agentsOps" class="qlist"><div class="tl-muted">暂无操作</div></div></div>
+        </div>
+      </section>
+      <section class="view" id="actions" hidden>
+        <div class="section-bar"><h2>GitHub Actions</h2><span id="actionssub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>派发账号</h2><p>session 派发默认走 GitHub Actions：往账号仓的 agent 分支 push 任务书触发 workflow，envelope 以 artifact 回收。临时执行端只跑脚本类任务。</p></div>
+            <button class="btn" id="actionsReload" type="button">刷新</button>
+          </div>
+          <div class="panel-body">
+            <div class="actions-cards" id="actionsCards"><div class="tl-muted">未加载</div></div>
+            <div class="notice" id="actionsNotice" hidden></div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>添加账号</h2><p>token 只填 cred ref（先在密钥库录入明文），这里不收、不存、不回显明文。提交后探活 branch / workflow / ref，失败不落库。</p></div></div>
+          <div class="panel-body">
+            <div class="act-form">
+              <label>账号名<input class="input" id="actName" placeholder="cozzy1141" autocomplete="off"></label>
+              <label>owner<input class="input" id="actOwner" placeholder="cozzy1141" autocomplete="off"></label>
+              <label>仓名<input class="input" id="actRepo" placeholder="helloworld-1" autocomplete="off"></label>
+              <label>agent 分支<input class="input" id="actBranch" placeholder="feature-agent-test" autocomplete="off"></label>
+              <label>cred ref<input class="input" id="actTokenRef" placeholder="cred://git/cozzy1141" autocomplete="off" spellcheck="false"></label>
+              <label>并发上限（0 = 不限）<input class="input" id="actConcurrency" type="number" min="0" step="1" value="0"></label>
+            </div>
+            <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
+              <button class="btn primary" id="actAddBtn" type="button">添加账号</button>
+            </div>
+          </div>
         </div>
       </section>
       <section class="view" id="creds" hidden>
@@ -1713,7 +1768,7 @@ body.modal-open .content{overflow:hidden}
   var devModal=$('#devModal');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',share:'分享会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装'};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',share:'分享会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装',actions:'GitHub Actions',creds:'密钥库'};
   var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false,executor_on:false};
   var PINS={};
   var sectionsReady=false;
@@ -2610,7 +2665,7 @@ body.modal-open .content{overflow:hidden}
       var poolTxt='', poolWarn=false;
       var pool=sc.colab_pool;
       if(pool&&Number(pool.total)>0){
-        poolTxt=' · '+esc(pool.provider||'leased')+' 在线 '+esc(pool.online)+'/'+esc(pool.total);
+        poolTxt=' · 脚本运行 · '+esc(pool.provider||'leased')+' 在线 '+esc(pool.online)+'/'+esc(pool.total);
         poolTxt+=' 负载 '+(Number(pool.load1)||0).toFixed(2);
         if(pool.idle_backend) poolTxt+=' · 最闲 '+esc(pool.idle_backend)+' '+(Number(pool.idle_load1)||0).toFixed(2);
         if(Number(pool.draining)>0) poolTxt+=' · 排空 '+esc(pool.draining);
@@ -2622,7 +2677,7 @@ body.modal-open .content{overflow:hidden}
         if(cleases.length){
           var cl=cleases[0], nowS=Math.floor(Date.now()/1000);
           var remain=cl.expires_at?cl.expires_at-nowS:0;
-          poolTxt=' · leased '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
+          poolTxt=' · 脚本运行 · leased '+esc(cl.status||'?')+(remain>0?(' '+Math.round(remain/60)+'m'):'');
           if(remain<=0&&cl.expires_at) poolWarn=true;
           var ctl=sc.colab.control&&sc.colab.control[cl.backend];
           if(ctl&&ctl.drain_until>nowS){poolTxt+=' drain';poolWarn=true}
@@ -2695,10 +2750,11 @@ body.modal-open .content{overflow:hidden}
     var showSettings=!!(ME.settings_on&&ME.is_admin);
     var showAgents=!!ME.agents_on;
     var showCreds=!!(ME.creds_on&&ME.is_admin);
+    var showActions=!!(ME.is_admin&&ME.actions_on!==false);
     var showExecutor=!!(ME.executor_on&&ME.is_admin);
     var db=$('#deviceBar'); if(db) db.hidden=!(ME.is_admin&&ME.devices_on);
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor'), ncr=$('#navCreds');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor'), ncr=$('#navCreds'), nac=$('#navActions');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
@@ -2708,7 +2764,8 @@ body.modal-open .content{overflow:hidden}
     if(nag) nag.hidden=!showAgents;
     if(nex) nex.hidden=!showExecutor;
     if(ncr) ncr.hidden=!showCreds;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor'), secCreds=$('#creds');
+    if(nac) nac.hidden=!showActions;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor'), secCreds=$('#creds'), secActions=$('#actions');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
@@ -2718,6 +2775,7 @@ body.modal-open .content{overflow:hidden}
     if(secAgents) secAgents.hidden=!showAgents;
     if(secExec) secExec.hidden=!showExecutor;
     if(secCreds) secCreds.hidden=!showCreds;
+    if(secActions) secActions.hidden=!showActions;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -3011,6 +3069,7 @@ body.modal-open .content{overflow:hidden}
     if(id==='agents') loadAgents();
     if(id==='executor') loadExecutor();
     if(id==='creds') loadCreds();
+    if(id==='actions') loadActions();
   }
   function spy(){
     spyTick=false;
@@ -4110,7 +4169,7 @@ body.modal-open .content{overflow:hidden}
   function rtExecHint(n){
     if(n==='local') return '本机后端';
     if(n==='agent') return '常驻执行端';
-    if(n==='colab') return '临时执行端';
+    if(n==='colab') return '脚本运行';
     return '后端';
   }
   function renderExecList(names, checkedSet){
@@ -4587,6 +4646,192 @@ body.modal-open .content{overflow:hidden}
         if(v&&v.ok){ credNotice('已删除 '+name,'success'); if(v.entries) renderCreds({ok:true,enabled:true,entries:v.entries,store:CRED.last&&CRED.last.store}); else loadCreds(); }
         else credNotice((v&&v.error)||'删除失败','danger');
       }).catch(function(err){ credNotice('请求失败：'+(err&&err.message?err.message:err),'danger'); });
+    }
+  });
+
+  // —— GitHub Actions 账号：只引用 cred ref，派发状态轮询到终态 ——
+  var ACT={list:[],poll:{}};
+  function actionsNotice(text,kind){
+    var el=$('#actionsNotice'); if(!el) return;
+    el.className='notice'+(kind?(' '+kind):'');
+    el.textContent=text||''; el.hidden=!text;
+  }
+  function actFetch(method,url,body){
+    var opt={method:method,cache:'no-store',headers:{'X-Bridge-Dash':'1'}};
+    if(body!==undefined){opt.headers['Content-Type']='application/json';opt.body=JSON.stringify(body);}
+    return fetch(url,opt).then(function(r){
+      return r.json().catch(function(){return {}}).then(function(v){return {ok:r.ok,status:r.status,v:v||{}}});
+    });
+  }
+  function actField(a,keys){
+    for(var i=0;i<keys.length;i++){ if(a&&a[keys[i]]!==undefined&&a[keys[i]]!==null&&a[keys[i]]!=='') return a[keys[i]]; }
+    return null;
+  }
+  function actHealth(a){
+    var h=String(actField(a,['health','health_status'])||'UNKNOWN').toLowerCase();
+    return (h==='ok'||h==='degraded'||h==='down')?h:'UNKNOWN';
+  }
+  function actCardHTML(a){
+    var id=actField(a,['id','account_id'])||'';
+    var name=actField(a,['name'])||id||'UNKNOWN';
+    var owner=actField(a,['owner'])||'', repo=actField(a,['repo','repository'])||'';
+    var branch=actField(a,['agent_branch','agentBranch','branch'])||'UNKNOWN';
+    var ref=actField(a,['token_ref','cred_ref','tokenRef','credRef'])||'UNKNOWN';
+    var conc=actField(a,['concurrency','concurrency_limit']);
+    var concTxt=(conc===null||Number(conc)===0)?'不限':String(conc);
+    var enabled=a.enabled!==false;
+    var health=actHealth(a);
+    var inflight=Number(actField(a,['inflight','inflight_count'])||0);
+    var runID=actField(a,['last_run_id','lastRunID','run_id']);
+    var verdict=actField(a,['last_verdict','lastVerdict','verdict']);
+    var runURL=actField(a,['last_run_url','lastRunURL','run_url','html_url']);
+    if(!runURL&&runID&&owner&&repo) runURL='https://github.com/'+owner+'/'+repo+'/actions/runs/'+runID;
+    var runTxt=runID?('#'+runID):'UNKNOWN';
+    var runCell=runURL?'<a class="act-run-link" href="'+esc(runURL)+'" target="_blank" rel="noopener">'+esc(runTxt)+'</a>':esc(runTxt);
+    return '<div class="act-card" data-act-card="'+esc(id)+'">'
+      +'<div class="act-head"><span class="act-health '+esc(health)+'" title="健康 '+esc(health)+'"></span>'
+      +'<span class="act-name">'+esc(name)+'</span>'
+      +'<span class="tl-muted">'+esc(enabled?'启用':'停用')+' · 健康 '+esc(health)+'</span></div>'
+      +'<div class="act-rows">'
+      +'<div class="act-row"><span>仓</span><span>'+esc(owner&&repo?(owner+'/'+repo):'UNKNOWN')+'</span></div>'
+      +'<div class="act-row"><span>agent 分支</span><span>'+esc(branch)+'</span></div>'
+      +'<div class="act-row"><span>cred ref</span><span>'+esc(ref)+'</span></div>'
+      +'<div class="act-row"><span>并发</span><span>'+esc(concTxt)+' · 在飞 '+esc(inflight)+'</span></div>'
+      +'<div class="act-row"><span>最近 run</span><span>'+runCell+'</span></div>'
+      +'<div class="act-row"><span>verdict</span><span class="act-verdict">'+esc(verdict||'UNKNOWN')+'</span></div>'
+      +'</div>'
+      +'<div class="act-status" data-act-status></div>'
+      +'<div class="act-ops">'
+      +'<button class="btn" type="button" data-act-toggle="'+esc(id)+'" data-enabled="'+(enabled?'1':'0')+'">'+(enabled?'停用':'启用')+'</button>'
+      +'<button class="btn primary" type="button" data-act-dispatch="'+esc(id)+'"'+(enabled?'':' disabled')+'>派发测试</button>'
+      +'<button class="btn danger" type="button" data-act-del="'+esc(id)+'" data-act-name="'+esc(name)+'"'+(inflight>0?' disabled title="有在飞 run，回收完才能删除"':'')+'>删除</button>'
+      +'</div></div>';
+  }
+  function renderActions(v){
+    var box=$('#actionsCards'), sub=$('#actionssub');
+    if(!box) return;
+    var list=Array.isArray(v)?v:((v&&v.accounts)||[]);
+    ACT.list=list;
+    if(sub) sub.textContent=list.length?list.length+' 个账号':'';
+    if(!list.length){
+      box.innerHTML='<div class="empty-inline">尚无 Actions 账号 — 用下方表单添加第一个账号后即可派发。</div>';
+      return;
+    }
+    box.innerHTML=list.map(actCardHTML).join('');
+  }
+  async function loadActions(){
+    try{
+      var r=await actFetch('GET','api/actions/accounts');
+      if(!r.ok){ renderActions([]); actionsNotice((r.v&&r.v.error)||('加载账号失败 HTTP '+r.status+'（后端 Actions 区块未启用或未部署）'),'danger'); return; }
+      actionsNotice('','');
+      renderActions(r.v);
+    }catch(e){
+      renderActions([]);
+      actionsNotice('加载账号失败：'+(e&&e.message?e.message:e),'danger');
+    }
+  }
+  function actProbeText(v){
+    var p=v&&(v.probe||v.checks);
+    if(!p) return '';
+    if(Array.isArray(p)) return '探活：'+p.map(function(c){return (c.name||c.key||'')+' '+(c.ok?'✓':'✗')}).join(' · ');
+    var bits=[];
+    ['branch','workflow','ref','token_ref'].forEach(function(k){ if(p[k]!==undefined) bits.push(k+' '+(p[k]?'✓':'✗')); });
+    return bits.length?'探活：'+bits.join(' · '):'';
+  }
+  async function actAdd(){
+    var body={
+      name:($('#actName')&&$('#actName').value.trim())||'',
+      owner:($('#actOwner')&&$('#actOwner').value.trim())||'',
+      repo:($('#actRepo')&&$('#actRepo').value.trim())||'',
+      agent_branch:($('#actBranch')&&$('#actBranch').value.trim())||'',
+      token_ref:($('#actTokenRef')&&$('#actTokenRef').value.trim())||'',
+      concurrency:parseInt(($('#actConcurrency')&&$('#actConcurrency').value)||'0',10)
+    };
+    if(!body.name||!body.owner||!body.repo||!body.agent_branch){ actionsNotice('账号名 / owner / 仓名 / agent 分支必填','danger'); return; }
+    if(body.token_ref.indexOf('cred://')!==0||/\s/.test(body.token_ref)){ actionsNotice('cred ref 须形如 cred://git/cozzy1141 — 只填 cred ref，不要粘贴明文 token','danger'); return; }
+    if(isNaN(body.concurrency)||body.concurrency<0){ actionsNotice('并发上限须为 ≥0 整数（0 = 不限）','danger'); return; }
+    try{
+      var r=await actFetch('POST','api/actions/accounts',body);
+      if(!r.ok||r.v.ok===false){ actionsNotice(((r.v&&r.v.error)||('添加失败 HTTP '+r.status))+' '+actProbeText(r.v),'danger'); return; }
+      actionsNotice('已添加 '+body.name+' '+actProbeText(r.v),'success');
+      if(r.v.accounts) renderActions(r.v); else loadActions();
+    }catch(e){ actionsNotice('添加失败：'+(e&&e.message?e.message:e),'danger'); }
+  }
+  function actStatusEl(id){
+    var card=document.querySelector('[data-act-card="'+CSS.escape(String(id))+'"]');
+    return card?card.querySelector('[data-act-status]'):null;
+  }
+  function actDispatchText(v){
+    var st=actField(v,['status','state'])||'UNKNOWN';
+    var runID=actField(v,['run_id','runID']);
+    var runURL=actField(v,['run_url','html_url']);
+    var verdict=actField(v,['verdict'])||(v.envelope&&v.envelope.verdict);
+    var txt='派发状态 '+st;
+    if(runID) txt+=' · run #'+runID;
+    if(verdict) txt+=' · verdict='+verdict;
+    if(v.error) txt+=' · '+v.error;
+    return {text:txt,url:runURL,verdict:verdict,status:String(st)};
+  }
+  function actShowDispatch(id,v){
+    var el=actStatusEl(id); if(!el) return null;
+    var d=actDispatchText(v||{});
+    el.innerHTML=esc(d.text)+(d.url?' · <a class="act-run-link" href="'+esc(d.url)+'" target="_blank" rel="noopener">打开 run</a>':'');
+    return d;
+  }
+  function actPollDispatch(id,dispatchID,started){
+    if(ACT.poll[id]) clearTimeout(ACT.poll[id]);
+    ACT.poll[id]=setTimeout(async function(){
+      try{
+        var r=await actFetch('GET','api/actions/dispatches/'+encodeURIComponent(dispatchID));
+        if(!r.ok){ actShowDispatch(id,{status:'UNKNOWN',error:(r.v&&r.v.error)||('HTTP '+r.status)}); return; }
+        var d=actShowDispatch(id,r.v);
+        var terminal=['done','blocked','unverified','failed','completed','success','failure','cancelled'];
+        if(d&&terminal.indexOf(d.status)>=0){ loadActions(); return; }
+        if(Date.now()-started>10*60*1000){
+          actShowDispatch(id,Object.assign({},r.v,{status:'unverified',error:'轮询超时，保留 run 链接待复验'}));
+          return;
+        }
+        actPollDispatch(id,dispatchID,started);
+      }catch(e){
+        actShowDispatch(id,{status:'UNKNOWN',error:e&&e.message?e.message:String(e)});
+      }
+    },3000);
+  }
+  async function actDispatch(id){
+    actShowDispatch(id,{status:'queued'});
+    try{
+      var r=await actFetch('POST','api/actions/accounts/'+encodeURIComponent(id)+'/dispatch-test',{});
+      if(!r.ok||r.v.ok===false){ actShowDispatch(id,{status:'failed',error:(r.v&&r.v.error)||('HTTP '+r.status)}); return; }
+      actShowDispatch(id,r.v);
+      var dispatchID=actField(r.v,['dispatch_id','dispatchID','id']);
+      if(dispatchID) actPollDispatch(id,dispatchID,Date.now());
+      else loadActions();
+    }catch(e){ actShowDispatch(id,{status:'failed',error:e&&e.message?e.message:String(e)}); }
+  }
+  if($('#actionsReload')) $('#actionsReload').addEventListener('click',loadActions);
+  if($('#actAddBtn')) $('#actAddBtn').addEventListener('click',actAdd);
+  document.addEventListener('click',function(e){
+    var tog=e.target.closest('[data-act-toggle]');
+    if(tog){
+      var tid=tog.getAttribute('data-act-toggle'), next=tog.getAttribute('data-enabled')!=='1';
+      actFetch('PATCH','api/actions/accounts/'+encodeURIComponent(tid),{enabled:next}).then(function(r){
+        if(!r.ok||r.v.ok===false){ actionsNotice((r.v&&r.v.error)||('启停失败 HTTP '+r.status),'danger'); return; }
+        actionsNotice(next?'已启用':'已停用','success');
+        if(r.v.accounts) renderActions(r.v); else loadActions();
+      }).catch(function(err){ actionsNotice('启停失败：'+(err&&err.message?err.message:err),'danger'); });
+      return;
+    }
+    var dis=e.target.closest('[data-act-dispatch]');
+    if(dis){ actDispatch(dis.getAttribute('data-act-dispatch')); return; }
+    var del=e.target.closest('[data-act-del]');
+    if(del){
+      var did=del.getAttribute('data-act-del'), dname=del.getAttribute('data-act-name')||did;
+      if(!confirm('删除 Actions 账号 '+dname+'？历史 run / envelope 句柄保留可查。')) return;
+      actFetch('DELETE','api/actions/accounts/'+encodeURIComponent(did)).then(function(r){
+        if(!r.ok||r.v.ok===false){ actionsNotice((r.v&&r.v.error)||('删除失败 HTTP '+r.status),'danger'); return; }
+        actionsNotice('已删除 '+dname,'success');
+        if(r.v.accounts) renderActions(r.v); else loadActions();
+      }).catch(function(err){ actionsNotice('删除失败：'+(err&&err.message?err.message:err),'danger'); });
     }
   });
 

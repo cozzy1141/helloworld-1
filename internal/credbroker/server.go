@@ -286,11 +286,13 @@ func (s *Server) AdminHandler() http.Handler {
 	}
 	if s.Keys != nil {
 		// Keystore admin surface: only on the 0600 unix socket, never on the
-		// data plane. No decrypt/resolve endpoint exists here.
+		// data plane. Resolve exists only for kind=github-actions entries
+		// inside their repo/ref policy (decision A), audited per use.
 		mux.HandleFunc("/v1/keystore/list", s.handleKeystoreList)
 		mux.HandleFunc("/v1/keystore/put", s.handleKeystorePut)
 		mux.HandleFunc("/v1/keystore/rotate", s.handleKeystoreRotate)
 		mux.HandleFunc("/v1/keystore/delete", s.handleKeystoreDelete)
+		mux.HandleFunc("/v1/keystore/resolve", s.handleKeystoreResolve)
 	}
 	if s.Lease != nil {
 		// Stage6, explicit opt-in only. The admin plane stays a unix socket;
