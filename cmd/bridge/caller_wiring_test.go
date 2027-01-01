@@ -24,3 +24,22 @@ func TestWiringCheckCallsAllPackages(t *testing.T) {
 		t.Errorf("secret leaked: %q", out)
 	}
 }
+
+func TestAccesskeyWiringFieldsExact(t *testing.T) {
+	got := map[string]string{}
+	for _, p := range accesskeyWiringFields() {
+		got[p[0]] = p[1]
+	}
+	if got["accesskey"] != "ok" {
+		t.Errorf("accesskey = %q, want ok", got["accesskey"])
+	}
+	if !strings.Contains(got["masked_link"], "***") || strings.Contains(got["masked_link"], "sk-wire-") && len(got["masked_link"]) > 60 {
+		t.Errorf("masked_link not masked: %q", got["masked_link"])
+	}
+	if got["keypool_drain"] != "true" {
+		t.Errorf("keypool_drain = %q, want true", got["keypool_drain"])
+	}
+	if got["accesskey_limit_blocked"] != "true" {
+		t.Errorf("accesskey_limit_blocked = %q, want true", got["accesskey_limit_blocked"])
+	}
+}
