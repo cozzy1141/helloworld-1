@@ -1,6 +1,8 @@
 package main
 
 import (
+	"io"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -32,5 +34,37 @@ func TestShadowExitProbeSeedCoversRequiredSurfaces(t *testing.T) {
 		if e.Owner == "" || e.Deadline.IsZero() || e.Threshold != 20 {
 			t.Fatalf("seed entry incomplete: %+v", e)
 		}
+	}
+}
+
+// S4 wiring branch: cmdFlagAudit shadow-exit-probe prints through caller.
+func TestCmdFlagAuditShadowExitProbeBranch(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := os.Stdout
+	os.Stdout = w
+	cmdFlagAudit([]string{"shadow-exit-probe"})
+	os.Stdout = old
+	_ = w.Close()
+	out, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"flag-audit", "shadow-exit-probe", "shadow_exit_ok=false"} {
+		if !strings.Contains(string(out), want) {
+			t.Fatalf("cmdFlagAudit shadow-exit-probe missing %q in %q", want, out)
+		}
+	}
+	// Negative: other args must not print the probe line.
+	r2, w2, _ := os.Pipe()
+	os.Stdout = w2
+	cmdFlagAudit([]string{"spawn-probe"})
+	os.Stdout = old
+	_ = w2.Close()
+	out2, _ := io.ReadAll(r2)
+	if strings.Contains(string(out2), "shadow-exit-probe") {
+		t.Fatalf("spawn-probe must not print shadow-exit-probe: %q", out2)
 	}
 }

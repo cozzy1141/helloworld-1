@@ -32,12 +32,6 @@ func shadowSurfaceSeed() []taskshadow.SurfaceExit {
 func shadowExitProbeReport(now time.Time) string {
 	seed := shadowSurfaceSeed()
 	ok, line := shadowSurfacesExit(seed, now)
-	samples, threshold := seed[0].Samples, seed[0].Threshold
-	for _, e := range seed[1:] {
-		if e.Samples < samples {
-			samples = e.Samples
-		}
-	}
 	return fmt.Sprintf("shadow-exit-probe surfaces=%d samples=%d/%d deadline=%s %s ok=%v",
-		len(seed), samples, threshold, shadowExitDeadline.Format("2006-01-02"), line, ok)
+		len(seed), seed[0].Samples, seed[0].Threshold, shadowExitDeadline.Format("2006-01-02"), line, ok)
 }
