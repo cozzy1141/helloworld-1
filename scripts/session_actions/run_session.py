@@ -111,13 +111,38 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
     with open(os.path.join(out_dir, "transcript.log"), "w") as f:
         f.write(out[-500_000:])
     # patch artifact: pi 改动以 diff 回 bridge 审, runner 不直推 (contents:read)
-    diff = subprocess.run(["git", "diff"], cwd=workspace,
-                          capture_output=True, text=True)
-    with open(os.path.join(out_dir, "patch.diff"), "w") as f:
-        f.write(diff.stdout)
+    # git add -A 后 diff --cached 才含 untracked 新文件 (旧 git diff 抓不到)
+    patch, files = collect_patch(workspace, out_dir)
     return _write_envelope(out_dir, {**base,
         "verdict": "done" if rc == 0 else "failed", "pi_rc": rc,
-        "finished_at": _now()})
+        "files": files, "finished_at": _now()})
+
+
+def collect_patch(workspace, out_dir):
+    """git add -A && git diff --cached 收集 patch (含 untracked 新文件).
+
+    返回 (patch_text, files 清单); 非 git 仓返回 ("", []) 不崩.
+    out_dir 在 workspace 内时排除, 防 envelope/transcript 自入 patch.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    def git(*a):
+        return subprocess.run(["git", *a], cwd=workspace,
+                              capture_output=True, text=True)
+    if git("rev-parse", "--git-dir").returncode != 0:
+        patch, files = "", []
+    else:
+        excl = []
+        rel = os.path.relpath(os.path.realpath(out_dir),
+                              os.path.realpath(workspace))
+        if not rel.startswith(".."):
+            excl = ["--", ".", f":(exclude){rel}"]
+        git("add", "-A", *excl)
+        patch = git("diff", "--cached", *excl).stdout
+        names = git("diff", "--cached", "--name-only", *excl).stdout
+        files = [ln for ln in names.splitlines() if ln]
+    with open(os.path.join(out_dir, "patch.diff"), "w") as f:
+        f.write(patch)
+    return patch, files
 
 
 def _smoke_worker(i):

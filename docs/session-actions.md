@@ -1,21 +1,27 @@
 # session 用 GitHub Actions 跑（替代 Colab 租约）
 
 ## 形态
-`workflow_dispatch` 派发 `.github/workflows/session.yml` → runner 内
+`workflow_dispatch` 派发或 push `feature-agent-test` 触发
+`.github/workflows/session.yml`（push 时 inputs fallback
+task_id=actions-lease-smoke/mode=smoke；workflow_dispatch 只认默认分支，
+main 门面放不了 workflow，故 push 触发是租约入口）→ runner 内
 `scripts/session_actions/run_session.py` 执行（smoke/pi）→ artifact
 `session-<task_id>`（envelope.json + transcript.log + patch.diff）回 bridge。
 bridge 只认 envelope verdict 闭集 `smoke_ok|done|blocked|failed`。
 
 ## cozzy 账号
-workflow 随仓同步到 cozzy1141/bridge fork 后，派发/并发/计费走 cozzy 账号：
-`python3 scripts/session_actions/dispatch.py --repo cozzy1141/bridge --task-id <行id> --task-ref <仓内任务书路径> --mode pi`
-注意：cozzy fork 为私有仓，Actions 分钟计入其免费额度（私有仓 2000 分钟/月量级），
-长 session 须算预算；stickland1101/bridge 公开仓分钟免费。secret
-`SESSION_PI_API_KEY` 在实际派发仓的 Actions secrets 配置，缺失 pi 模式 fail-closed。
+单仓 cozzy1141/helloworld-1（公开），main 只放 helloworld.py 门面，
+本项目主干在 `feature-agent-test` 分支，push 该分支触发 session workflow。
+pi 经 gptload provider（https://load.stickland.top/v1，models.json
+apiKey 写环境变量名 SESSION_PI_API_KEY，值走仓 secret），
+defaultModel=deepseek-v4.1-flash。secret 缺失 pi 模式 fail-closed。
+staging 单一真相 = 本目录，线上 session.yml 改动须回灌此处防分叉。
 
 ## 边界
 - 输入只带 task_id + 仓内指针，禁带密钥与全文任务书（日志可见）。
 - runner `contents: read`，pi 改动以 patch.diff artifact 回 bridge 审后落分支，不直推。
+  patch 用 `git add -A && git diff --cached` 收集（含 untracked 新文件），
+  envelope `files` 记文件清单。
 - job 上限 350 分钟，单 task_id concurrency 排队不取消。
 - 状态不跨 run 持久化：续作靠 task_ref 指针 + envelope/patch 回灌新 run。
 
