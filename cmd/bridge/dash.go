@@ -319,6 +319,7 @@ func cmdDash(args []string) {
 		ExecutorConfigDir:       *executorConfig,
 		CredsBrokerSocket:       *credsBrokerSocket,
 		ActionsAccountsPath:     *actionsAccounts,
+		DashPassword:            os.Getenv(dash.DashPasswordEnv),
 		CredsStorePath:          *credsStore,
 		CredsKeyFile:            *credsKey,
 		CredsAuditPath:          *credsAudit,

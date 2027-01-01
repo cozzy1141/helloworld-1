@@ -516,6 +516,9 @@ type Config struct {
 	// ActionsTokenResolver 可注入 token 解析（测试用）；nil 时经 cred-broker
 	// 0600 admin socket resolve（kind=github-actions 白名单+policy+审计）。
 	ActionsTokenResolver func(ctx context.Context, ref, repo, branch string) (string, error)
+	// DashPassword 是 dash 登录密码（env BRIDGE_DASH_PASSWORD 注入）。
+	// 空=保持现状不设门；设置后全部页面/API 需登录，仅 /healthz 豁免。
+	DashPassword string
 	// CredsStorePath 是旧版直连密钥库目录（含 keys.json）。仅在未配置
 	// CredsBrokerSocket 的逃生期保留；与 CredsKeyFile 同时给出才启用。
 	CredsStorePath string
@@ -1659,7 +1662,9 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 	if c.enroll != nil {
 		auth = c.allowDeviceRedeem(auth)
 	}
-	return auth
+	// 密码门最外层：BRIDGE_DASH_PASSWORD 设置时全部页面/API 先登录
+	// （/healthz 豁免探针）；未设置原样放行，现状不变。
+	return c.passwordGate(auth)
 }
 
 func (c *Collector) allowDeviceRedeem(next http.Handler) http.Handler {
