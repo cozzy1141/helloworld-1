@@ -161,7 +161,7 @@ def good_state() -> dict[str, Any]:
             "Cmd": ["relay"],
             "Labels": {},
             "Healthcheck": {"Test": ["CMD", "/usr/local/bin/healthcheck"]},
-            "Image": "ghcr.io/stickland1101/bridge-relay:latest",
+            "Image": "ghcr.io/cozzy1141/helloworld-bridge-relay:latest",
         },
         "HostConfig": {
             "NetworkMode": "host",
@@ -178,7 +178,7 @@ def good_state() -> dict[str, Any]:
             "CapDrop": ["ALL"],
             "SecurityOpt": ["no-new-privileges:true"],
         },
-        "Image": "ghcr.io/stickland1101/bridge-relay:latest",
+        "Image": "ghcr.io/cozzy1141/helloworld-bridge-relay:latest",
         "_exists": True,
         "_inspect_rc": 0,
         "_token_ok": True,

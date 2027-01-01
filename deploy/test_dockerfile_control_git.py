@@ -148,8 +148,8 @@ def _gha_errors(text):
     # that removes one of the pipelines.
     errors = []
     required = (
-        ("branches: [main]", 2,
-         "GHA docker workflow must trigger on main (push + PR to main)"),
+        ("branches: [main, feature-bridge]", 1,
+         "GHA docker workflow must trigger on main + feature-bridge push"),
         ('tags: ["v*"]', 1, "GHA docker workflow must trigger on v* tags"),
         ("target: [relay, executor, lane, control]", 1,
          "GHA docker matrix must include the control target"),
@@ -157,8 +157,8 @@ def _gha_errors(text):
          "GHA docker builds must use deploy/docker/Dockerfile"),
         ("target: ${{ matrix.target }}", 1,
          "GHA docker builds must build each matrix target (incl. control)"),
-        ("ghcr.io/stickland1101/bridge-${{ matrix.target }}", 1,
-         "GHA docker must publish ghcr.io/stickland1101/bridge-<target>"),
+        ("ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ matrix.target }}", 3,
+         "GHA docker must publish ghcr.io/<owner>/helloworld-bridge-<target> (+buildcache)"),
         ("type=raw,value=latest", 1,
          "GHA docker must publish the :latest tag"),
         ("type=sha,prefix=,format=short", 1,

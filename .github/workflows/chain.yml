@@ -66,7 +66,7 @@ jobs:
           file: deploy/docker/Dockerfile
           target: control
           push: true
-          tags: ghcr.io/${{ github.repository_owner }}/bridge-control:${{ github.sha }}
+          tags: ghcr.io/${{ github.repository_owner }}/helloworld-bridge-control:${{ github.sha }}
   deploy:
     needs: build
     if: inputs.deploy == 'true'
@@ -80,12 +80,12 @@ jobs:
         run: |
           if [ -z "$DEPLOY_HOST" ] || [ -z "${{ secrets.DEPLOY_SSH_KEY }}" ]; then
             echo "blocked: missing DEPLOY_HOST/DEPLOY_SSH_KEY secret"; exit 1; fi
-          echo "deploy digest-pin ghcr.io/${{ github.repository_owner }}/bridge-control@$DIGEST to new server (budget gate passed in tdd job)"
+          echo "deploy digest-pin ghcr.io/${{ github.repository_owner }}/helloworld-bridge-control@$DIGEST to new server (budget gate passed in tdd job)"
       - name: pull digest-pinned image on new server
         env: {DEPLOY_SSH_KEY: "${{ secrets.DEPLOY_SSH_KEY }}"}
         run: |
           install -m 600 /dev/null /tmp/deploy_key
           printf '%s' "$DEPLOY_SSH_KEY" > /tmp/deploy_key
           ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "$DEPLOY_HOST" \
-            "docker pull ghcr.io/${{ github.repository_owner }}/bridge-control@$DIGEST && df -h / | tail -1"
+            "docker pull ghcr.io/${{ github.repository_owner }}/helloworld-bridge-control@$DIGEST && df -h / | tail -1"
           rm -f /tmp/deploy_key

@@ -198,8 +198,8 @@ def drain_check(*, dash_url: str, max_live: int, timeout: float) -> tuple[bool, 
 def _image_env(args, compose_is_control: bool, short: str) -> dict:
     base = f"{args.registry}/{args.owner}"
     if compose_is_control:
-        return {"BRIDGE_CONTROL_IMAGE": f"{base}/bridge-control:sha-{short}"}
-    return {"BRIDGE_RELAY_IMAGE": f"{base}/bridge-relay:sha-{short}"}
+        return {"BRIDGE_CONTROL_IMAGE": f"{base}/helloworld-bridge-control:sha-{short}"}
+    return {"BRIDGE_RELAY_IMAGE": f"{base}/helloworld-bridge-relay:sha-{short}"}
 
 
 def rollback_containers(
@@ -363,9 +363,9 @@ def run_switch(args) -> int:
 
     # Pull immutable images BEFORE stopping anything.
     base_registry = f"{args.registry}/{args.owner}"
-    pull_refs = [f"{base_registry}/bridge-{name}:sha-{short}" for name in ("control", "relay", "executor")]
+    pull_refs = [f"{base_registry}/helloworld-bridge-{name}:sha-{short}" for name in ("control", "relay", "executor")]
     if compose_is_control:
-        pull_refs = [f"{base_registry}/bridge-control:sha-{short}"]
+        pull_refs = [f"{base_registry}/helloworld-bridge-control:sha-{short}"]
     for ref in pull_refs:
         run_cmd([docker, "pull", ref], timeout=args.timeout * 20)
         checks.add(f"pulled:{ref}", True, "immutable tag")

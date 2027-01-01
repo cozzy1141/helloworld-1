@@ -3,9 +3,9 @@
   "container": "bridge-relay",
   "image": {
     "source": "ghcr",
-    "reference": "ghcr.io/stickland1101/bridge-relay:latest",
+    "reference": "ghcr.io/cozzy1141/helloworld-bridge-relay:latest",
     "env_override": "BRIDGE_RELAY_IMAGE",
-    "required_prefix": "ghcr.io/stickland1101/",
+    "required_prefix": "ghcr.io/cozzy1141/",
     "forbidden_substrings": ["bridge-relay:local", "bridge-control:local"],
     "forbid_local_build": true
   },

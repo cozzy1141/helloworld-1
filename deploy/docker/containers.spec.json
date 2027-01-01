@@ -91,7 +91,7 @@
         "CLAUDE_CODE_EXECUTABLE",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "a2a-server",
       "volumes": [
@@ -166,7 +166,7 @@
         "BRIDGE_CRED_SECRETS_SOURCE",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [
         "cred-broker"
       ],
@@ -254,7 +254,7 @@
         "BRIDGE_CRED_URL",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [
         "cred-lease"
       ],
@@ -349,7 +349,7 @@
         "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "dash",
       "volumes": [
@@ -430,7 +430,7 @@
         "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "dash-tasks",
       "volumes": [
@@ -493,7 +493,7 @@
       "environment_keys": [
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "executor-link",
       "volumes": [
@@ -560,7 +560,7 @@
         "BRIDGE_LANE_SINK_MODE",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [
         "laneq"
       ],
@@ -631,7 +631,7 @@
       "environment_keys": [
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "mcp-bridge",
       "volumes": [
@@ -734,7 +734,7 @@
         "CODEG_MCP_RELAY_SECRET_FILE",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "mcp-relay",
       "volumes": [
@@ -843,7 +843,7 @@
         "CODEG_DB",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "reconciler-owner",
       "volumes": [
@@ -915,7 +915,7 @@
         "RELAY_HEALTH_PORTS",
         "RELAY_POLICY_DIR"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "relay",
       "volumes": [
@@ -984,7 +984,7 @@
         "BRIDGE_EXECUTOR_LINK",
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "transcript-sync",
       "volumes": [
@@ -1049,7 +1049,7 @@
       "environment_keys": [
         "HOME"
       ],
-      "image_repo": "ghcr.io/stickland1101/bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
       "profiles": [],
       "service": "ui-proxy",
       "volumes": [

@@ -39,8 +39,8 @@ jobs:
       - name: append (dry-run default)
         run: |
           python3 scripts/ci/crane_append.py --target "${{ inputs.target }}" \
-            --base "ghcr.io/${{ github.repository_owner }}/bridge-${{ inputs.target }}@sha256:${{ inputs.base_digest }}" \
-            --tag "ghcr.io/${{ github.repository_owner }}/bridge-${{ inputs.target }}:$(git rev-parse --short HEAD)-append" \
+            --base "ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ inputs.target }}@sha256:${{ inputs.base_digest }}" \
+            --tag "ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ inputs.target }}:$(git rev-parse --short HEAD)-append" \
             --bins-dir /tmp/bins --changed-files "${{ inputs.changed_files }}" \
             ${{ inputs.execute && '--execute' || '' }} | tee append-report.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

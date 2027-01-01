@@ -186,7 +186,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
-          images: ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}
+          images: ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ matrix.target }}
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=,format=short
@@ -222,10 +222,10 @@ jobs:
             VERSION=${{ steps.version.outputs.version }}
             BRIDGE_BASE_IMAGE=ghcr.io/stickland1101/bridge-acp-base@sha256:c167cd376bfed73a50afe75c8819675a0ef517e0e91905f126104dced45b0823
           cache-from: |
-            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ matrix.target }}:buildcache
             type=gha,scope=bridge-${{ matrix.target }}
           cache-to: |
-            type=registry,ref=ghcr.io/${{ github.repository_owner }}/bridge-${{ matrix.target }}:buildcache,mode=max,ignore-error=true
+            type=registry,ref=ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ matrix.target }}:buildcache,mode=max,ignore-error=true
             type=gha,mode=max,scope=bridge-${{ matrix.target }},ignore-error=true
           provenance: false
           sbom: false

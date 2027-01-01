@@ -46,6 +46,15 @@ class ImageRetentionTest(unittest.TestCase):
         rc = MOD.main(list(extra), out=lines.append)
         return rc, "\n".join(lines)
 
+    def test_helloworld_bridge_rename_stays_managed(self):
+        # GHCR rename transition: new helloworld-bridge-* packages and old
+        # bridge-* stock are both prune-managed under the default prefix.
+        self.assertTrue(MOD.is_managed_repo(
+            "ghcr.io/cozzy1141/helloworld-bridge-control", "bridge-"))
+        self.assertTrue(MOD.is_managed_repo(
+            "ghcr.io/stickland1101/bridge-control", "bridge-"))
+        self.assertFalse(MOD.is_managed_repo("ghcr.io/cozzy1141/nginx", "bridge-"))
+
     def test_inventory_dry_run_keeps_live_and_one_rollback(self):
         doc = {
             "schema": "bridge-image-inventory/v1",

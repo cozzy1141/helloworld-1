@@ -232,6 +232,10 @@ def normalize_inventory(doc):
 
 
 MANAGED_BASENAMES = {"colab-lab"}
+# GHCR rename transition (2027-01-01): new packages are
+# helloworld-bridge-<target>; old bridge-<target> stock stays managed
+# via the configured prefix. Both names must remain prune-managed.
+MANAGED_PREFIXES = ("helloworld-bridge-",)
 
 
 def is_managed_repo(repo, repo_prefix):
@@ -243,6 +247,7 @@ def is_managed_repo(repo, repo_prefix):
         return False
     base = repo.rsplit("/", 1)[-1]
     return (repo.startswith(repo_prefix) or base.startswith(repo_prefix)
+            or base.startswith(MANAGED_PREFIXES)
             or base in MANAGED_BASENAMES)
 
 

@@ -35,7 +35,7 @@ ACCEPT_MANIFEST = ", ".join(
     ]
 )
 
-DEFAULT_IMAGES = "bridge-relay,bridge-executor,bridge-control"
+DEFAULT_IMAGES = "helloworld-bridge-relay,helloworld-bridge-executor,helloworld-bridge-control"
 
 
 def token_url(registry: str, repo: str) -> str:
@@ -107,7 +107,7 @@ def image_smoke_checks(
     *,
     candidate: str,
     registry: str = "ghcr.io",
-    owner: str = "stickland1101",
+    owner: str = "cozzy1141",
     images: str = DEFAULT_IMAGES,
     latest_must_match: bool = True,
     docker_smoke: bool = False,
@@ -171,7 +171,7 @@ def image_smoke_checks(
             user = (config.get("User") or "").strip()
             info["user"] = user
             info["version_label"] = labels.get("org.opencontainers.image.version")
-            if image == "bridge-relay":
+            if image == "helloworld-bridge-relay":
                 checks.add(
                     f"{image}:user-1000",
                     user in ("1000:1000", "1000"),
@@ -196,7 +196,7 @@ def image_smoke_checks(
                 f"exit {proc.returncode}; {tail(output, 300)}",
             )
 
-        if docker_smoke and docker and image == "bridge-control":
+        if docker_smoke and docker and image == "helloworld-bridge-control":
             # 5630: broker entrypoint permission mismatch refuses startup.  The
             # candidate image must be able to exec the entrypoint as uid 1000.
             proc = _docker_run(
