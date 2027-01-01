@@ -20,6 +20,95 @@ from concurrent.futures import ThreadPoolExecutor
 MAX_TIMEOUT_MIN = 330  # Actions job 上限 360min, 留收尾窗
 TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VERDICTS = ("smoke_ok", "done", "blocked", "failed")
+PHASES = ("red", "green", "blue")
+# 任务书门 (P0-4): 缺任一 runner 直接 blocked 不调 pi
+_BOOK_GATES = (
+    ("test-writing 嵌入块", ("test-writing.md", "写测必读")),
+    ("场景表五类", ("happy", "boundary", "error", "wiring", "regression")),
+    ("then_hash", ("then_hash",)),
+)
+_PHASE_RULES = {
+    "red": "【phase=red 红段】只许写测试: 禁写/改实现代码; 红测须失败, "
+           "回执记 test blob 冻结清单 (路径+sha256) 与失败名单; "
+           "不改 Then/场景表。",
+    "green": "【phase=green 绿段】禁改测试 (冻结测一字不动), 只写最小实现"
+             "使红测转绿; 不重构无关代码。",
+    "blue": "【phase=blue 蓝段】禁改测试 (冻结测一字不动), 只重构更优实现"
+            " (删冗余/合并/简化), 测全绿; 无蓝明示 no_blue 理由。",
+}
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?/|test_[^/]+\.py$|[^/]+_test\.(py|go)$|"
+    r"[^/]+\.test\.[tj]sx?$|[^/]+_spec\.rb$)")
+
+
+def parse_task_phase(book):
+    m = re.search(r"^phase:\s*(\w+)\s*$", book or "", re.M)
+    return m.group(1) if m else ""
+
+
+def validate_task_book(book, phase):
+    """返回 blocked reason 或 ''。phase 与任务书 phase: 行须一致且合法。"""
+    book_phase = parse_task_phase(book)
+    if phase not in PHASES:
+        return f"invalid phase: {phase or '(missing)'} (red|green|blue)"
+    if book_phase != phase:
+        return f"phase mismatch: input={phase} book={book_phase or '(missing)'}"
+    for name, needles in _BOOK_GATES:
+        if not all(n in book for n in needles):
+            return f"任务书缺{name}, runner blocked (P0-4 任务书门)"
+    if not re.search(r"then_hash[:= ]+\s*[0-9a-f]{16,}", book):
+        return "任务书缺then_hash锚, runner blocked (P0-4 任务书门)"
+    return ""
+
+
+def phase_prompt(phase, book):
+    return _PHASE_RULES[phase] + "\n\n" + book
+
+
+def is_test_path(path):
+    return bool(_TEST_PATH_RE.search(path or ""))
+
+
+def phase_violations(phase, changed_paths):
+    """红段只许测文件; 绿/蓝禁改测。返回违规路径列表。"""
+    if phase == "red":
+        return [p for p in changed_paths if not is_test_path(p)]
+    if phase in ("green", "blue"):
+        return [p for p in changed_paths if is_test_path(p)]
+    return list(changed_paths)
+
+
+def _changed_paths(workspace):
+    out = subprocess.run(["git", "status", "--porcelain"], cwd=workspace,
+                         capture_output=True, text=True).stdout
+    return [ln[3:].strip().split(" -> ")[-1] for ln in out.splitlines()
+            if ln.strip()]
+
+
+def _phase_artifacts(phase, workspace, changed, out):
+    artifacts = {"changed_paths": changed,
+                 "phase_violations": phase_violations(phase, changed)}
+    if phase == "red":
+        artifacts["test_blob_freeze"] = _freeze_list(
+            workspace, [p for p in changed if is_test_path(p)])
+        artifacts["failures"] = [ln.strip() for ln in out.splitlines()
+                                 if "FAIL" in ln or "Error" in ln][:50]
+    return artifacts
+
+
+def _freeze_list(workspace, paths):
+    import hashlib
+    items = []
+    for p in paths:
+        fp = os.path.join(workspace, p)
+        if os.path.isfile(fp):
+            with open(fp, "rb") as f:
+                items.append({"path": p,
+                              "sha256": hashlib.sha256(f.read()).hexdigest()})
+    return items
+
+
+
 
 
 def valid_task_id(task_id):
@@ -43,12 +132,15 @@ def resolve_task_ref(workspace, task_ref):
     return path
 
 
-def dispatch_payload(task_id, task_ref, mode, model, timeout_min):
+def dispatch_payload(task_id, task_ref, mode, model, timeout_min,
+                     phase=""):
     if not valid_task_id(task_id):
         raise ValueError("invalid task_id")
-    return {"ref": "main", "inputs": {
+    if phase and phase not in PHASES:
+        raise ValueError("invalid phase: " + phase)
+    return {"ref": "feature-agent-test", "inputs": {
         "task_id": task_id, "task_ref": task_ref or "",
-        "mode": mode, "model": model or "",
+        "mode": mode, "model": model or "", "phase": phase or "",
         "timeout_minutes": str(cap_timeout(timeout_min))}}
 
 
@@ -69,9 +161,10 @@ def _blocked(out_dir, base, reason):
 
 
 def run(task_id, mode, task_ref, workspace, out_dir, env=None,
-        model="", timeout_min=60):
+        model="", timeout_min=60, phase=""):
     env = os.environ if env is None else env
     base = {"task_id": task_id, "mode": mode, "model": model,
+            "phase": phase,
             "change_kind": "infra",
             "test_types": ["integration", "acceptance", "regression"],
             "run_id": env.get("GITHUB_RUN_ID", ""),
@@ -97,6 +190,10 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
             prompt = f.read(200_000)
     if not prompt:
         return _blocked(out_dir, base, "task_ref file missing or empty")
+    reason = validate_task_book(prompt, phase)
+    if reason:
+        return _blocked(out_dir, base, reason)
+    prompt = phase_prompt(phase, prompt)
     os.makedirs(out_dir, exist_ok=True)
     cmd = ["pi", "-p", prompt]
     if model:
@@ -113,9 +210,13 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
     # patch artifact: pi 改动以 diff 回 bridge 审, runner 不直推 (contents:read)
     # git add -A 后 diff --cached 才含 untracked 新文件 (旧 git diff 抓不到)
     patch, files = collect_patch(workspace, out_dir)
+    artifacts = _phase_artifacts(phase, workspace, files, out)
+    verdict = ("done" if rc == 0 and not artifacts["phase_violations"]
+               else "failed")
     return _write_envelope(out_dir, {**base,
-        "verdict": "done" if rc == 0 else "failed", "pi_rc": rc,
-        "files": files, "finished_at": _now()})
+        "verdict": verdict, "pi_rc": rc,
+        "files": files, "phase_artifacts": artifacts,
+        "finished_at": _now()})
 
 
 def _git(workspace, *args):
@@ -153,7 +254,7 @@ def _smoke_worker(i):
 
 
 def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
-                 model="", timeout_min=60, task_ref=""):
+                 model="", timeout_min=60, task_ref="", phase=""):
     """单 job 内多 pi 并行: 瓶颈 CPU/API 并发, 非内存. smoke 量测, pi 真跑."""
     env = os.environ if env is None else env
     parallel = max(1, min(int(parallel), 32))
@@ -169,7 +270,8 @@ def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
         def one(i):
             sub = os.path.join(out_dir, f"w{i}")
             e = run(f"{task_id}-w{i}", "pi", task_ref, workspace, sub,
-                    env=env, model=model, timeout_min=timeout_min)
+                    env=env, model=model, timeout_min=timeout_min,
+                    phase=phase)
             return {"worker": i, "rc": 0 if e["verdict"] == "done" else 1,
                     "verdict": e["verdict"]}
         with ThreadPoolExecutor(max_workers=parallel) as ex:
@@ -212,6 +314,8 @@ def main(argv=None):
     ap.add_argument("--mode", default="smoke", choices=["smoke", "pi", "canary"])
     ap.add_argument("--parallel", type=int, default=1)
     ap.add_argument("--task-ref", default="")
+    ap.add_argument("--phase", default="",
+                    choices=["", "red", "green", "blue"])
     ap.add_argument("--model", default="")
     ap.add_argument("--timeout-minutes", type=int, default=60)
     ap.add_argument("--workspace", default=os.getcwd())
@@ -224,10 +328,11 @@ def main(argv=None):
         env = run_parallel(a.task_id, a.mode, a.parallel, a.workspace,
                            a.out_dir, model=a.model,
                            timeout_min=a.timeout_minutes,
-                           task_ref=a.task_ref)
+                           task_ref=a.task_ref, phase=a.phase)
     else:
         env = run(a.task_id, a.mode, a.task_ref, a.workspace, a.out_dir,
-                  model=a.model, timeout_min=a.timeout_minutes)
+                  model=a.model, timeout_min=a.timeout_minutes,
+                  phase=a.phase)
     print(json.dumps(env, ensure_ascii=False))
     return 0 if env["verdict"] in ("smoke_ok", "done") else 1
 
