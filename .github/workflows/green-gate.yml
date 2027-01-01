@@ -6,7 +6,7 @@ on:
   push:
     branches: ["feat/**", "ci/**", "fix/**"]
   pull_request:
-    branches: [main]
+    branches: [main, feature-bridge]
   workflow_dispatch:
     inputs:
       base_sha: {description: "差分基线 SHA/ref", default: "origin/main"}
