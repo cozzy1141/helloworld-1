@@ -12,8 +12,10 @@ import sys
 from run_session import dispatch_payload
 
 
-def dispatch(repo, task_id, task_ref, mode, model, timeout_min, ref="feature-agent-test", **row):
-    payload = dispatch_payload(task_id, task_ref, mode, model, timeout_min, ref=ref, **row)
+def dispatch(repo, task_id, task_ref, mode, model, timeout_min,
+             ref="feature-agent-test", phase="", **row):
+    payload = dispatch_payload(task_id, task_ref, mode, model,
+                               timeout_min, phase=phase, ref=ref, **row)
     proc = subprocess.run(
         ["gh", "api", f"repos/{repo}/actions/workflows/session.yml/dispatches",
          "--method", "POST", "--input", "-"],
@@ -31,9 +33,11 @@ def main(argv=None):
     ap.add_argument("--model", default="")
     ap.add_argument("--timeout-minutes", type=int, default=60)
     ap.add_argument("--ref", default="feature-agent-test")
+    ap.add_argument("--phase", default="",
+                    choices=["", "red", "green", "blue"])
     a = ap.parse_args(argv)
     out = dispatch(a.repo, a.task_id, a.task_ref, a.mode, a.model,
-                   a.timeout_minutes, a.ref)
+                   a.timeout_minutes, a.ref, phase=a.phase)
     print(json.dumps(out, ensure_ascii=False))
     return out["rc"]
 
