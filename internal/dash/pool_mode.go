@@ -199,24 +199,12 @@ func applyPoolModes(ov *OverviewSummary, modes PoolModes) {
 			ov.Incomplete = true
 			ov.IncompletePools = append(ov.IncompletePools, p.Pool)
 		}
-		for _, want := range []string{DataSourceStatusError, DataSourceStatusNoData, DataSourceStatusStale} {
-			if p.SessionsStatus == want && ov.SessionsStatus != DataSourceStatusError &&
-				!(ov.SessionsStatus == DataSourceStatusNoData && want == DataSourceStatusStale) {
-				ov.SessionsStatus = want
-				ov.SessionsError = p.SessionsError
-			}
+		if statusSeverity(p.SessionsStatus) > statusSeverity(ov.SessionsStatus) {
+			ov.SessionsStatus = p.SessionsStatus
+			ov.SessionsError = p.SessionsError
 		}
-		switch p.SupplyStatus {
-		case "error":
-			supplyWorst = "error"
-		case "no_data":
-			if supplyWorst != "error" {
-				supplyWorst = "no_data"
-			}
-		case "stale":
-			if supplyWorst == "" {
-				supplyWorst = "stale"
-			}
+		if statusSeverity(p.SupplyStatus) > statusSeverity(supplyWorst) {
+			supplyWorst = p.SupplyStatus
 		}
 	}
 	if supplyWorst != "" {
@@ -233,4 +221,18 @@ func applyPoolModes(ov *OverviewSummary, modes PoolModes) {
 			ov.SupplyStatus, ov.SupplyError = DataSourceStatusOK, ""
 		}
 	}
+}
+
+// statusSeverity 是 error>no_data>stale>ok 的单一严重度表（蓝重构：
+// sessions 与 supply 共用，删两处手写嵌套判定）。
+func statusSeverity(status string) int {
+	switch status {
+	case DataSourceStatusError:
+		return 3
+	case DataSourceStatusNoData:
+		return 2
+	case DataSourceStatusStale:
+		return 1
+	}
+	return 0
 }
