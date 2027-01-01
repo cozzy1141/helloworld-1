@@ -13,10 +13,9 @@ from run_session import dispatch_payload
 
 
 def dispatch(repo, task_id, task_ref, mode, model, timeout_min,
-             ref="feature-agent-test", phase=""):
+             ref="feature-agent-test", phase="", **row):
     payload = dispatch_payload(task_id, task_ref, mode, model,
-                               timeout_min, phase=phase)
-    payload["ref"] = ref
+                               timeout_min, phase=phase, ref=ref, **row)
     proc = subprocess.run(
         ["gh", "api", f"repos/{repo}/actions/workflows/session.yml/dispatches",
          "--method", "POST", "--input", "-"],
