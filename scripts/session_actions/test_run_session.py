@@ -193,3 +193,25 @@ class TestEnvelopeSchemaP03(unittest.TestCase):
         self.assertEqual(p["inputs"]["owner"], "f96201d9")
         self.assertEqual(p["inputs"]["then_hash"], "950e2f7a")
         self.assertEqual(p["ref"], "feature-agent-test")
+
+    def test_s3_parallel_blocked_and_unknown_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = rs.run_parallel(task_id="par-pi", mode="pi", parallel=2,
+                                  workspace=d, out_dir=os.path.join(d, "o1"),
+                                  env={}, owner="f96201d9")
+            self.assertEqual(env["verdict"], "blocked")
+            self.assertEqual(env["owner"], "f96201d9")
+            env = rs.run_parallel(task_id="par-x", mode="bogus", parallel=2,
+                                  workspace=d, out_dir=os.path.join(d, "o2"),
+                                  env={})
+            self.assertEqual(env["verdict"], "blocked")
+
+    def test_s4_cli_main_smoke(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc = rs.main(["--task-id", "cli-smoke", "--mode", "smoke",
+                          "--owner", "f96201d9", "--base-sha", "2c6cd4fa",
+                          "--then-hash", "950e2f7a",
+                          "--out-dir", os.path.join(d, "out")])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(d, "out", "envelope.json")) as f:
+                self.assertEqual(json.load(f)["row_id"], "cli-smoke")
