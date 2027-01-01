@@ -16,7 +16,7 @@ on:
       timeout_minutes: {description: "上限330", default: "60"}
 permissions: {contents: read}
 concurrency:
-  group: session-${{ inputs.task_id || 'actions-lease-smoke' }}
+  group: session-${{ inputs.task_id || 'push' }}-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   session:
@@ -24,6 +24,13 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {fetch-depth: 0}
+      - name: resolve tasks contract (push diff tasks/*.md)
+        id: resolve
+        if: ${{ github.event_name == 'push' }}
+        run: >-
+          python3 scripts/session_actions/resolve_task.py
+          --before "${{ github.event.before }}" --sha "${{ github.sha }}"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: ${{ inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi' }}
         with: {node-version: "22"}
@@ -55,9 +62,9 @@ jobs:
           GPTLOAD_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
         run: >
           python3 scripts/session_actions/run_session.py
-          --task-id "${{ inputs.task_id || 'actions-lease-smoke' }}"
+          --task-id "${{ steps.resolve.outputs.task_id || inputs.task_id || 'actions-lease-smoke' }}"
           --mode "${{ inputs.mode || 'pi' }}"
-          --task-ref "canary-task.md"
+          --task-ref "${{ steps.resolve.outputs.task_ref || inputs.task_ref || 'canary-task.md' }}"
           --model "${{ inputs.model }}"
           --timeout-minutes "${{ inputs.timeout_minutes || '60' }}" --parallel "${{ inputs.parallel || '1' }}"
           --out-dir session-out
@@ -65,7 +72,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: session-${{ inputs.task_id || 'actions-lease-smoke' }}
+          name: session-${{ steps.resolve.outputs.task_id || inputs.task_id || 'actions-lease-smoke' }}
           path: session-out/
           if-no-files-found: warn
           retention-days: 14
