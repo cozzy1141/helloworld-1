@@ -45,22 +45,14 @@ func dispatchLanesProbeReport(ledgerPath, dbPath string) string {
 	drift := len(onlyLedger) + len(onlyLanes)
 	return fmt.Sprintf(
 		"dispatch-lanes-probe ledger=%d lanes=%d drift=%d missing_in_lanes=%s missing_in_ledger=%s drift_ok=%v",
-		len(ledgerIDs), len(uniqueIDs(laneIDs)), drift,
+		len(ledgerIDs), len(uniqueLaneIDs(laneIDs)), drift,
 		capIDs(onlyLedger), capIDs(onlyLanes), drift == 0)
 }
 
-func uniqueIDs(ids []string) []string {
-	only, _ := dispatch.CompareDispatchIDs(ids, nil)
-	_ = only
-	seen := map[string]bool{}
-	var out []string
-	for _, id := range ids {
-		if !seen[id] {
-			seen[id] = true
-			out = append(out, id)
-		}
-	}
-	return out
+func uniqueLaneIDs(ids []string) []string {
+	// Compare against empty set yields the deduped sorted id set.
+	uniq, _ := dispatch.CompareDispatchIDs(ids, nil)
+	return uniq
 }
 
 func capIDs(ids []string) string {
