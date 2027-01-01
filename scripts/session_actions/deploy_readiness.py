@@ -27,6 +27,36 @@ def _format_timeout(timeout_s):
     return f"{float(timeout_s):g}"
 
 
+def _wait_result(ready, timed_out, waited_s, sock_path, error=""):
+    return {
+        "ready": ready,
+        "timed_out": timed_out,
+        "waited_s": waited_s,
+        "sock_path": sock_path,
+        "error": error,
+    }
+
+
+def _probe_once(probe, sock_path):
+    try:
+        return bool(probe(sock_path)), None
+    except OSError as exc:
+        return False, exc
+
+
+def _readiness_error(sock_path, timeout_s, waited_s, last_error):
+    timeout = _format_timeout(timeout_s)
+    if last_error is not None:
+        return (
+            f"broker admin.sock readiness failed for {sock_path} "
+            f"after {waited_s:g}s (timeout {timeout}s): {last_error}"
+        )
+    return (
+        f"timeout after {timeout}s waiting for broker admin.sock "
+        f"readiness: {sock_path}"
+    )
+
+
 def wait_for_broker_admin_sock(
     sock_path,
     timeout_s=DEFAULT_TIMEOUT_S,
@@ -44,65 +74,61 @@ def wait_for_broker_admin_sock(
     timeout_s = float(timeout_s)
     start = clock()
     deadline = start + max(timeout_s, 0.0)
-    attempts = 0
     last_error = None
-    while True:
-        now = clock()
-        if attempts > 0 and now >= deadline:
-            break
-        if attempts == 0 and timeout_s <= 0:
-            break
-        attempts += 1
-        try:
-            if probe(sock_path):
-                return {
-                    "ready": True,
-                    "timed_out": False,
-                    "waited_s": clock() - start,
-                    "sock_path": sock_path,
-                    "error": "",
-                }
-        except OSError as exc:
-            last_error = exc
-            break
-        now = clock()
-        if now >= deadline:
-            break
-        step = min(float(poll_interval_s), deadline - now)
-        if step <= 0:
-            break
-        sleep(step)
+
+    if timeout_s > 0:
+        while clock() < deadline:
+            ready, last_error = _probe_once(probe, sock_path)
+            if ready:
+                return _wait_result(True, False, clock() - start, sock_path)
+            if last_error is not None:
+                break
+            now = clock()
+            if now >= deadline:
+                break
+            step = min(float(poll_interval_s), deadline - now)
+            if step <= 0:
+                break
+            sleep(step)
 
     waited_s = clock() - start
-    duration = _format_timeout(timeout_s)
-    if last_error is not None:
-        error = (
-            f"broker admin.sock readiness failed for {sock_path} "
-            f"after {waited_s:g}s (timeout {duration}s): {last_error}"
-        )
-        return {
-            "ready": False,
-            "timed_out": False,
-            "waited_s": waited_s,
-            "sock_path": sock_path,
-            "error": error,
-        }
-    error = (
-        f"timeout after {duration}s waiting for broker admin.sock "
-        f"readiness: {sock_path}"
+    error = _readiness_error(sock_path, timeout_s, waited_s, last_error)
+    return _wait_result(
+        False, last_error is None, waited_s, sock_path, error
     )
+
+
+def _default_spawn(_sock_path):
+    """Default spawn hook; production callers inject their service starter."""
+    return 0
+
+
+def _failed_deploy(logs, error, waited_s, *, timed_out=False, exit_code=1):
     return {
-        "ready": False,
-        "timed_out": True,
-        "waited_s": waited_s,
-        "sock_path": sock_path,
+        "exit_code": exit_code,
+        "started": False,
+        "first_attempt_success": False,
+        "restarts": 0,
+        "deploy_race_ok": False,
+        "timed_out": timed_out,
         "error": error,
+        "waited_s": waited_s,
+        "logs": logs,
     }
 
 
-def _default_spawn(sock_path):
-    """Default spawn hook; production callers inject their service starter."""
-    return 0
+def _succeeded_deploy(logs, waited_s):
+    return {
+        "exit_code": 0,
+        "started": True,
+        "first_attempt_success": True,
+        "restarts": 0,
+        "deploy_race_ok": True,
+        "timed_out": False,
+        "error": "",
+        "waited_s": waited_s,
+        "logs": logs,
+    }
 
 
 def deploy_cred_lease(
@@ -134,17 +160,12 @@ def deploy_cred_lease(
             f"sock={sock_path} timed_out={str(wait['timed_out']).lower()}"
         )
         logs.append(wait["error"])
-        return {
-            "exit_code": 1,
-            "started": False,
-            "first_attempt_success": False,
-            "restarts": 0,
-            "deploy_race_ok": False,
-            "timed_out": wait["timed_out"],
-            "error": wait["error"],
-            "waited_s": wait["waited_s"],
-            "logs": logs,
-        }
+        return _failed_deploy(
+            logs,
+            wait["error"],
+            wait["waited_s"],
+            timed_out=wait["timed_out"],
+        )
 
     logs.append(
         f"broker_admin_sock_ready sock={sock_path} "
@@ -159,47 +180,28 @@ def deploy_cred_lease(
         )
         logs.append("deploy_race_ok=false")
         logs.append(error)
-        return {
-            "exit_code": int(spawn_rc) if isinstance(spawn_rc, int) else 1,
-            "started": False,
-            "first_attempt_success": False,
-            "restarts": 0,
-            "deploy_race_ok": False,
-            "timed_out": False,
-            "error": error,
-            "waited_s": wait["waited_s"],
-            "logs": logs,
-        }
+        return _failed_deploy(
+            logs,
+            error,
+            wait["waited_s"],
+            exit_code=int(spawn_rc) if isinstance(spawn_rc, int) else 1,
+        )
 
     logs.append("cred-lease started first attempt")
     logs.append("deploy_race_ok=true")
-    return {
-        "exit_code": 0,
-        "started": True,
-        "first_attempt_success": True,
-        "restarts": 0,
-        "deploy_race_ok": True,
-        "timed_out": False,
-        "error": "",
-        "waited_s": wait["waited_s"],
-        "logs": logs,
-    }
+    return _succeeded_deploy(logs, wait["waited_s"])
 
 
 def render_dashboard_status(statuses):
     """Render deterministic dashboard snapshot with identifiable badges."""
-    preferred = ["broker", "cred-lease"]
-    ordered = []
-    seen = set()
-    for name in preferred:
-        if name in statuses:
-            ordered.append((name, statuses[name]))
-            seen.add(name)
-    for name, status in statuses.items():
-        if name not in seen:
-            ordered.append((name, status))
+    ordered_names = ["broker", "cred-lease"] + [
+        name for name in statuses if name not in ("broker", "cred-lease")
+    ]
     lines = ['<div class="dash">']
-    for name, status in ordered:
+    for name in ordered_names:
+        if name not in statuses:
+            continue
+        status = statuses[name]
         lines.append(
             f'  <div data-testid="service-{name}" data-status="{status}">'
             f'<span class="badge {status}">{name}: {status}</span></div>'
@@ -243,15 +245,14 @@ class BrokerSockRegistry:
 
     def cred_lease_status(self):
         if self.registered_by == "broker":
+            connection = "reconnected" if self._reconnected else "connected"
             return {
                 "healthy": True,
                 "state": "healthy",
                 "reconnected": self._reconnected,
                 "sock_path": self.sock_path,
                 "text": (
-                    "cred-lease: healthy (broker admin.sock connected)"
-                    if not self._reconnected else
-                    "cred-lease: healthy (broker admin.sock reconnected)"
+                    f"cred-lease: healthy (broker admin.sock {connection})"
                 ),
             }
         return {
@@ -259,9 +260,7 @@ class BrokerSockRegistry:
             "state": "degraded",
             "reconnected": False,
             "sock_path": self.sock_path,
-            "text": (
-                "cred-lease 降级：broker admin.sock 未就绪，等待重连"
-            ),
+            "text": "cred-lease 降级：broker admin.sock 未就绪，等待重连",
         }
 
 
@@ -285,11 +284,9 @@ def _main(argv=None):
             return 0
         print(res["error"], file=sys.stderr)
         return 1
-    spawn = lambda _sock: 0
     res = deploy_cred_lease(
         args.sock,
         timeout_s=args.timeout,
-        spawn=spawn,
         poll_interval_s=args.poll_interval,
     )
     for line in res["logs"]:
