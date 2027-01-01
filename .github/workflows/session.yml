@@ -14,6 +14,10 @@ on:
       parallel: {description: "单job多pi并行路数1-32", default: "1"}
       model: {description: "pi model(空=默认)", default: ""}
       timeout_minutes: {description: "上限330", default: "60"}
+      owner: {description: "task-table owner", default: ""}
+      base_sha: {description: "base sha 锚", default: ""}
+      then_hash: {description: "then_hash 锚", default: ""}
+      change_kind: {description: "change_kind", default: "infra"}
 permissions: {contents: read}
 concurrency:
   group: session-${{ inputs.task_id || 'actions-lease-smoke' }}
@@ -51,6 +55,8 @@ jobs:
           --task-ref "${{ inputs.task_ref }}"
           --model "${{ inputs.model }}"
           --timeout-minutes "${{ inputs.timeout_minutes || '60' }}" --parallel "${{ inputs.parallel || '1' }}"
+          --owner "${{ inputs.owner }}" --base-sha "${{ inputs.base_sha }}"
+          --then-hash "${{ inputs.then_hash }}" --change-kind "${{ inputs.change_kind || 'infra' }}"
           --out-dir session-out
       - name: upload envelope artifact
         if: always()
