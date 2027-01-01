@@ -114,7 +114,7 @@ def expected_field_diffs(spec: dict[str, Any]) -> list[str]:
           image.get("forbid_local_build"))
     check(isinstance(image.get("reference"), str)
           and image["reference"].startswith(str(image.get("required_prefix", ""))),
-          "image.reference", "ghcr.io/stickland1101/...", image.get("reference"))
+          "image.reference", "ghcr.io/cozzy1141/...", image.get("reference"))
 
     runtime = spec.get("runtime") if isinstance(spec.get("runtime"), dict) else {}
     check(runtime.get("network") == "host", "runtime.network", "host", runtime.get("network"))

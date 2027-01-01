@@ -1525,7 +1525,7 @@ def perform_rollback(args, conn, state, lock, active_run, spec, run_ctx, layer1,
             "post_rollback_layer1": post}
 
 
-IMAGE_REPO = "ghcr.io/stickland1101/bridge-control"
+IMAGE_REPO = "ghcr.io/cozzy1141/helloworld-bridge-control"
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 NO_DIGEST_WARNING = ("no expected_digest: pulling mutable tag; digest is "
                      "recorded after pull but not pinned (auto-claim A)")

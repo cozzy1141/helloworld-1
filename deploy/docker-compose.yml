@@ -4,7 +4,7 @@
 # 钉 digest。生产全量栈见 deploy/docker/compose.control.yml。
 services:
   broker:
-    image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/bridge-control:latest}"
+    image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control:latest}"
     entrypoint: ["/usr/local/bin/cred-broker"]
     command:
       - -config
@@ -24,7 +24,7 @@ services:
       retries: 30
       start_period: 1s
   cred-lease:
-    image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/bridge-control:latest}"
+    image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control:latest}"
     entrypoint: ["/usr/local/bin/cred-lease"]
     command: ["watch"]
     environment:

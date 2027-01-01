@@ -47,7 +47,7 @@ def build_layer(target, bins_dir, out):
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--target", choices=sorted(TARGET_BINS), required=True)
-    a.add_argument("--base", required=True, help="ghcr.io/<owner>/bridge-<target>@sha256:<digest>")
+    a.add_argument("--base", required=True, help="ghcr.io/<owner>/helloworld-bridge-<target>@sha256:<digest>")
     a.add_argument("--tag", required=True, help="目标 tag 全引用")
     a.add_argument("--bins-dir", required=True)
     a.add_argument("--changed-files", default="", help="逗号分隔；空=未知→全量")

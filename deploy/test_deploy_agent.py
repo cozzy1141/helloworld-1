@@ -1168,7 +1168,7 @@ else:
             proc, events, summary = self._run(tmp, bindir, log)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertEqual(summary["mode"], "apply")
-            self.assertEqual(summary["images"]["deleted"], 1)
+            self.assertEqual(summary["images"]["deleted"], 2)
             self.assertEqual(summary["bak_containers"]["deleted"], 1)
             self.assertEqual(summary["db_snapshots"]["deleted"], 2)
             self.assertEqual(sorted(p.name for p in snaps.iterdir()
@@ -1176,6 +1176,7 @@ else:
                              ["bridge-run3.db"])
             self.assertEqual(log.read_text().splitlines(),
                              ["image-rm sha256:old1",
+                              "image-rm sha256:r2",
                               "container-rm bridge-relay-bak-dead1"])
 
     def test_failed_or_rolled_back_paths_never_delete(self) -> None:
@@ -1261,10 +1262,10 @@ class DigestPinTest(unittest.TestCase):
             create_db(tmp / "bridge.db")
             sha = "2" * 40
             expected = "sha256:" + "a" * 64
-            pinned_ref = f"ghcr.io/stickland1101/bridge-control@{expected}"
+            pinned_ref = f"ghcr.io/cozzy1141/helloworld-bridge-control@{expected}"
             FakeDocker.images[pinned_ref] = {
                 "id": "img-repushed", "digest": "sha256:" + "b" * 64,
-                "repo_digests": [f"ghcr.io/stickland1101/bridge-control@sha256:{'b'*64}"]}
+                "repo_digests": [f"ghcr.io/cozzy1141/helloworld-bridge-control@sha256:{'b'*64}"]}
             args = make_args(tmp, Path(spec["_path"]), sha=sha)
             report, rc = self._run_deploy(
                 tmp, spec, args, request_sha=sha, force_manual_claim=True,
@@ -1306,7 +1307,7 @@ class DigestPinTest(unittest.TestCase):
                 conn.close()
             # Valid forms accepted + normalized to bare sha256:...
             for raw in ("sha256:" + "c" * 64,
-                        "ghcr.io/stickland1101/bridge-control@sha256:" + "c" * 64):
+                        "ghcr.io/cozzy1141/helloworld-bridge-control@sha256:" + "c" * 64):
                 sha = ("4" if raw.startswith("sha256") else "5") * 40
                 args = make_args(tmp, Path(spec["_path"]), sha=sha)
                 args.requested_by = "test"
@@ -1338,7 +1339,7 @@ class DigestPinTest(unittest.TestCase):
             self.assertEqual(report["status"], "PASS", report)
             pulls = [e["argv"] for e in FakeDocker.logs if e["argv"][0] == "pull"]
             self.assertEqual(pulls, [["pull",
-                                      "ghcr.io/stickland1101/bridge-control:sha-6666666"]])
+                                      "ghcr.io/cozzy1141/helloworld-bridge-control:sha-6666666"]])
             self.assertIn("warning", report)
             self.assertIn("expected_digest", report["warning"])
 
@@ -1353,7 +1354,7 @@ class DigestPinTest(unittest.TestCase):
             args = make_args(tmp, Path(spec["_path"]), sha=sha)
             report, rc = self._run_deploy(
                 tmp, spec, args, request_sha=sha, force_manual_claim=True,
-                request_expected_digest="ghcr.io/stickland1101/bridge-control@"
+                request_expected_digest="ghcr.io/cozzy1141/helloworld-bridge-control@"
                                         + expected)
             self.assertEqual(rc, 0, report)
             self.assertEqual(report["status"], "PASS", report)
@@ -1361,7 +1362,7 @@ class DigestPinTest(unittest.TestCase):
             self.assertNotIn("warning", report)
             pulls = [e["argv"] for e in FakeDocker.logs if e["argv"][0] == "pull"]
             self.assertEqual(pulls, [["pull",
-                                      f"ghcr.io/stickland1101/bridge-control@{expected}"]])
+                                      f"ghcr.io/cozzy1141/helloworld-bridge-control@{expected}"]])
             conn = da.db_connect(str(tmp / "bridge.db"))
             try:
                 state = da.load_state(conn)
