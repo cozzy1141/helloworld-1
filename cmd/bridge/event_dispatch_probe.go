@@ -22,7 +22,7 @@ func eventDispatchProbeReport() string {
 			delivered = append(delivered, e.ID)
 		}
 	}
-	d := eventdispatch.New(2)
+	d := eventdispatch.New(len(reg.Knobs)) // batch all, direct P0 first
 	d.Subscribe("task.", func(e eventdispatch.Event) bool { return e.Prio == "P0" }, sink, true)
 	d.Subscribe("task.", nil, sink, false)
 	for i, k := range reg.Knobs {
