@@ -48,7 +48,8 @@ func normRef(ref string) string { return strings.TrimPrefix(ref, "refs/heads/") 
 // Judge evaluates gates in priority order; first failing gate names the denial.
 func Judge(r Request) Verdict {
 	ref := normRef(r.Ref)
-	isFeat := strings.HasPrefix(ref, "feat/") && len(ref) > len("feat/")
+	isFeat := (strings.HasPrefix(ref, "feat/") && len(ref) > len("feat/")) ||
+		(strings.HasPrefix(ref, "fix/") && len(ref) > len("fix/"))
 	allowlisted := false
 	for _, a := range r.Allowlist {
 		allowlisted = allowlisted || a == r.Repo
