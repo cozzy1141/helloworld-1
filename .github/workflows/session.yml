@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p ~/.pi/agent
           cat > ~/.pi/agent/models.json <<'JSON'
-          {"providers":{"gptload":{"baseUrl":"https://load.stickland.top/v1","api":"openai-completions","apiKey":"SESSION_PI_API_KEY","models":[{"id":"deepseek-v4.1-flash"}]}}}
+          {"providers":{"gptload":{"baseUrl":"https://load.stickland.top/v1","api":"openai-completions","apiKey":"$SESSION_PI_API_KEY","headers":{"x-opencode-session":"helloworld-actions","User-Agent":"Mozilla/5.0"},"models":[{"id":"deepseek-v4.1-flash"}]}}}
           JSON
           cat > ~/.pi/agent/settings.json <<'JSON'
           {"defaultProvider":"gptload","defaultModel":"deepseek-v4.1-flash"}
