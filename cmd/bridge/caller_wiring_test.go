@@ -13,6 +13,8 @@ func TestWiringCheckCallsAllPackages(t *testing.T) {
 		"ledger_retry_green=true", "ledger_unregistered=false",
 		"rigor=flaky", "sleep_lint=true", "redacted=token=[REDACTED]",
 		"wip_push=true", "watchdog=true",
+		"accesskey=ok", "masked_link=", "***",
+		"keypool_drain=true", "accesskey_limit_blocked=true",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("wiringCheck missing %q in %q", want, out)
