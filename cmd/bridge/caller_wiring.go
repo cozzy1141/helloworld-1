@@ -19,12 +19,6 @@ func wiringCheck(now time.Time) string {
 	ledger := flakyledger.Ledger{Entries: map[string]flakyledger.Entry{
 		"known-flake": {Name: "known-flake", ExpiresAt: now.Add(time.Hour)},
 	}}
-	pool := accesskey.NewKeyPool(2, "sk-wire-", 0, false)
-	key, acquired := pool.Acquire(0)
-	accesskeyOK := acquired && pool.Validate(key)
-	masked := accesskey.MaskLink("https://example.invalid/v1?key=" + key)
-	pool.Drain()
-	_, afterDrain := pool.Acquire(0)
 	kv := [][2]string{
 		{"caller_wiring", "ok"},
 		{"clamp", fmt.Sprint(kit.ClampInt(150, 0, 100))},
@@ -36,11 +30,8 @@ func wiringCheck(now time.Time) string {
 		{"redacted", session.Redact("token=abc123")},
 		{"wip_push", fmt.Sprint(session.ShouldWIPPush(3, 3, 0, 0))},
 		{"watchdog", fmt.Sprint(session.WatchdogTimeout(120, 60))},
-		{"accesskey", map[bool]string{true: "ok", false: "fail"}[accesskeyOK]},
-		{"masked_link", masked},
-		{"keypool_drain", fmt.Sprint(!afterDrain)},
-		{"accesskey_limit_blocked", fmt.Sprint(!accesskey.CheckLimit(1, 1, 2))},
 	}
+	kv = append(kv, accesskeyWiringFields()...)
 	parts := make([]string, len(kv))
 	for i, p := range kv {
 		parts[i] = p[0] + "=" + p[1]
@@ -50,4 +41,25 @@ func wiringCheck(now time.Time) string {
 
 func runWiringCheck() {
 	fmt.Println(wiringCheck(time.Now()))
+}
+
+// accesskeyWiringFields exercises the accesskey pool lifecycle from the
+// wiring-check entry: acquire+validate, masked link, drain, limit.
+func accesskeyWiringFields() [][2]string {
+	pool := accesskey.NewKeyPool(2, "sk-wire-", 0, false)
+	key, acquired := pool.Acquire(0)
+	ok := acquired && pool.Validate(key)
+	masked := accesskey.MaskLink("https://example.invalid/v1?key=" + key)
+	pool.Drain()
+	_, afterDrain := pool.Acquire(0)
+	status := "fail"
+	if ok {
+		status = "ok"
+	}
+	return [][2]string{
+		{"accesskey", status},
+		{"masked_link", masked},
+		{"keypool_drain", fmt.Sprint(!afterDrain)},
+		{"accesskey_limit_blocked", fmt.Sprint(!accesskey.CheckLimit(1, 1, 2))},
+	}
 }
