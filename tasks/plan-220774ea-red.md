@@ -26,3 +26,5 @@ S7|lifecycle|broker数据源(sock)注册/移除/恢复|停broker再恢复|谁注
 任务: 只写红测(仓内_test.go或scripts/test_*.py按落点),断言readiness等待/fail-fast/
 无固定25s/降级文案;禁改实现。运行测预期失败,回复列冻结清单+失败名单。
 true_row_keywords: deploy_race_ok=true, broker_admin_sock_ready
+
+attempt: 4 retrigger single-task push 2027-01-01
