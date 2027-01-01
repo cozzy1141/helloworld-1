@@ -16,7 +16,7 @@ on:
       timeout_minutes: {description: "上限330", default: "60"}
 permissions: {contents: read}
 concurrency:
-  group: session-${{ inputs.task_id }}
+  group: session-${{ inputs.task_id || 'actions-lease-smoke' }}
   cancel-in-progress: false
 jobs:
   session:
@@ -35,17 +35,17 @@ jobs:
           SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
         run: >
           python3 scripts/session_actions/run_session.py
-          --task-id "${{ inputs.task_id }}"
-          --mode "${{ inputs.mode }}"
+          --task-id "${{ inputs.task_id || 'actions-lease-smoke' }}"
+          --mode "${{ inputs.mode || 'smoke' }}"
           --task-ref "${{ inputs.task_ref }}"
           --model "${{ inputs.model }}"
-          --timeout-minutes "${{ inputs.timeout_minutes }}" --parallel "${{ inputs.parallel }}"
+          --timeout-minutes "${{ inputs.timeout_minutes || '60' }}" --parallel "${{ inputs.parallel || '1' }}"
           --out-dir session-out
       - name: upload envelope artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: session-${{ inputs.task_id }}
+          name: session-${{ inputs.task_id || 'actions-lease-smoke' }}
           path: session-out/
           if-no-files-found: warn
           retention-days: 14
