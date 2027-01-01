@@ -21,6 +21,12 @@ func TestEventDispatchProbeReport(t *testing.T) {
 	if len(ids) != 16 {
 		t.Fatalf("delivered=%v len=%d want 16", ids, len(ids))
 	}
+	want := []int{1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	for i, w := range want {
+		if ids[i] != w {
+			t.Fatalf("delivered=%v want %v", ids, want)
+		}
+	}
 	for i := 0; i < 5; i++ {
 		if ids[i] != i+1 {
 			t.Fatalf("direct ids=%v want prefix [1 2 3 4 5]", ids)

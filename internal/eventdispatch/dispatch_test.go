@@ -51,3 +51,37 @@ func TestPredicateAndEmptyFlush(t *testing.T) {
 		t.Fatalf("batched=%v want [4 5]", batched)
 	}
 }
+
+// Mutation hardening: batch boundary, grouping order, predicate on batch.
+func TestBatchBoundaryAndGrouping(t *testing.T) {
+	d := New(3)
+	var a, b []int
+	d.Subscribe("task.", nil, func(evs []Event) { for _, e := range evs { a = append(a, e.ID) } }, false)
+	d.Subscribe("task.", func(e Event) bool { return e.Prio == "P0" },
+		func(evs []Event) { for _, e := range evs { b = append(b, e.ID) } }, false)
+	// 1 pending for a only (P2 fails b predicate): below batch_size, no flush.
+	if out := d.Publish(Event{ID: 1, Topic: "task.x", Prio: "P2"}); len(out) != 0 || len(a) != 0 {
+		t.Fatalf("below batch out=%v a=%v", out, a)
+	}
+	// P0 adds 2 pending (a+b) reaching exactly 3: flush, a first-seen group first.
+	out := d.Publish(Event{ID: 2, Topic: "task.x", Prio: "P0"})
+	if !reflect.DeepEqual(a, []int{1, 2}) || !reflect.DeepEqual(b, []int{2}) {
+		t.Fatalf("a=%v b=%v", a, b)
+	}
+	if !reflect.DeepEqual(out, []int{1, 2, 2}) {
+		t.Fatalf("out=%v want [1 2 2]", out)
+	}
+	// After flush pending empty; second flush is a no-op.
+	if out := d.Flush(); len(out) != 0 {
+		t.Fatalf("second flush out=%v", out)
+	}
+	// Empty prefix matches every topic; non-matching prefix matches none.
+	d2 := New(1)
+	var c []int
+	d2.Subscribe("", nil, func(evs []Event) { for _, e := range evs { c = append(c, e.ID) } }, true)
+	d2.Subscribe("zzz.", nil, func(evs []Event) { c = append(c, 99) }, true)
+	d2.Publish(Event{ID: 9, Topic: "anything"})
+	if !reflect.DeepEqual(c, []int{9}) {
+		t.Fatalf("c=%v want [9]", c)
+	}
+}
