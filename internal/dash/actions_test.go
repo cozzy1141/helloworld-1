@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // change_kind=api: S1 add/list, S3 viewer 403 + duplicate 409, wiring via Handler.
@@ -137,6 +138,16 @@ func TestActionsAccountsREST(t *testing.T) {
 		t.Fatalf("dispatch-test unknown account=%d want 404 body=%s", w.Code, w.Body.String())
 	}
 
+	// dispatch-test is async: wait for terminal status so inflight
+	// drains before DELETE (delete rightly refuses inflight>0).
+	for i := 0; i < 200; i++ {
+		w = doReq(h, "GET", "/api/actions/dispatches/"+disp.DispatchID, "admin", "apw", "")
+		if !strings.Contains(w.Body.String(), `"status":"queued"`) &&
+			!strings.Contains(w.Body.String(), `"status":"running"`) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 	w = doReq(h, "PATCH", "/api/actions/accounts/"+id, "admin", "apw", `{"enabled":false}`)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"enabled":false`) {
 		t.Fatalf("PATCH=%d body=%s", w.Code, w.Body.String())

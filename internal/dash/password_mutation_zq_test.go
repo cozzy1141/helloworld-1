@@ -544,8 +544,8 @@ func TestZQPasswordRateLimitExactBoundary(t *testing.T) {
 	if rec := zqPwLogin(h, "wrong", "203.0.113.99", nil); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("no-port bucket 6th code=%d want 429", rec.Code)
 	}
-	if rec := zqPwLogin(h, "wrong", "203.0.113.99:1111", nil); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("same IP with port is a different bucket, code=%d want 401", rec.Code)
+	if rec := zqPwLogin(h, "wrong", "203.0.113.99:1111", nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("same IP with port shares bucket, code=%d want 429", rec.Code)
 	}
 	_, h = zqPwHandler(Config{DashPassword: "s3cret-pw"})
 	for i := 0; i < 5; i++ {

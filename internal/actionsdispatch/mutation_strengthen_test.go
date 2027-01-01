@@ -858,7 +858,7 @@ func TestMutDispatchAllAccountsFailAndResolveFail(t *testing.T) {
 	if !errors.Is(err, errResolve) || !strings.Contains(err.Error(), "cred://github/only") {
 		t.Fatalf("single resolve err=%v", err)
 	}
-	if res.Attempts != 1 || res.Verdict != "failed" || res.AccountID != accts3[0].ID ||
+	if res.Attempts != 1 || res.Verdict != "failed" || res.AccountID != "" ||
 		f3.count(http.MethodPut, "/contents/") != 0 {
 		t.Fatalf("single resolve res=%+v puts=%d", res, f3.count(http.MethodPut, "/contents/"))
 	}

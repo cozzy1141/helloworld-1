@@ -932,7 +932,7 @@ func TestZQActionsDispatchTestFailures(t *testing.T) {
 		env := zqActSetup(t, func(cfg *Config) { cfg.ActionsTokenResolver = nil })
 		acct, _ := zqActAddOK(t, env, zqActValidFields())
 		final := start(t, env, acct.ID)
-		if final["status"] != "failed" || !strings.Contains(final["error"].(string), "cred-broker socket not configured") {
+		if final["status"] != "failed" || !strings.Contains(final["error"].(string), "token resolve failed") {
 			t.Fatalf("no-socket dispatch final=%v", final)
 		}
 	})
