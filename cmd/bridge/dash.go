@@ -160,6 +160,7 @@ func cmdDash(args []string) {
 	snapDisk := fs.String("snapshot-disk", "", "keeper 快照磁盘路径（空=默认 /）")
 	snapMeminfo := fs.String("snapshot-meminfo", "", "keeper 快照 meminfo 路径（空=默认 /proc/meminfo）")
 	snapStateDir := fs.String("snapshot-state-dir", "", "keeper 快照锁文件状态目录（空=BRIDGE_STATE_DIR 或 ~/.local/state/bridge）")
+	poolModes := fs.String("pool-modes", os.Getenv("BRIDGE_DASH_POOL_MODES"), "数据源运行模式单一配置 kaggle:disabled,colab:cold_standby,device:disabled（空=默认，off=全 active；env BRIDGE_DASH_POOL_MODES）")
 	snapTranscripts := fs.String("snapshot-transcripts", "", "keeper 快照转录目录（空=CODEG_ACP_TRANSCRIPTS 或 ~/.local/share/codeg/acp-transcripts）")
 	snapInbox := fs.String("snapshot-inbox", "", "keeper 快照 lane inbox 目录（空=<state-dir>/lane-inbox）")
 	deviceStatePath := fs.String("device-state", envOr("BRIDGE_DEVICE_STATE", filepath.Join(bridgeConfigDir(), "devices.json")), "设备隐藏状态文件（0600；空表示不持久化隐藏）")
@@ -269,6 +270,8 @@ func cmdDash(args []string) {
 		ksCfg.InboxPath = filepath.Join(*snapStateDir, "lane-inbox")
 	}
 	col := dash.New(rt, dash.Config{
+		PoolModes:               dash.ParsePoolModes(*poolModes),
+		TranscriptsDir:          strings.TrimSpace(os.Getenv("CODEG_ACP_TRANSCRIPTS")),
 		KeeperSnapshot:          &ksCfg,
 		InboxWake:               &laneinbox.Config{Root: ksCfg.InboxPath},
 		Placement:               placeStore,

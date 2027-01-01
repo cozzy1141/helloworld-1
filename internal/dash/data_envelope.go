@@ -35,6 +35,7 @@ type DataSourceEnvelope struct {
 	Source    string `json:"source"`
 	Label     string `json:"label,omitempty"`
 	Expected  bool   `json:"expected"`
+	Mode      string `json:"mode,omitempty"` // active|cold_standby|disabled
 	Observed  bool   `json:"observed"`
 	Status    string `json:"status"` // ok | no_data | error | stale
 	UpdatedAt int64  `json:"updated_at,omitempty"`
@@ -220,7 +221,12 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 	// provider_status.<pool> 条目；池过期时聚合与条目显式 stale；不能因为
 	// 另一个池新鲜就报 ok。年龄取最旧期望池，未知时间戳不伪造 now。
 	{
-		requiredPools := []string{OverviewPoolColab, OverviewPoolKaggle}
+		requiredPools := []string{}
+		for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+			if c.cfg.PoolModes == nil || c.cfg.PoolModes.active(pool) {
+				requiredPools = append(requiredPools, pool)
+			}
+		}
 		missingPools := make([]string, 0, len(requiredPools))
 		stalePools := make([]string, 0, len(requiredPools))
 		staleSet := make(map[string]bool, len(requiredPools))
@@ -741,7 +747,7 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(newDataSourceEnvelope("lane_queue", "Lane 队列", "lanequeue SQLite 兼容视图", out.LaneQueueOn, observed, updated, now, err, detail))
 	}
 
-	return envs
+	return normalizeDataSourceModes(envs, c.cfg.PoolModes)
 }
 
 func laneQueueLen(v *lanequeue.View) int {
