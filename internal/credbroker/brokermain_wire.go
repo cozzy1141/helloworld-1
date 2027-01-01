@@ -24,9 +24,6 @@ func JudgeBrokerMainLand(req brokermain.Request) brokermain.Verdict {
 // itself (entry binding already scoped it); the judge re-checks ref/actor
 // shape, session-main denial, and noop.
 func (g *GitRelay) auditBrokerMainPush(cap *Capability, rt *gitRoute, cmds []pushCommand) {
-	if g == nil || g.audit == nil || rt == nil {
-		return
-	}
 	repo := strings.TrimSuffix(rt.repo, ".git")
 	for _, cmd := range cmds {
 		if isZeroOID(cmd.New) {
