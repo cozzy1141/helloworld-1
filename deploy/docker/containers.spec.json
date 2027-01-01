@@ -263,7 +263,7 @@
       ]
     },
     "dash": {
-      "container_hash": "4a4ef77ae0d5aa107c09f6e204d351a054bd98091730362d18ed0bd2050450cf",
+      "container_hash": "cd2db884069a5f8f9e11a776c0e4d7f1a0f9c24014095e4fcaa6c6a5477ab730",
       "container_name": "bridge-dash",
       "default_enabled": true,
       "definition": {
@@ -281,6 +281,7 @@
           "BRIDGE_DASH_DB_READ_MARKER": "${BRIDGE_DASH_DB_READ_MARKER:-/home/bridge/.local/state/bridge/dash-db-read-applied.json}",
           "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW": "${BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW:-}",
           "BRIDGE_DASH_DB_READ_SHADOW_LEDGER": "${BRIDGE_DASH_DB_READ_SHADOW_LEDGER:-/home/bridge/.local/state/bridge/dash-db-read-shadow.jsonl}",
+          "BRIDGE_DASH_POOL_MODES": "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}",
           "BRIDGE_DASH_SNAPSHOTS_WRITE": "${BRIDGE_DASH_SNAPSHOTS_WRITE:-1}",
           "BRIDGE_DB_ENABLE": "${BRIDGE_DB_ENABLE:-backpressure}",
           "BRIDGE_OS_RELEASE": "/host-os-release",
@@ -341,6 +342,7 @@
         "BRIDGE_DASH_DB_READ_MARKER",
         "BRIDGE_DASH_DB_READ_RESIDUAL_ALLOW",
         "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
+        "BRIDGE_DASH_POOL_MODES",
         "BRIDGE_DASH_SNAPSHOTS_WRITE",
         "BRIDGE_DB_ENABLE",
         "BRIDGE_OS_RELEASE",
@@ -363,7 +365,7 @@
       ]
     },
     "dash-tasks": {
-      "container_hash": "7d9e9e24240c295ba84a2c1582142e8e6dfa62f8ab3771406117978b315c2ea6",
+      "container_hash": "88d4f43885ea30f983ff1feed9a90c9d756383e5fc437f84ab932ea153277e2e",
       "container_name": "bridge-dash-tasks",
       "default_enabled": true,
       "definition": {
@@ -378,6 +380,7 @@
           "BRIDGE_DASH_DB_READ_ENABLE": "0",
           "BRIDGE_DASH_DB_READ_MARKER": "/tmp/dash-db-read-applied.json",
           "BRIDGE_DASH_DB_READ_SHADOW_LEDGER": "/tmp/dash-db-read-shadow.jsonl",
+          "BRIDGE_DASH_POOL_MODES": "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
           "HOME": "/home/bridge"
         },
@@ -425,6 +428,7 @@
         "BRIDGE_DASH_DB_READ_ENABLE",
         "BRIDGE_DASH_DB_READ_MARKER",
         "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
+        "BRIDGE_DASH_POOL_MODES",
         "CODEG_ACP_TRANSCRIPTS",
         "HOME"
       ],

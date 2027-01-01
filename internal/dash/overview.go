@@ -55,6 +55,8 @@ var overviewPoolLabels = map[string]string{
 type OverviewPool struct {
 	Pool               string `json:"pool"`
 	Label              string `json:"label"`
+	// Mode 是运行模式 active|cold_standby|disabled（单一配置，见 pool_mode.go）。
+	Mode               string `json:"mode,omitempty"`
 	Online             int    `json:"online"`
 	Offline            int    `json:"offline"`
 	Total              int    `json:"total"`
@@ -170,6 +172,8 @@ type overviewSources struct {
 	// 读取失败（该池 supply_status=error，不阻塞概览其余部分）。
 	Supply    supplyread.Summary
 	SupplyErr error
+	// PoolModes 非 nil 时叠运行模式：聚合只计 active，kaggle disabled 出池。
+	PoolModes PoolModes
 }
 
 // providerStatusStaleAfter 是 provider-status 事实源的新鲜窗口：发布器
@@ -544,6 +548,7 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 			}
 		}
 	}
+	applyPoolModes(ov, src.PoolModes)
 	return ov
 }
 

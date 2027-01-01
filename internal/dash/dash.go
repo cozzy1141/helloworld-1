@@ -370,6 +370,8 @@ type ColabState struct {
 
 // Config 是采集器参数。
 type Config struct {
+	// PoolModes 数据源运行模式单一配置（nil=旧口径；cmd 默认注入 DefaultPoolModes）。
+	PoolModes  PoolModes
 	History    int    // 每个后端保留的样本数（默认 90）
 	ProcsLimit int    // 每张卡片列多少进程（默认 12，0 表示不采集）
 	StatePath  string // legacy history to replay, empty for memory only
@@ -878,8 +880,9 @@ func (c *Collector) Snapshot() Snapshot {
 	out.Overview = aggregateOverviewWith(out.Backends, overviewSources{
 		Registry:                  c.snap.SessionRegistry,
 		Providers:                 c.snap.Providers,
-		CheckColabProviderSource:  true,
-		CheckKaggleProviderSource: true,
+		CheckColabProviderSource:  c.cfg.PoolModes == nil || c.cfg.PoolModes.active(OverviewPoolColab),
+		CheckKaggleProviderSource: c.cfg.PoolModes == nil || c.cfg.PoolModes.active(OverviewPoolKaggle),
+		PoolModes:                 c.cfg.PoolModes,
 		DataSources:               c.snap.DataSources,
 		Reconcile:                 c.snap.SessionReconcile,
 		Now:                       out.TS,
