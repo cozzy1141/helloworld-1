@@ -56,7 +56,8 @@ func TestPredicateAndEmptyFlush(t *testing.T) {
 func TestBatchBoundaryAndGrouping(t *testing.T) {
 	d := New(3)
 	var a, b []int
-	d.Subscribe("task.", nil, func(evs []Event) { for _, e := range evs { a = append(a, e.ID) } }, false)
+	aCalls := 0
+	d.Subscribe("task.", nil, func(evs []Event) { aCalls++; for _, e := range evs { a = append(a, e.ID) } }, false)
 	d.Subscribe("task.", func(e Event) bool { return e.Prio == "P0" },
 		func(evs []Event) { for _, e := range evs { b = append(b, e.ID) } }, false)
 	// 1 pending for a only (P2 fails b predicate): below batch_size, no flush.
@@ -67,6 +68,9 @@ func TestBatchBoundaryAndGrouping(t *testing.T) {
 	out := d.Publish(Event{ID: 2, Topic: "task.x", Prio: "P0"})
 	if !reflect.DeepEqual(a, []int{1, 2}) || !reflect.DeepEqual(b, []int{2}) {
 		t.Fatalf("a=%v b=%v", a, b)
+	}
+	if aCalls != 1 {
+		t.Fatalf("a handler calls=%d want 1 grouped batch", aCalls)
 	}
 	if !reflect.DeepEqual(out, []int{1, 2, 2}) {
 		t.Fatalf("out=%v want [1 2 2]", out)
