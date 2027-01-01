@@ -850,7 +850,7 @@ func TestMutDispatchAllAccountsFailAndResolveFail(t *testing.T) {
 	// Single account resolve failure: errResolve identity, ref named, no PUT.
 	f3 := &mutFake{}
 	f3.setEnvelope("task-r", "done")
-	_, d3, accts3 := mutSetup(t, f3, "only")
+	_, d3, _ := mutSetup(t, f3, "only")
 	d3.ResolveToken = func(context.Context, string, string, string) (string, error) {
 		return "", errors.New("nope")
 	}
