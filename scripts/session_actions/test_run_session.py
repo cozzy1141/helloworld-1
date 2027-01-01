@@ -202,6 +202,9 @@ class TestPhaseGate(unittest.TestCase):
         self.assertTrue(rs.phase_violations(
             "blue", ["tests/test_a.py"]))
         self.assertEqual(rs.phase_violations("blue", ["scripts/x/a.py"]), [])
+        # 生成物不算违规 (red 真行 __pycache__ 误判回红)
+        self.assertEqual(rs.phase_violations(
+            "red", ["scripts/x/__pycache__/test_a.cpython-314.pyc"]), [])
 
     def test_dispatch_payload_phase(self):
         p = rs.dispatch_payload("t-1", "tasks/t.md", "pi", "", 30,
