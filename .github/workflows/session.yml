@@ -35,7 +35,7 @@ jobs:
         run: |
           mkdir -p ~/.pi/agent
           cat > ~/.pi/agent/models.json <<'JSON'
-          {"providers":{"gptload":{"baseUrl":"https://load.stickland.top/v1","api":"openai-completions","apiKey":"$SESSION_PI_API_KEY","headers":{"x-opencode-session":"helloworld-actions","User-Agent":"Mozilla/5.0"},"models":[{"id":"deepseek-v4.1-flash"}]}}}
+          {"providers":{"gptload":{"baseUrl":"https://load.stickland.top/v1","api":"openai-completions","apiKey":"SESSION_PI_API_KEY","headers":{"x-opencode-session":"helloworld-actions","User-Agent":"Mozilla/5.0"},"models":[{"id":"deepseek-v4.1-flash"}]}}}
           JSON
           cat > ~/.pi/agent/settings.json <<'JSON'
           {"defaultProvider":"gptload","defaultModel":"deepseek-v4.1-flash"}
@@ -52,6 +52,7 @@ jobs:
         env:
           SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
           OPENCODE_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
+          GPTLOAD_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
         run: >
           python3 scripts/session_actions/run_session.py
           --task-id "${{ inputs.task_id || 'actions-lease-smoke' }}"
