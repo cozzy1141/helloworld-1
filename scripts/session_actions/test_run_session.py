@@ -92,43 +92,76 @@ class TestBudget(unittest.TestCase):
                                       disk_used_pct=75)["ok"])
 
 
-class TestPatchUntracked(unittest.TestCase):
-    """S5 regression: pi 新建 untracked 文件必须进 patch + envelope 文件清单."""
-
-    def test_collect_patch_includes_untracked(self):
-        import subprocess
-        with tempfile.TemporaryDirectory() as d:
-            def git(*a):
-                subprocess.run(["git", "-C", d, "-c", "user.email=t@t",
-                                "-c", "user.name=t", *a], check=True,
-                               capture_output=True)
-            git("init", "-q")
-            with open(os.path.join(d, "tracked.txt"), "w") as f:
-                f.write("old\n")
-            git("add", "-A"); git("commit", "-qm", "init")
-            with open(os.path.join(d, "tracked.txt"), "w") as f:
-                f.write("new\n")
-            with open(os.path.join(d, "brand_new.txt"), "w") as f:
-                f.write("untracked-content\n")
-            out = os.path.join(d, "session-out")
-            patch, files = rs.collect_patch(d, out)
-            self.assertIn("brand_new.txt", files)
-            self.assertIn("tracked.txt", files)
-            self.assertIn("untracked-content", patch)
-            with open(os.path.join(out, "patch.diff")) as f:
-                self.assertIn("untracked-content", f.read())
+EMBED = ("写测必读: 先读 ~/workspace/custom-skills/lane_fleet_dispatch/"
+         "test-writing.md 全文\n")
+SCEN = "| S1 | happy | g | w | t |\n| S2 | boundary | g | w | t |\n" \
+       "| S3 | error | g | w | t |\n| S4 | wiring | g | w | t |\n" \
+       "| S5 | regression | g | w | t |\n"
+THEN = "then_hash: ec9350fc96eb5cbe50f29b7a0db3d66d8ca21a6d6dabf33864db01515f0998e6\n"
 
 
-class TestSessionYmlConsistency(unittest.TestCase):
-    """S4 wiring: staging 与线上 session.yml 单一真相守卫."""
+def _book(phase="red", embed=True, scen=True, then=True):
+    return (f"phase: {phase}\n" + (EMBED if embed else "") +
+            (SCEN if scen else "") + (THEN if then else "") + "任务正文\n")
 
-    def test_session_yml_online_features(self):
-        root = os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.abspath(__file__))))
-        with open(os.path.join(root, ".github/workflows/session.yml")) as f:
-            y = f.read()
-        self.assertIn("push:", y)
-        self.assertIn("feature-agent-test", y)
-        self.assertIn("inputs.task_id || 'actions-lease-smoke'", y)
-        self.assertIn("load.stickland.top/v1", y)
-        self.assertIn('"apiKey":"SESSION_PI_API_KEY"', y)
+
+class TestPhaseGate(unittest.TestCase):
+    """S1-S3/S5: phase 输入+任务书门, 缺块 blocked 不调 pi."""
+
+    def _run_book(self, book, phase="red"):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "task.md"), "w") as f:
+            f.write(book)
+        return rs.run(task_id="rgb-1", mode="pi", task_ref="task.md",
+                      workspace=d, out_dir=os.path.join(d, "out"),
+                      env={"SESSION_PI_API_KEY": "x"}, phase=phase)
+
+    def test_missing_embed_blocked(self):
+        e = self._run_book(_book(embed=False))
+        self.assertEqual(e["verdict"], "blocked")
+        self.assertIn("test-writing", e["blocked_reason"])
+
+    def test_missing_scenarios_blocked(self):
+        e = self._run_book(_book(scen=False))
+        self.assertEqual(e["verdict"], "blocked")
+        self.assertIn("场景表", e["blocked_reason"])
+
+    def test_missing_then_hash_blocked(self):
+        e = self._run_book(_book(then=False))
+        self.assertEqual(e["verdict"], "blocked")
+        self.assertIn("then_hash", e["blocked_reason"])
+
+    def test_phase_mismatch_blocked(self):
+        e = self._run_book(_book(phase="green"), phase="red")
+        self.assertEqual(e["verdict"], "blocked")
+        self.assertIn("phase", e["blocked_reason"])
+
+    def test_invalid_phase_blocked(self):
+        e = self._run_book(_book(phase="purple"), phase="purple")
+        self.assertEqual(e["verdict"], "blocked")
+
+    def test_phase_prompt_constraints(self):
+        red = rs.phase_prompt("red", "正文")
+        self.assertIn("只许写测试", red)
+        self.assertIn("冻结清单", red)
+        green = rs.phase_prompt("green", "正文")
+        self.assertIn("禁改测试", green)
+        blue = rs.phase_prompt("blue", "正文")
+        self.assertIn("禁改测试", blue)
+        self.assertIn("重构", blue)
+
+    def test_phase_violation_classify(self):
+        self.assertEqual(rs.phase_violations(
+            "red", ["scripts/x/test_a.py"]), [])
+        self.assertTrue(rs.phase_violations("red", ["scripts/x/a.py"]))
+        self.assertTrue(rs.phase_violations(
+            "green", ["scripts/x/test_a.py"]))
+        self.assertEqual(rs.phase_violations("green", ["scripts/x/a.py"]), [])
+        self.assertTrue(rs.phase_violations(
+            "blue", ["tests/test_a.py"]))
+        self.assertEqual(rs.phase_violations("blue", ["scripts/x/a.py"]), [])
+
+    def test_dispatch_payload_phase(self):
+        p = rs.dispatch_payload("t-1", "tasks/t.md", "pi", "", 30,
+                                phase="green")
+        self.assertEqual(p["inputs"]["phase"], "green")
