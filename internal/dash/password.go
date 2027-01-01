@@ -119,15 +119,15 @@ func (c *Collector) passwordGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimSuffix(r.URL.Path, "/")
 		// 部署探针豁免：仅 liveness，不带任何数据。
-		if p == "/healthz" || strings.HasSuffix(p, "/healthz") {
+		if dashPathIs(p, "/healthz") {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if p == "/login" || strings.HasSuffix(p, "/login") {
+		if dashPathIs(p, "/login") {
 			c.handleDashLogin(w, r, password, limiter)
 			return
 		}
-		if p == "/logout" || strings.HasSuffix(p, "/logout") {
+		if dashPathIs(p, "/logout") {
 			http.SetCookie(w, &http.Cookie{Name: dashSessionCookie, Value: "", Path: "/",
 				MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 			http.Redirect(w, r, "login", http.StatusSeeOther)
@@ -149,6 +149,11 @@ func (c *Collector) passwordGate(next http.Handler) http.Handler {
 		}
 		serveDashLoginPage(w, "")
 	})
+}
+
+// dashPathIs 后缀匹配路径，兼容反代保留前缀（/dash/login 等）。
+func dashPathIs(p, suffix string) bool {
+	return p == suffix || strings.HasSuffix(p, suffix)
 }
 
 func (c *Collector) handleDashLogin(w http.ResponseWriter, r *http.Request, password string, limiter *dashLoginLimiter) {
