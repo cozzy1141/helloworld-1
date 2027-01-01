@@ -4,15 +4,16 @@ import hashlib
 import json
 
 BASE_SCENARIO_IDS = ["S1", "S2", "S3", "S4", "S5"]
-KIND_EXTRA_SCENARIOS = {
-    "code": [],
-    "ui": ["S6", "S8"],
-    "infra": ["S6", "S7"],
-    "deploy": ["S6", "S7"],
+REQUIRED_BY_KIND = {
+    "code": tuple(BASE_SCENARIO_IDS),
+    "ui": tuple(BASE_SCENARIO_IDS) + ("S6", "S8"),
+    "infra": tuple(BASE_SCENARIO_IDS) + ("S6", "S7"),
+    "deploy": tuple(BASE_SCENARIO_IDS) + ("S6", "S7"),
 }
 LIFECYCLE_QUESTIONS = (
     "来源谁注册/谁移除/移除后呈现什么/恢复路径"
 )
+PAGE_ASSERTION_SOURCE = "页面断言"
 
 
 def normalize_scenarios(scenarios):
@@ -51,8 +52,7 @@ def normalize_scenarios(scenarios):
 def missing_scenario_kinds(change_kind, scenarios):
     """Return required scenario ids missing for the given change_kind."""
     kind = (change_kind or "").strip().lower()
-    required = list(BASE_SCENARIO_IDS)
-    required.extend(KIND_EXTRA_SCENARIOS.get(kind, []))
+    required = REQUIRED_BY_KIND.get(kind, BASE_SCENARIO_IDS)
     present = {
         row.get("id")
         for row in normalize_scenarios(scenarios)
@@ -66,6 +66,12 @@ def _short_hash(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
 
 
+def _ops_text(ops_decision):
+    if isinstance(ops_decision, str):
+        return ops_decision.strip()
+    return str(ops_decision)
+
+
 def lifecycle_rows(rows):
     """Build deterministic lifecycle rows for rows carrying ops_decision."""
     out = []
@@ -76,10 +82,7 @@ def lifecycle_rows(rows):
         ops_decision = row.get("ops_decision")
         if not ops_decision:
             continue
-        if isinstance(ops_decision, str):
-            ops_text = ops_decision.strip()
-        else:
-            ops_text = str(ops_decision)
+        ops_text = _ops_text(ops_decision)
         if not ops_text:
             continue
 
@@ -127,22 +130,31 @@ def red_cards(rows):
     return cards
 
 
-def judge_page_assertions(page_text, assertions, ancestry_ok):
-    """Judge page text assertions; only fully satisfied healthy pages PASS."""
-    unknown = {"verdict": "UNKNOWN", "source": "页面断言"}
-    if not ancestry_ok:
-        return unknown
+def _verdict(verdict):
+    return {"verdict": verdict, "source": PAGE_ASSERTION_SOURCE}
 
-    text = page_text if isinstance(page_text, str) else str(page_text or "")
+
+def _assertions_hold(text, assertions):
     for assertion in assertions or []:
         if not isinstance(assertion, dict):
-            return unknown
+            return False
         if "contains" in assertion:
             needle = assertion["contains"]
             if not isinstance(needle, str) or needle not in text:
-                return unknown
+                return False
         if "not_contains" in assertion:
             needle = assertion["not_contains"]
             if isinstance(needle, str) and needle in text:
-                return unknown
-    return {"verdict": "PASS", "source": "页面断言"}
+                return False
+    return True
+
+
+def judge_page_assertions(page_text, assertions, ancestry_ok):
+    """Judge page text assertions; only fully satisfied healthy pages PASS."""
+    if not ancestry_ok:
+        return _verdict("UNKNOWN")
+
+    text = page_text if isinstance(page_text, str) else str(page_text or "")
+    if not _assertions_hold(text, assertions):
+        return _verdict("UNKNOWN")
+    return _verdict("PASS")
