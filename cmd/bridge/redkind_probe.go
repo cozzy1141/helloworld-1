@@ -27,7 +27,10 @@ func redkindProbeReport() string {
 	for _, f := range fixtures {
 		r := redkind.Classify(f.output, f.rc)
 		parts = append(parts, f.name+"="+r.Kind)
-		if r.Kind != f.name || r.Freezable != (f.name == "assertion") {
+		if r.Kind != f.name {
+			ok = false
+		}
+		if r.Freezable != (f.name == "assertion") {
 			ok = false
 		}
 	}
