@@ -35,6 +35,15 @@ SCENARIOS = [{"id": f"S{i+1}", "kind": k} for i, k in enumerate(
     ("happy", "boundary", "error", "wiring", "regression"))]
 
 
+def _verdict_for_rc(rc):
+    return "绿" if rc == 0 else "红"
+
+
+def _row(owner, base_sha, then_hash, change_kind):
+    return {"owner": owner, "base_sha": base_sha,
+            "then_hash": then_hash, "change_kind": change_kind}
+
+
 def valid_task_id(task_id):
     return bool(TASK_ID_RE.match(task_id or ""))
 
@@ -173,7 +182,7 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
     # git add -A 后 diff --cached 才含 untracked 新文件 (旧 git diff 抓不到)
     patch, files = collect_patch(workspace, out_dir)
     return _write_envelope(out_dir, {**base,
-        "verdict": "绿" if rc == 0 else "红", "pi_rc": rc,
+        "verdict": _verdict_for_rc(rc), "pi_rc": rc,
         "patch": "patch.diff",
         "files": files, "finished_at": _now()})
 
@@ -227,8 +236,8 @@ def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
     elif mode == "pi":
         if not env.get("SESSION_PI_API_KEY"):
             return _blocked(out_dir, build_envelope(
-                task_id, mode, "blocked", owner=owner, base_sha=base_sha,
-                then_hash=then_hash, change_kind=change_kind),
+                task_id, mode, "blocked",
+                **_row(owner, base_sha, then_hash, change_kind)),
                 "missing secret SESSION_PI_API_KEY")
         def one(i):
             sub = os.path.join(out_dir, f"w{i}")
@@ -240,11 +249,11 @@ def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
                     "verdict": e["verdict"]}
         with ThreadPoolExecutor(max_workers=parallel) as ex:
             workers = list(ex.map(one, range(parallel)))
-        verdict = "绿" if all(w["rc"] == 0 for w in workers) else "红"
+        verdict = _verdict_for_rc(0 if all(w["rc"] == 0 for w in workers) else 1)
     else:
         return _blocked(out_dir, build_envelope(
-            task_id, mode, "blocked", owner=owner, base_sha=base_sha,
-            then_hash=then_hash, change_kind=change_kind),
+            task_id, mode, "blocked",
+            **_row(owner, base_sha, then_hash, change_kind)),
             "unknown mode: " + mode)
     try:
         import resource
