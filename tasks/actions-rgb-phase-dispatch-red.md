@@ -19,3 +19,4 @@ then_hash: ec9350fc96eb5cbe50f29b7a0db3d66d8ca21a6d6dabf33864db01515f0998e6
 用 unittest, sys.path 插入本目录后 from add import add。
 禁创建/修改任何实现文件。写完运行 python3 -m unittest discover -s scripts/session_actions/phase_demo
 预期失败 (add.py 不存在), 在回复中列失败名单。不要改其他文件。
+重跑注: pycache 违规误判已修 (PR#3), 本次为 red 段正式真行。
