@@ -27,6 +27,7 @@ var dashNumberInputs = map[string]string{
 	"scLeasedReserveSlots": "cap", // colab.reserve_slots
 	"scAffMaxEntries":    "cap", // affinity.max_entries truncation
 	"scReapMaxKills":     "cap", // reap.max_kills truncation
+	"actConcurrency":     "cap", // actions account concurrency ceiling, 0 = unlimited (operator-set only)
 	// Load gates: backend semantics are >0 only (0 = unlimited) in
 	// router preflight and sched remote/leased admission, so the UI
 	// must be able to express and save 0.

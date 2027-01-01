@@ -51,6 +51,12 @@ import (
 // no relay: it can be stored, listed, audited and deleted, nothing more.
 const (
 	KeyKindSite = "site"
+	// KeyKindGitHubActions entries hold a GitHub token used only by the dash
+	// Actions dispatcher. They are the sole kind resolvable through the
+	// admin-socket resolve endpoint (decision A, 2027-01-01), gated by
+	// policy repos/refs and audited on every use.
+	KeyKindGitHubActions = "github-actions"
+	OpDispatch           = "dispatch"
 )
 
 // KeystoreFile is the on-disk record file name inside the broker state dir.
@@ -452,11 +458,11 @@ func validateKeyInput(in KeyInput) (KeyInput, error) {
 		return in, fmt.Errorf("cred-keystore: name %q must match %s", in.Name, keyNamePattern)
 	}
 	switch in.Kind {
-	case KindGit, KindAI, KindAPI, KeyKindSite:
+	case KindGit, KindAI, KindAPI, KeyKindSite, KeyKindGitHubActions:
 	case "":
-		return in, fmt.Errorf("cred-keystore: name %q needs a kind (git|ai|api|site)", in.Name)
+		return in, fmt.Errorf("cred-keystore: name %q needs a kind (git|ai|api|site|github-actions)", in.Name)
 	default:
-		return in, fmt.Errorf("cred-keystore: name %q: unknown kind %q (git|ai|api|site)", in.Name, in.Kind)
+		return in, fmt.Errorf("cred-keystore: name %q: unknown kind %q (git|ai|api|site|github-actions)", in.Name, in.Kind)
 	}
 	if err := checkKeySecret(in.Secret); err != nil {
 		return in, fmt.Errorf("cred-keystore: name %q: %w", in.Name, err)
@@ -564,6 +570,21 @@ func normalizePolicy(kind, name string, p KeyPolicy) (KeyPolicy, error) {
 		}
 		if len(p.Repos) > 0 || len(p.Refs) > 0 || len(p.Models) > 0 {
 			return p, fmt.Errorf("cred-keystore: %s: api entry must not carry repo/ref/model scope", name)
+		}
+	case KeyKindGitHubActions:
+		if len(p.Ops) == 0 {
+			p.Ops = []string{OpDispatch}
+		}
+		for _, op := range p.Ops {
+			if op != OpDispatch {
+				return p, fmt.Errorf("cred-keystore: %s: github-actions entry op %q must be dispatch", name, op)
+			}
+		}
+		if len(p.Repos) == 0 || len(p.Refs) == 0 {
+			return p, fmt.Errorf("cred-keystore: %s: github-actions entry needs repos+refs policy", name)
+		}
+		if len(p.Hosts) > 0 || len(p.Models) > 0 {
+			return p, fmt.Errorf("cred-keystore: %s: github-actions entry must not carry hosts/models", name)
 		}
 	case KeyKindSite:
 		// A site entry has no relay plane yet. Recording a host keeps the

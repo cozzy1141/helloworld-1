@@ -48,7 +48,7 @@ func doReq(h http.Handler, method, path, user, pass, body string) *httptest.Resp
 	if user != "" {
 		req.SetBasicAuth(user, pass)
 	}
-	if method == http.MethodPost {
+	if method != http.MethodGet {
 		req.Header.Set("X-Bridge-Dash", "1")
 		req.Header.Set("Content-Type", "application/json")
 	}

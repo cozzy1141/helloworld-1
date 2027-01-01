@@ -131,7 +131,7 @@ type brokerPutBody struct {
 
 func (c *Collector) credsBrokerViewList() credsView {
 	v := credsView{OK: true, Enabled: true,
-		Kinds:   []string{credbroker.KindGit, credbroker.KindAI, credbroker.KindAPI, credbroker.KeyKindSite},
+		Kinds:   []string{credbroker.KindGit, credbroker.KindAI, credbroker.KindAPI, credbroker.KeyKindSite, credbroker.KeyKindGitHubActions},
 		Entries: []credsEntryView{}, Store: "cred-broker (bridge.db)"}
 	client := newBrokerKeystoreClient(c.credsBrokerSocket())
 	entries, err := client.list()
