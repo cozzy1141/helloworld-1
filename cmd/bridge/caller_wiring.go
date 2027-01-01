@@ -52,10 +52,7 @@ func accesskeyWiringFields() [][2]string {
 	masked := accesskey.MaskLink("https://example.invalid/v1?key=" + key)
 	pool.Drain()
 	_, afterDrain := pool.Acquire(0)
-	status := "fail"
-	if ok {
-		status = "ok"
-	}
+	status := map[bool]string{true: "ok", false: "fail"}[ok]
 	return [][2]string{
 		{"accesskey", status},
 		{"masked_link", masked},
