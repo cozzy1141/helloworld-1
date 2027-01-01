@@ -4,6 +4,8 @@
 # 凭据: secret SESSION_PI_API_KEY (pi 模式必需, 缺失 fail-closed blocked); 输入禁带密钥/全文任务书, 只带仓内指针
 name: session
 on:
+  push:
+    branches: [feature-agent-test]
   workflow_dispatch:
     inputs:
       task_id: {description: "task-table 行 id", required: true}
