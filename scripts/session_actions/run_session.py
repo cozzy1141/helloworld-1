@@ -118,6 +118,11 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
         "files": files, "finished_at": _now()})
 
 
+def _git(workspace, *args):
+    return subprocess.run(["git", *args], cwd=workspace,
+                          capture_output=True, text=True)
+
+
 def collect_patch(workspace, out_dir):
     """git add -A && git diff --cached 收集 patch (含 untracked 新文件).
 
@@ -125,21 +130,15 @@ def collect_patch(workspace, out_dir):
     out_dir 在 workspace 内时排除, 防 envelope/transcript 自入 patch.
     """
     os.makedirs(out_dir, exist_ok=True)
-    def git(*a):
-        return subprocess.run(["git", *a], cwd=workspace,
-                              capture_output=True, text=True)
-    if git("rev-parse", "--git-dir").returncode != 0:
-        patch, files = "", []
-    else:
-        excl = []
+    patch, files = "", []
+    if _git(workspace, "rev-parse", "--git-dir").returncode == 0:
         rel = os.path.relpath(os.path.realpath(out_dir),
                               os.path.realpath(workspace))
-        if not rel.startswith(".."):
-            excl = ["--", ".", f":(exclude){rel}"]
-        git("add", "-A", *excl)
-        patch = git("diff", "--cached", *excl).stdout
-        names = git("diff", "--cached", "--name-only", *excl).stdout
-        files = [ln for ln in names.splitlines() if ln]
+        excl = [] if rel.startswith("..") else ["--", ".", f":(exclude){rel}"]
+        _git(workspace, "add", "-A", *excl)
+        patch = _git(workspace, "diff", "--cached", *excl).stdout
+        files = _git(workspace, "diff", "--cached", "--name-only",
+                     *excl).stdout.splitlines()
     with open(os.path.join(out_dir, "patch.diff"), "w") as f:
         f.write(patch)
     return patch, files
