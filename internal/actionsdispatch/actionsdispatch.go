@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -92,10 +93,29 @@ type Patch struct {
 // atomic write). Only refs are persisted, never token values.
 type Store struct {
 	path string
-	mu   sync.Mutex
+	mu   *sync.Mutex
 }
 
-func NewStore(path string) *Store { return &Store{path: path} }
+// storeLocks holds one mutex per accounts file path for the process
+// lifetime; distinct paths are config-bounded, so the map stays tiny.
+// Dash builds a Store per request and the dispatch goroutine mutates
+// through its own instance, so the lock must be shared by path, not
+// per instance: otherwise an in-flight load-modify-save resurrects a
+// deleted account and a second DELETE returns 200 instead of 404.
+var storeLocks sync.Map // map[string]*sync.Mutex
+
+func storeLock(path string) *sync.Mutex {
+	key := path
+	if abs, err := filepath.Abs(path); err == nil {
+		key = abs
+	}
+	mu, _ := storeLocks.LoadOrStore(key, &sync.Mutex{})
+	return mu.(*sync.Mutex)
+}
+
+func NewStore(path string) *Store {
+	return &Store{path: path, mu: storeLock(path)}
+}
 
 type storeFile struct {
 	Accounts []Account `json:"accounts"`
