@@ -7,6 +7,7 @@ package eventdispatch
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -18,10 +19,15 @@ type Event struct {
 }
 
 type subscription struct {
-	prefix string
-	pred   func(Event) bool
+	prefix  string
+	pred    func(Event) bool
 	handler func([]Event)
-	direct bool
+	direct  bool
+}
+
+// matches is the two-level filter: topic prefix, then predicate.
+func (s subscription) matches(e Event) bool {
+	return strings.HasPrefix(e.Topic, s.prefix) && (s.pred == nil || s.pred(e))
 }
 
 type pendingEvent struct {
@@ -29,9 +35,8 @@ type pendingEvent struct {
 	event   Event
 }
 
-// Dispatcher routes events to subscribers: level-1 topic-prefix match,
-// level-2 predicate, direct handlers fire immediately, others batch
-// until batchSize pending or Flush.
+// Dispatcher routes events to subscribers: direct handlers fire
+// immediately, others batch until batchSize pending or Flush.
 type Dispatcher struct {
 	batchSize int
 	subs      []subscription
@@ -52,11 +57,8 @@ func (d *Dispatcher) Subscribe(topicPrefix string, pred func(Event) bool, handle
 func (d *Dispatcher) Publish(event Event) []int {
 	var delivered []int
 	for _, s := range d.subs {
-		if !strings.HasPrefix(event.Topic, s.prefix) {
-			continue // level 1
-		}
-		if s.pred != nil && !s.pred(event) {
-			continue // level 2
+		if !s.matches(event) {
+			continue
 		}
 		if s.direct {
 			s.handler([]Event{event})
@@ -78,17 +80,16 @@ func (d *Dispatcher) Flush() []int {
 		handler func([]Event)
 		events  []Event
 	}
-	var groups []*group
-	byHandler := map[uintptr]*group{}
+	var groups []group
 	for _, p := range d.pending {
-		key := handlerKey(p.handler)
-		g, ok := byHandler[key]
-		if !ok {
-			g = &group{handler: p.handler}
-			byHandler[key] = g
-			groups = append(groups, g)
+		i := slices.IndexFunc(groups, func(g group) bool {
+			return reflect.ValueOf(g.handler).Pointer() == reflect.ValueOf(p.handler).Pointer()
+		})
+		if i < 0 {
+			groups = append(groups, group{handler: p.handler})
+			i = len(groups) - 1
 		}
-		g.events = append(g.events, p.event)
+		groups[i].events = append(groups[i].events, p.event)
 	}
 	d.pending = nil
 	var out []int
@@ -99,8 +100,4 @@ func (d *Dispatcher) Flush() []int {
 		}
 	}
 	return out
-}
-
-func handlerKey(h func([]Event)) uintptr {
-	return reflect.ValueOf(h).Pointer()
 }
