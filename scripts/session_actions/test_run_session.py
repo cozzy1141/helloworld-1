@@ -210,3 +210,85 @@ class TestPhaseGate(unittest.TestCase):
         p = rs.dispatch_payload("t-1", "tasks/t.md", "pi", "", 30,
                                 phase="green")
         self.assertEqual(p["inputs"]["phase"], "green")
+
+class TestEnvelopeSchemaP03(unittest.TestCase):
+    """P0-3 envelope 机器门 schema: change_kind=infra 必需 integration/acceptance/regression.
+    S1 happy/S2 boundary/S3 error/S4 wiring/S5 regression (then_hash 950e2f7a)."""
+
+    def _smoke(self, d, **kw):
+        return rs.run(task_id="actions-envelope-schema-p03", mode="smoke",
+                      task_ref="", workspace=d,
+                      out_dir=os.path.join(d, "out"), env={}, **kw)
+
+    def test_s1_envelope_r10_fields(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = self._smoke(d, owner="f96201d9", base_sha="2c6cd4fa",
+                              then_hash="950e2f7a", change_kind="infra")
+            self.assertEqual(env["row_id"], "actions-envelope-schema-p03")
+            self.assertEqual(env["owner"], "f96201d9")
+            self.assertEqual(env["base_sha"], "2c6cd4fa")
+            self.assertEqual(env["then_hash"], "950e2f7a")
+            self.assertEqual(env["change_kind"], "infra")
+            self.assertTrue(all(isinstance(t, dict) and
+                                {"type", "cmd", "rc", "evidence"} <= set(t)
+                                for t in env["test_types"]))
+            self.assertEqual({t["type"] for t in env["test_types"]},
+                             {"integration", "acceptance", "regression"})
+            for k in ("coverage", "delta", "successor", "ci", "rgb"):
+                self.assertIn(k, env)
+            self.assertIn("caller_refs", env["wiring"])
+            kinds = {s["kind"] for s in env["coverage"]["scenarios"]}
+            self.assertTrue({"happy", "boundary", "error", "wiring",
+                             "regression"} <= kinds)
+            self.assertTrue(env["coverage"]["true_row_keywords"])
+
+    def test_s2_placeholders_no_pi_run_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = rs.run(task_id="x-1", mode="smoke", task_ref="",
+                         workspace=d, out_dir=os.path.join(d, "out"),
+                         env={"GITHUB_RUN_ID": "999", "GITHUB_SHA": "abc"})
+            self.assertIsNone(env["ci"]["run_id"])
+            self.assertIsNone(env["ci"]["ok"])
+            for stage in ("red", "green", "blue"):
+                self.assertIsNone(env["rgb"][stage]["run_id"])
+            self.assertNotIn("run_id", env)
+
+    def test_s3_s5_verdict_closed_set(self):
+        self.assertEqual(set(rs.VERDICTS),
+                         {"红", "绿", "蓝", "blocked", "smoke_ok"})
+        with tempfile.TemporaryDirectory() as d:
+            env = rs.run(task_id="pi-2", mode="pi", task_ref="",
+                         workspace=d, out_dir=os.path.join(d, "out"), env={})
+            self.assertEqual(env["verdict"], "blocked")
+            self.assertTrue(env["blocked_on"])
+            self.assertTrue(env["blocked_deadline"])
+
+    def test_s4_dispatch_payload_carries_row_inputs(self):
+        p = rs.dispatch_payload("r-1", "docs/x.md", "pi", "", 30,
+                                owner="f96201d9", base_sha="abc123",
+                                then_hash="950e2f7a", change_kind="infra")
+        self.assertEqual(p["inputs"]["owner"], "f96201d9")
+        self.assertEqual(p["inputs"]["then_hash"], "950e2f7a")
+        self.assertEqual(p["ref"], "feature-agent-test")
+
+    def test_s3_parallel_blocked_and_unknown_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            env = rs.run_parallel(task_id="par-pi", mode="pi", parallel=2,
+                                  workspace=d, out_dir=os.path.join(d, "o1"),
+                                  env={}, owner="f96201d9")
+            self.assertEqual(env["verdict"], "blocked")
+            self.assertEqual(env["owner"], "f96201d9")
+            env = rs.run_parallel(task_id="par-x", mode="bogus", parallel=2,
+                                  workspace=d, out_dir=os.path.join(d, "o2"),
+                                  env={})
+            self.assertEqual(env["verdict"], "blocked")
+
+    def test_s4_cli_main_smoke(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc = rs.main(["--task-id", "cli-smoke", "--mode", "smoke",
+                          "--owner", "f96201d9", "--base-sha", "2c6cd4fa",
+                          "--then-hash", "950e2f7a",
+                          "--out-dir", os.path.join(d, "out")])
+            self.assertEqual(rc, 0)
+            with open(os.path.join(d, "out", "envelope.json")) as f:
+                self.assertEqual(json.load(f)["row_id"], "cli-smoke")
