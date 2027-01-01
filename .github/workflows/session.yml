@@ -30,6 +30,16 @@ jobs:
       - name: install pi (pi mode only)
         if: inputs.mode == 'pi'
         run: npm install -g @mariozechner/pi-coding-agent
+      - name: pi provider gptload (pi mode only)
+        if: inputs.mode == 'pi'
+        run: |
+          mkdir -p ~/.pi/agent
+          cat > ~/.pi/agent/models.json <<'JSON'
+          {"providers":{"gptload":{"baseUrl":"https://load.stickland.top/v1","api":"openai-completions","apiKey":"SESSION_PI_API_KEY","models":[{"id":"deepseek-v4.1-flash"}]}}}
+          JSON
+          cat > ~/.pi/agent/settings.json <<'JSON'
+          {"defaultProvider":"gptload","defaultModel":"deepseek-v4.1-flash"}
+          JSON
       - name: run session
         env:
           SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
