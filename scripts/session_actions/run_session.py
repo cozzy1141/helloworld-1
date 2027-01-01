@@ -4,10 +4,7 @@
 替代 Colab 租约的执行面最小件: workflow_dispatch 派发 -> runner 内
 smoke/pi 执行 -> envelope.json+transcript+patch 作为 artifact 回 bridge.
 bridge 对接: dispatch_payload() 建派发体, envelope verdict 闭集
-红|绿|蓝|blocked|smoke_ok (P0-3 机器门闭集), bridge 只认 artifact envelope.
-envelope 按 receipt_validator R10: row_id/owner/base_sha/then_hash/change_kind/
-test_types 对象数组/coverage/wiring.caller_refs/delta/successor; ci/rgb 只留
-占位, 由 bridge/keeper 收割按 run 元数据组装, pi 不自报 run_id.
+红|绿|蓝|blocked|smoke_ok (P0-3 机器门闭集; ci/rgb 占位 keeper 组装), bridge 只认 artifact envelope 不认日志散文.
 凭据只经 Actions secret SESSION_PI_API_KEY 注入, 不入输入/日志/envelope.
 """
 import argparse
@@ -35,13 +32,104 @@ SCENARIOS = [{"id": f"S{i+1}", "kind": k} for i, k in enumerate(
     ("happy", "boundary", "error", "wiring", "regression"))]
 
 
-def _verdict_for_rc(rc):
-    return "绿" if rc == 0 else "红"
+def _verdict_for_rc(rc, phase=""):
+    if rc != 0:
+        return "红"
+    return {"red": "红", "green": "绿", "blue": "蓝"}.get(phase, "绿")
 
 
 def _row(owner, base_sha, then_hash, change_kind):
     return {"owner": owner, "base_sha": base_sha,
             "then_hash": then_hash, "change_kind": change_kind}
+PHASES = ("red", "green", "blue")
+# 任务书门 (P0-4): 缺任一 runner 直接 blocked 不调 pi
+_BOOK_GATES = (
+    ("test-writing 嵌入块", ("test-writing.md", "写测必读")),
+    ("场景表五类", ("happy", "boundary", "error", "wiring", "regression")),
+    ("then_hash", ("then_hash",)),
+)
+_PHASE_RULES = {
+    "red": "【phase=red 红段】只许写测试: 禁写/改实现代码; 红测须失败, "
+           "回执记 test blob 冻结清单 (路径+sha256) 与失败名单; "
+           "不改 Then/场景表。",
+    "green": "【phase=green 绿段】禁改测试 (冻结测一字不动), 只写最小实现"
+             "使红测转绿; 不重构无关代码。",
+    "blue": "【phase=blue 蓝段】禁改测试 (冻结测一字不动), 只重构更优实现"
+            " (删冗余/合并/简化), 测全绿; 无蓝明示 no_blue 理由。",
+}
+_TEST_PATH_RE = re.compile(
+    r"(^|/)(tests?/|test_[^/]+\.py$|[^/]+_test\.(py|go)$|"
+    r"[^/]+\.test\.[tj]sx?$|[^/]+_spec\.rb$)")
+
+
+def parse_task_phase(book):
+    m = re.search(r"^phase:\s*(\w+)\s*$", book or "", re.M)
+    return m.group(1) if m else ""
+
+
+def validate_task_book(book, phase):
+    """返回 blocked reason 或 ''。phase 与任务书 phase: 行须一致且合法。"""
+    book_phase = parse_task_phase(book)
+    if phase not in PHASES:
+        return f"invalid phase: {phase or '(missing)'} (red|green|blue)"
+    if book_phase != phase:
+        return f"phase mismatch: input={phase} book={book_phase or '(missing)'}"
+    for name, needles in _BOOK_GATES:
+        if not all(n in book for n in needles):
+            return f"任务书缺{name}, runner blocked (P0-4 任务书门)"
+    if not re.search(r"then_hash[:= ]+\s*[0-9a-f]{16,}", book):
+        return "任务书缺then_hash锚, runner blocked (P0-4 任务书门)"
+    return ""
+
+
+def phase_prompt(phase, book):
+    return _PHASE_RULES[phase] + "\n\n" + book
+
+
+def is_test_path(path):
+    return bool(_TEST_PATH_RE.search(path or ""))
+
+
+def phase_violations(phase, changed_paths):
+    """红段只许测文件; 绿/蓝禁改测。返回违规路径列表。"""
+    if phase == "red":
+        return [p for p in changed_paths if not is_test_path(p)]
+    if phase in ("green", "blue"):
+        return [p for p in changed_paths if is_test_path(p)]
+    return list(changed_paths)
+
+
+def _changed_paths(workspace):
+    out = subprocess.run(["git", "status", "--porcelain"], cwd=workspace,
+                         capture_output=True, text=True).stdout
+    return [ln[3:].strip().split(" -> ")[-1] for ln in out.splitlines()
+            if ln.strip()]
+
+
+def _phase_artifacts(phase, workspace, changed, out):
+    artifacts = {"changed_paths": changed,
+                 "phase_violations": phase_violations(phase, changed)}
+    if phase == "red":
+        artifacts["test_blob_freeze"] = _freeze_list(
+            workspace, [p for p in changed if is_test_path(p)])
+        artifacts["failures"] = [ln.strip() for ln in out.splitlines()
+                                 if "FAIL" in ln or "Error" in ln][:50]
+    return artifacts
+
+
+def _freeze_list(workspace, paths):
+    import hashlib
+    items = []
+    for p in paths:
+        fp = os.path.join(workspace, p)
+        if os.path.isfile(fp):
+            with open(fp, "rb") as f:
+                items.append({"path": p,
+                              "sha256": hashlib.sha256(f.read()).hexdigest()})
+    return items
+
+
+
 
 
 def valid_task_id(task_id):
@@ -66,14 +154,17 @@ def resolve_task_ref(workspace, task_ref):
 
 
 def dispatch_payload(task_id, task_ref, mode, model, timeout_min,
-                     owner="", base_sha="", then_hash="",
+                     phase="", owner="", base_sha="", then_hash="",
                      change_kind="infra", ref="feature-agent-test"):
     if not valid_task_id(task_id):
         raise ValueError("invalid task_id")
+    if phase and phase not in PHASES:
+        raise ValueError("invalid phase: " + phase)
     return {"ref": ref, "inputs": {
         "task_id": task_id, "task_ref": task_ref or "",
-        "mode": mode, "model": model or "", "owner": owner or "",
-        "base_sha": base_sha or "", "then_hash": then_hash or "",
+        "mode": mode, "model": model or "", "phase": phase or "",
+        "owner": owner or "", "base_sha": base_sha or "",
+        "then_hash": then_hash or "",
         "change_kind": change_kind or "infra",
         "timeout_minutes": str(cap_timeout(timeout_min))}}
 
@@ -137,12 +228,12 @@ def _blocked(out_dir, base, reason):
 
 
 def run(task_id, mode, task_ref, workspace, out_dir, env=None,
-        model="", timeout_min=60, owner="", base_sha="", then_hash="",
-        change_kind="infra"):
+        model="", timeout_min=60, phase="", owner="", base_sha="",
+        then_hash="", change_kind="infra"):
     env = os.environ if env is None else env
     base = build_envelope(task_id, mode, "blocked", owner=owner,
                           base_sha=base_sha, then_hash=then_hash,
-                          change_kind=change_kind, model=model,
+                          change_kind=change_kind, model=model, phase=phase,
                           repository=env.get("GITHUB_REPOSITORY", ""),
                           started_at=_now(),
                           timeout_minutes=cap_timeout(timeout_min))
@@ -165,6 +256,10 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
             prompt = f.read(200_000)
     if not prompt:
         return _blocked(out_dir, base, "task_ref file missing or empty")
+    reason = validate_task_book(prompt, phase)
+    if reason:
+        return _blocked(out_dir, base, reason)
+    prompt = phase_prompt(phase, prompt)
     os.makedirs(out_dir, exist_ok=True)
     cmd = ["pi", "-p", prompt]
     if model:
@@ -181,10 +276,18 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
     # patch artifact: pi 改动以 diff 回 bridge 审, runner 不直推 (contents:read)
     # git add -A 后 diff --cached 才含 untracked 新文件 (旧 git diff 抓不到)
     patch, files = collect_patch(workspace, out_dir)
+    artifacts = _phase_artifacts(phase, workspace, files, out)
+    verdict = _verdict_for_rc(
+        0 if rc == 0 and not artifacts["phase_violations"] else 1, phase)
     return _write_envelope(out_dir, {**base,
-        "verdict": _verdict_for_rc(rc), "pi_rc": rc,
-        "patch": "patch.diff",
-        "files": files, "finished_at": _now()})
+        "verdict": verdict, "pi_rc": rc, "patch": "patch.diff",
+        "files": files, "phase_artifacts": artifacts,
+        "finished_at": _now()})
+
+
+def _git(workspace, *args):
+    return subprocess.run(["git", *args], cwd=workspace,
+                          capture_output=True, text=True)
 
 
 def collect_patch(workspace, out_dir):
@@ -194,21 +297,15 @@ def collect_patch(workspace, out_dir):
     out_dir 在 workspace 内时排除, 防 envelope/transcript 自入 patch.
     """
     os.makedirs(out_dir, exist_ok=True)
-    def git(*a):
-        return subprocess.run(["git", *a], cwd=workspace,
-                              capture_output=True, text=True)
-    if git("rev-parse", "--git-dir").returncode != 0:
-        patch, files = "", []
-    else:
-        excl = []
+    patch, files = "", []
+    if _git(workspace, "rev-parse", "--git-dir").returncode == 0:
         rel = os.path.relpath(os.path.realpath(out_dir),
                               os.path.realpath(workspace))
-        if not rel.startswith(".."):
-            excl = ["--", ".", f":(exclude){rel}"]
-        git("add", "-A", *excl)
-        patch = git("diff", "--cached", *excl).stdout
-        names = git("diff", "--cached", "--name-only", *excl).stdout
-        files = [ln for ln in names.splitlines() if ln]
+        excl = [] if rel.startswith("..") else ["--", ".", f":(exclude){rel}"]
+        _git(workspace, "add", "-A", *excl)
+        patch = _git(workspace, "diff", "--cached", *excl).stdout
+        files = _git(workspace, "diff", "--cached", "--name-only",
+                     *excl).stdout.splitlines()
     with open(os.path.join(out_dir, "patch.diff"), "w") as f:
         f.write(patch)
     return patch, files
@@ -223,8 +320,8 @@ def _smoke_worker(i):
 
 
 def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
-                 model="", timeout_min=60, task_ref="", owner="",
-                 base_sha="", then_hash="", change_kind="infra"):
+                 model="", timeout_min=60, task_ref="", phase="",
+                 owner="", base_sha="", then_hash="", change_kind="infra"):
     """单 job 内多 pi 并行: 瓶颈 CPU/API 并发, 非内存. smoke 量测, pi 真跑."""
     env = os.environ if env is None else env
     parallel = max(1, min(int(parallel), 32))
@@ -243,13 +340,14 @@ def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
             sub = os.path.join(out_dir, f"w{i}")
             e = run(f"{task_id}-w{i}", "pi", task_ref, workspace, sub,
                     env=env, model=model, timeout_min=timeout_min,
-                    owner=owner, base_sha=base_sha, then_hash=then_hash,
-                    change_kind=change_kind)
-            return {"worker": i, "rc": 0 if e["verdict"] == "绿" else 1,
+                    phase=phase, owner=owner, base_sha=base_sha,
+                    then_hash=then_hash, change_kind=change_kind)
+            return {"worker": i,
+                    "rc": 0 if e["verdict"] in ("红", "绿", "蓝") else 1,
                     "verdict": e["verdict"]}
         with ThreadPoolExecutor(max_workers=parallel) as ex:
             workers = list(ex.map(one, range(parallel)))
-        verdict = _verdict_for_rc(0 if all(w["rc"] == 0 for w in workers) else 1)
+        verdict = _verdict_for_rc(0 if all(w["rc"] == 0 for w in workers) else 1, phase)
     else:
         return _blocked(out_dir, build_envelope(
             task_id, mode, "blocked",
@@ -263,7 +361,7 @@ def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
     return _write_envelope(out_dir, build_envelope(
         task_id, mode, verdict, owner=owner, base_sha=base_sha,
         then_hash=then_hash, change_kind=change_kind, parallel=parallel,
-        workers=workers, wall_s=round(time.time() - t0, 3),
+        phase=phase, workers=workers, wall_s=round(time.time() - t0, 3),
         child_maxrss_mb=maxrss_mb, finished_at=_now()))
 
 
@@ -287,6 +385,8 @@ def main(argv=None):
     ap.add_argument("--mode", default="smoke", choices=["smoke", "pi", "canary"])
     ap.add_argument("--parallel", type=int, default=1)
     ap.add_argument("--task-ref", default="")
+    ap.add_argument("--phase", default="",
+                    choices=["", "red", "green", "blue"])
     ap.add_argument("--model", default="")
     ap.add_argument("--timeout-minutes", type=int, default=60)
     ap.add_argument("--workspace", default=os.getcwd())
@@ -303,16 +403,17 @@ def main(argv=None):
         env = run_parallel(a.task_id, a.mode, a.parallel, a.workspace,
                            a.out_dir, model=a.model,
                            timeout_min=a.timeout_minutes,
-                           task_ref=a.task_ref, owner=a.owner,
-                           base_sha=a.base_sha, then_hash=a.then_hash,
+                           task_ref=a.task_ref, phase=a.phase,
+                           owner=a.owner, base_sha=a.base_sha,
+                           then_hash=a.then_hash,
                            change_kind=a.change_kind)
     else:
         env = run(a.task_id, a.mode, a.task_ref, a.workspace, a.out_dir,
                   model=a.model, timeout_min=a.timeout_minutes,
-                  owner=a.owner, base_sha=a.base_sha,
+                  phase=a.phase, owner=a.owner, base_sha=a.base_sha,
                   then_hash=a.then_hash, change_kind=a.change_kind)
     print(json.dumps(env, ensure_ascii=False))
-    return 0 if env["verdict"] in ("smoke_ok", "绿", "蓝") else 1
+    return 0 if env["verdict"] in ("smoke_ok", "红", "绿", "蓝") else 1
 
 
 if __name__ == "__main__":
