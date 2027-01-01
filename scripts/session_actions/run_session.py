@@ -71,6 +71,8 @@ def is_test_path(path):
 
 def phase_violations(phase, changed_paths):
     """红段只许测文件; 绿/蓝禁改测。返回违规路径列表。"""
+    changed_paths = [p for p in changed_paths
+                     if "__pycache__" not in p and not p.endswith(".pyc")]
     if phase == "red":
         return [p for p in changed_paths if not is_test_path(p)]
     if phase in ("green", "blue"):
