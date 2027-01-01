@@ -40,6 +40,14 @@ jobs:
           cat > ~/.pi/agent/settings.json <<'JSON'
           {"defaultProvider":"gptload","defaultModel":"deepseek-v4.1-flash"}
           JSON
+      - name: debug gptload auth (status only)
+        if: ${{ inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi' }}
+        env:
+          SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
+        run: |
+          code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $SESSION_PI_API_KEY" -H 'x-opencode-session: helloworld-actions' -A 'Mozilla/5.0' https://load.stickland.top/v1/models)
+          echo "models_status=$code key_len=${#SESSION_PI_API_KEY}"
+          pi --list-models 2>&1 | head -20 || true
       - name: run session
         env:
           SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
