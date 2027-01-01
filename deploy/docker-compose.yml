@@ -1,0 +1,29 @@
+services:
+  broker:
+    image: helloworld/broker:latest
+    volumes:
+      - broker-run:/run/broker
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/broker/admin.sock"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+
+  cred-lease:
+    image: helloworld/cred-lease:latest
+    volumes:
+      - broker-run:/run/broker
+    depends_on:
+      broker:
+        condition: service_healthy
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        python3 scripts/session_actions/deploy_readiness.py
+        --sock /run/broker/admin.sock --timeout 30 --check-only
+        && exec cred-lease
+
+volumes:
+  broker-run:
