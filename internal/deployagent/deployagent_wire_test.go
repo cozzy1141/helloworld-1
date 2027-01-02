@@ -337,3 +337,160 @@ func TestWireDashEnvFilesAndRedact(t *testing.T) {
 		t.Fatalf("redactArgs=%q", redacted)
 	}
 }
+
+// mutation 补强: 精确 argv/字段断言杀条件变异体。
+func TestWireParseInspectCopyExact(t *testing.T) {
+	copied, err := parseInspectCopy(wireInspectJSON,
+		map[string]bool{"DASH_PASSWORD": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantArgs := []string{
+		"-e", "BRIDGE_X=1", "-e", "PATH=/usr/bin",
+		"-v", "/host/data:/data:rw", "-v", "/host/cfg:/cfg:ro",
+		"-p", "127.0.0.1:8767:8767/tcp",
+		"--network", "bridge-net", "--user", "1000:1000",
+		"--cap-add", "NET_ADMIN",
+		"--add-host", "host.docker.internal:host-gateway",
+		"--dns", "1.1.1.1",
+		"--health-cmd", "curl -f http://127.0.0.1:8767/healthz",
+		"--health-interval", "30s", "--health-timeout", "5s",
+		"--health-start-period", "10s", "--health-retries", "3",
+		"--entrypoint", "/entry",
+	}
+	if strings.Join(copied.Args, "|") != strings.Join(wantArgs, "|") {
+		t.Fatalf("args=%q\nwant=%q", copied.Args, wantArgs)
+	}
+	if strings.Join(copied.Command, " ") != "--flag serve --port 8767" {
+		t.Fatalf("command=%q", copied.Command)
+	}
+	if copied.Restart != "unless-stopped" {
+		t.Fatalf("restart=%q", copied.Restart)
+	}
+}
+
+func TestWireParseInspectCopyExactBranches(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, wantArgs, wantRestart string
+	}{
+		{"empty", `{}`, "", ""},
+		{"bridge-net-skip", `{"HostConfig":{"NetworkMode":"bridge"}}`, "", ""},
+		{"default-net-skip", `{"HostConfig":{"NetworkMode":"default"}}`, "", ""},
+		{"none-net", `{"HostConfig":{"NetworkMode":"none"}}`, "--network|none", ""},
+		{"restart-no", `{"HostConfig":{"RestartPolicy":{"Name":"no"}}}`, "", "no"},
+		{"restart-always", `{"HostConfig":{"RestartPolicy":{"Name":"always"}}}`, "", "always"},
+		{"health-none", `{"Config":{"Healthcheck":{"Test":["NONE"]}}}`, "--no-healthcheck", ""},
+		{"health-empty-test", `{"Config":{"Healthcheck":{"Test":[]}}}`, "", ""},
+		{"health-unknown", `{"Config":{"Healthcheck":{"Test":["FOO","x"]}}}`, "", ""},
+		{"health-zero-durations", `{"Config":{"Healthcheck":{"Test":["CMD","true"]}}}`,
+			"--health-cmd|true", ""},
+		{"user-only", `{"Config":{"User":"root"}}`, "--user|root", ""},
+		{"env-no-value", `{"Config":{"Env":["JUSTKEY"]}}`, "-e|JUSTKEY", ""},
+	} {
+		copied, err := parseInspectCopy(tc.in, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := strings.Join(copied.Args, "|"); got != tc.wantArgs {
+			t.Fatalf("%s args=%q want %q", tc.name, got, tc.wantArgs)
+		}
+		if copied.Restart != tc.wantRestart {
+			t.Fatalf("%s restart=%q want %q", tc.name, copied.Restart, tc.wantRestart)
+		}
+	}
+}
+
+func TestWireEnvFileKeysExact(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "a.env")
+	f2 := filepath.Join(dir, "b.env")
+	if err := os.WriteFile(f1, []byte("# comment\n\nKEY1=v1\n KEY2 = v2\nNOEQUALS\n=orphan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f2, []byte("KEY3=v3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keys := envFileKeys([]string{f1, f2, filepath.Join(dir, "missing.env")})
+	if len(keys) != 3 || !keys["KEY1"] || !keys["KEY2"] || !keys["KEY3"] {
+		t.Fatalf("keys=%v", keys)
+	}
+	if keys["NOEQUALS"] || keys[""] || keys["# comment"] {
+		t.Fatalf("keys leaked non-assignments: %v", keys)
+	}
+}
+
+type wireFailRunner struct{ failOn string }
+
+func (f *wireFailRunner) Run(_ context.Context, name string, args ...string) (string, error) {
+	if strings.Contains(name+" "+strings.Join(args, " "), f.failOn) {
+		return "", fmt.Errorf("injected %s", f.failOn)
+	}
+	return "ok", nil
+}
+
+func TestWireResolveAndInspectCopyErrors(t *testing.T) {
+	tk := ticket("dash")
+	tk.Image = "ghcr.io/cozzy1141/helloworld-bridge-control:v1"
+	for _, failOn := range []string{"docker pull", "docker image inspect"} {
+		a := &Agent{Runner: &wireFailRunner{failOn: failOn}}
+		if _, err := a.resolveTagDigest(context.Background(), tk); err == nil {
+			t.Fatalf("resolve must fail on %s", failOn)
+		}
+	}
+	r := &wireRunner{exists: map[string]bool{},
+		repoDigests: `["ghcr.io/cozzy1141/helloworld-bridge-control@sha256:bad",` +
+			`"ghcr.io/cozzy1141/helloworld-bridge-control@` + digestNew + `"]`}
+	a := &Agent{Runner: r}
+	got, err := a.resolveTagDigest(context.Background(), tk)
+	if err != nil || got != digestNew {
+		t.Fatalf("resolve second valid=%q err=%v", got, err)
+	}
+	if copied := a.inspectCopy(context.Background(), "bridge-dash", nil); copied != nil {
+		t.Fatalf("inspect error must fall back nil, got %+v", copied)
+	}
+	r2 := &wireRunner{exists: map[string]bool{"bridge-dash": true}, inspectJSON: "ok"}
+	a2 := &Agent{Runner: r2}
+	if copied := a2.inspectCopy(context.Background(), "bridge-dash", nil); copied != nil {
+		t.Fatalf("unparseable inspect must fall back nil, got %+v", copied)
+	}
+	r3 := &wireRunner{exists: map[string]bool{"bridge-dash": true}, inspectJSON: wireInspectJSON}
+	a3 := &Agent{Runner: r3}
+	if copied := a3.inspectCopy(context.Background(), "bridge-dash", nil); copied == nil {
+		t.Fatal("valid inspect must copy")
+	}
+}
+
+func TestWireDockerRunArgsExact(t *testing.T) {
+	tk := ticket("dash")
+	copied := &copiedRun{Args: []string{"-v", "/h:/c"},
+		Command: []string{"serve"}, Restart: "always"}
+	got := dockerRunArgs(tk, "dash", ComponentSpec{Container: "bridge-dash"},
+		"img@"+digestNew, copied)
+	want := []string{"run", "-d", "--name", "bridge-dash", "--restart", "always",
+		"--env-file", "/home/collin/.config/bridge/dash.env",
+		"--env-file", "/home/collin/.config/bridge/account-node.env",
+		"-v", "/h:/c", "img@" + digestNew, "serve"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("dash copied args=%q want %q", got, want)
+	}
+	got = dockerRunArgs(tk, "relay",
+		ComponentSpec{Container: "bridge-relay", RunArgs: []string{"-p", "1:1"},
+			Command: []string{"relay-cmd"}}, "img@"+digestNew, nil)
+	want = []string{"run", "-d", "--name", "bridge-relay", "--restart",
+		"unless-stopped", "-p", "1:1", "img@" + digestNew, "relay-cmd"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("relay args=%q want %q", got, want)
+	}
+	if !isDashComponent("dash", ComponentSpec{Container: "x"}) ||
+		!isDashComponent("relay", ComponentSpec{Container: "my-dash-1"}) ||
+		isDashComponent("relay", ComponentSpec{Container: "bridge-relay"}) {
+		t.Fatal("isDashComponent table mismatch")
+	}
+	if got := redactArgs([]string{"-e"}); got != "-e" {
+		t.Fatalf("redact trailing -e=%q", got)
+	}
+	if got := redactArgs([]string{"--env", "K=v", "-e", "PLAIN", "x"}); got !=
+		"--env K=*** -e PLAIN x" {
+		t.Fatalf("redact exact=%q", got)
+	}
+}

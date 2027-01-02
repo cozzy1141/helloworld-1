@@ -134,3 +134,75 @@ func TestDeployBadgePathVariants(t *testing.T) {
 		t.Fatalf("missing dir badge=%+v", badge)
 	}
 }
+
+// mutation 补强: 精确字段/路径断言。
+func TestDeployBadgeExactFields(t *testing.T) {
+	dir := t.TempDir()
+	digest := "sha256:" + strings.Repeat("d", 64)
+	state := `{"components":{"relay":{"digest":"sha256:` + strings.Repeat("e", 64) +
+		`"},"dash":{"digest":"` + digest + `"}},` +
+		`"updated_at":"2027-01-02T10:00:00Z","last_event":"pipeline_deploy_ok"}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(state), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badge := readDeployBadge(filepath.Join(dir, "state.json"))
+	if !badge.Present || badge.Digest != digest ||
+		badge.DigestShort != "sha256:dddddddddddd" ||
+		badge.Event != "pipeline_deploy_ok" ||
+		badge.UpdatedAt != "2027-01-02T10:00:00Z" || badge.Status != "" ||
+		badge.Text != "deploy-badge · sha256:dddddddddddd" {
+		t.Fatalf("state-only badge=%+v", badge)
+	}
+	// 无 dash 组件时取排序首个; 短 digest 不截断。
+	state2 := `{"components":{"bbb":{"digest":"sha256:bbb"},"aaa":{"digest":"sha256:aaa"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(state2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badge = readDeployBadge(filepath.Join(dir, "state.json"))
+	if badge.Digest != "sha256:aaa" || badge.DigestShort != "sha256:aaa" {
+		t.Fatalf("first-component badge=%+v", badge)
+	}
+	for _, tc := range []struct{ in, state, receipts string }{
+		{"", defaultDeployStateFile,
+			"/home/collin/.local/state/bridge/deploy-agent/receipts/receipts.jsonl"},
+		{"/x/state.json", "/x/state.json", "/x/receipts/receipts.jsonl"},
+		{"/x/receipts/receipts.jsonl", "/x/state.json", "/x/receipts/receipts.jsonl"},
+		{"/x", "/x/state.json", "/x/receipts/receipts.jsonl"},
+	} {
+		st, rc := deployBadgePaths(tc.in)
+		if st != tc.state || rc != tc.receipts {
+			t.Fatalf("paths(%q)=%q,%q want %q,%q", tc.in, st, rc, tc.state, tc.receipts)
+		}
+	}
+}
+
+func TestDeployBadgeReceiptTailExact(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "receipts.jsonl")
+	content := "\n{corrupt\n" +
+		`{"status":"deployed","digest":"sha256:old"}` + "\n\n" +
+		`{"status":"rolled_back","event":"pipeline_rollback","ts":"2027-01-02T11:00:00Z"}` + "\n" +
+		`{"nostatus":true}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rc, ok := lastReceiptLine(path)
+	if !ok || rc.Status != "rolled_back" || rc.Event != "pipeline_rollback" ||
+		rc.TS != "2027-01-02T11:00:00Z" {
+		t.Fatalf("last receipt=%+v ok=%v", rc, ok)
+	}
+	if _, ok := lastReceiptLine(filepath.Join(dir, "missing.jsonl")); ok {
+		t.Fatal("missing receipts must be not-ok")
+	}
+	t.Setenv("BRIDGE_DEPLOY_STATE_FILE", filepath.Join(dir, "missing", "state.json"))
+	if badge := deployBadgeForConfig(""); badge.Present ||
+		badge.Text != "deploy-badge 暂无部署记录" {
+		t.Fatalf("env-config badge=%+v", badge)
+	}
+	if got := deployCanaryText(map[string]bool{}); got != "" {
+		t.Fatalf("empty canary=%q", got)
+	}
+	if got := deployCanaryText(map[string]bool{"dash": true}); got != "dash=ok" {
+		t.Fatalf("partial canary=%q", got)
+	}
+}
