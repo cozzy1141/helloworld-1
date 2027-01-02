@@ -167,7 +167,7 @@ func TestFix2RemovedSourceHelpersMutation(t *testing.T) {
 func TestFix2ReconcileSummaryMutation(t *testing.T) {
 	now := int64(1_800_000_000)
 	reg := &SessionRegistry{Known: true, Live: 0, LiveByPool: map[string]int64{OverviewPoolColab: 0}, UpdatedAt: now}
-	relay := &RelayState{Observed: true, Reported: true, Updated: now, Stale: true, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
+	relay := &RelayState{Observed: true, Reported: true, Updated: now, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
 	disabled := &CodegConnections{Status: string(SourceModeDisabled), Detail: "停用·未接线"}
 	rc := buildSessionReconciliation(reg, "", relay, disabled, now)
 	if rc == nil || !rc.OK || rc.Mismatch || rc.Degraded {
