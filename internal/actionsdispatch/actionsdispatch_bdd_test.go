@@ -149,3 +149,23 @@ func TestBDDGateBlockedVerdictPassesThrough(t *testing.T) {
 		t.Fatalf("blocked must pass through: %+v", res)
 	}
 }
+
+func TestBDDGateMissingAuthorOrExecutorUnverified(t *testing.T) {
+	// envelope 与任务书都缺 author/executor 时不得 done (盲写三分离)
+	book := "---\ntask_id: row-1\nscenario_ref: scenarios/row-1.scenarios.json\n---\ndo it\n"
+	res := dispatchBDD(t, book,
+		bddEnvJSON(t, map[string]any{"author": nil, "executor": nil}))
+	if res.Verdict != "unverified" || !strings.Contains(res.Detail, "bdd gate") {
+		t.Fatalf("missing author/executor must unverified: %+v", res)
+	}
+	res = dispatchBDD(t, book,
+		bddEnvJSON(t, map[string]any{"executor": nil}))
+	if res.Verdict != "unverified" {
+		t.Fatalf("missing executor must unverified: %+v", res)
+	}
+	res = dispatchBDD(t, book,
+		bddEnvJSON(t, map[string]any{"author": nil}))
+	if res.Verdict != "unverified" {
+		t.Fatalf("missing author must unverified: %+v", res)
+	}
+}

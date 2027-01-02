@@ -446,12 +446,13 @@ func (d *Dispatcher) attempt(ctx context.Context, acct Account, dispatchID, task
 		return res, nil // timeout/unknown is unverified, never fake done/failed switch
 	}
 	res.RunID, res.RunURL = run.ID, run.HTMLURL
-	verdict, err := d.collectEnvelope(ctx, token, acct, run.ID, taskID)
+	verdict, detail, err := d.collectEnvelopeDetail(ctx, token, acct, run.ID, taskID, taskBook)
 	if err != nil {
 		res.Verdict = "unverified"
 		res.Detail = err.Error()
 	} else {
 		res.Verdict = verdict
+		res.Detail = detail
 	}
 	d.Store.mutate(acct.ID, func(a *Account) {
 		id, v, u := run.ID, res.Verdict, run.HTMLURL
@@ -576,6 +577,17 @@ func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, he
 }
 
 func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Account, runID int64, taskID string) (string, error) {
+	verdict, _, err := d.collectEnvelopeDetail(ctx, token, acct, runID, taskID, "")
+	return verdict, err
+}
+
+// collectEnvelopeDetail additionally applies the BDD gate using the task
+// book: a task book carrying scenario_ref may only land done when the
+// envelope proves scenario_count>0, trace_coverage>=100, then_hash set
+// and author!=executor; otherwise done is downgraded to unverified with
+// a "bdd gate" detail. Legacy task books without scenario_ref are not
+// gated (keeps the S9 dispatch path working).
+func (d *Dispatcher) collectEnvelopeDetail(ctx context.Context, token string, acct Account, runID int64, taskID, taskBook string) (string, string, error) {
 	var out struct {
 		Artifacts []struct {
 			ID                 int64  `json:"id"`
@@ -585,42 +597,109 @@ func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Acc
 	}
 	path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/artifacts", acct.Owner, acct.Repo, runID)
 	if err := d.gh(ctx, token, http.MethodGet, path, nil, &out); err != nil {
-		return "", err
+		return "", "", err
 	}
 	for _, art := range out.Artifacts {
 		if !strings.Contains(art.Name, "envelope") && !strings.Contains(art.Name, "session") {
 			continue
 		}
-		verdict, err := d.downloadEnvelope(ctx, token, art.ArchiveDownloadURL, taskID)
+		verdict, detail, err := d.downloadEnvelopeDetail(ctx, token, art.ArchiveDownloadURL, taskID, taskBook)
 		if err == nil {
-			return verdict, nil
+			return verdict, detail, nil
 		}
-		return "", err
+		return "", "", err
 	}
-	return "", fmt.Errorf("actionsdispatch: envelope artifact missing")
+	return "", "", fmt.Errorf("actionsdispatch: envelope artifact missing")
+}
+
+// envelopeBDD is the BDD slice of a session envelope (actions-bdd-machine).
+type envelopeBDD struct {
+	TaskID         string  `json:"task_id"`
+	Verdict        string  `json:"verdict"`
+	ScenarioRef    string  `json:"scenario_ref"`
+	ScenarioCount  int     `json:"scenario_count"`
+	TraceCoverage  float64 `json:"trace_coverage"`
+	ThenHash       string  `json:"then_hash"`
+	Author         string  `json:"author"`
+	Executor       string  `json:"executor"`
+}
+
+var taskBookField = map[string]*regexp.Regexp{
+	"scenario_ref":    regexp.MustCompile(`(?m)^scenario_ref:\s*(\S+)\s*$`),
+	"scenario_author": regexp.MustCompile(`(?m)^scenario_author:\s*(\S+)\s*$`),
+	"executor":        regexp.MustCompile(`(?m)^executor:\s*(\S+)\s*$`),
+}
+
+func taskBookValue(taskBook, key string) string {
+	m := taskBookField[key].FindStringSubmatch(taskBook)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// bddGateVerdict downgrades an unproven done to unverified. It returns
+// the verdict and a detail (empty when the gate passes or does not apply).
+func bddGateVerdict(taskBook string, env envelopeBDD) (string, string) {
+	if env.Verdict != "done" {
+		return env.Verdict, ""
+	}
+	if taskBookValue(taskBook, "scenario_ref") == "" && env.ScenarioRef == "" {
+		return env.Verdict, "" // legacy: no scenario_ref, not gated
+	}
+	author := env.Author
+	if author == "" {
+		author = taskBookValue(taskBook, "scenario_author")
+	}
+	executor := env.Executor
+	if executor == "" {
+		executor = taskBookValue(taskBook, "executor")
+	}
+	var reasons []string
+	if env.ScenarioCount <= 0 {
+		reasons = append(reasons, fmt.Sprintf("scenario_count=%d", env.ScenarioCount))
+	}
+	if env.TraceCoverage < 100 {
+		reasons = append(reasons, fmt.Sprintf("trace_coverage=%v<100", env.TraceCoverage))
+	}
+	if env.ThenHash == "" {
+		reasons = append(reasons, "then_hash missing")
+	}
+	if author == "" || executor == "" || author == executor {
+		reasons = append(reasons, fmt.Sprintf("author=%q executor=%q must differ", author, executor))
+	}
+	if len(reasons) == 0 {
+		return env.Verdict, ""
+	}
+	return "unverified", "bdd gate: " + strings.Join(reasons, "; ")
 }
 
 func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID string) (string, error) {
+	verdict, _, err := d.downloadEnvelopeDetail(ctx, token, dlURL, taskID, "")
+	return verdict, err
+}
+
+func (d *Dispatcher) downloadEnvelopeDetail(ctx context.Context, token, dlURL, taskID, taskBook string) (string, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := d.client().Do(req)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", &ghError{Status: resp.StatusCode, Op: "artifact download"}
+		return "", "", &ghError{Status: resp.StatusCode, Op: "artifact download"}
 	}
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
-		return "", fmt.Errorf("actionsdispatch: artifact not a zip")
+		return "", "", fmt.Errorf("actionsdispatch: artifact not a zip")
 	}
 	for _, f := range zr.File {
 		if !strings.HasSuffix(f.Name, "envelope.json") {
@@ -628,31 +707,29 @@ func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID 
 		}
 		rc, err := f.Open()
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
 		data, err := io.ReadAll(io.LimitReader(rc, 4<<20))
 		_ = rc.Close()
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		var env struct {
-			TaskID  string `json:"task_id"`
-			Verdict string `json:"verdict"`
-		}
+		var env envelopeBDD
 		if err := json.Unmarshal(data, &env); err != nil {
-			return "", fmt.Errorf("actionsdispatch: envelope malformed")
+			return "", "", fmt.Errorf("actionsdispatch: envelope malformed")
 		}
 		if env.TaskID != "" && env.TaskID != taskID {
-			return "", fmt.Errorf("actionsdispatch: envelope task_id mismatch")
+			return "", "", fmt.Errorf("actionsdispatch: envelope task_id mismatch")
 		}
 		switch env.Verdict {
 		case "done", "blocked", "unverified":
-			return env.Verdict, nil
+			verdict, detail := bddGateVerdict(taskBook, env)
+			return verdict, detail, nil
 		default:
-			return "", fmt.Errorf("actionsdispatch: envelope verdict %q unknown", env.Verdict)
+			return "", "", fmt.Errorf("actionsdispatch: envelope verdict %q unknown", env.Verdict)
 		}
 	}
-	return "", fmt.Errorf("actionsdispatch: envelope.json missing in artifact")
+	return "", "", fmt.Errorf("actionsdispatch: envelope.json missing in artifact")
 }
 
 // NewDispatchID mints a dispatch id anchored to the task id.

@@ -231,3 +231,10 @@ jobs:
           name: ci-envelope-${{ github.sha }}
           path: ci-envelope.json
           if-no-files-found: warn
+      - name: upload trace-matrix
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trace-matrix-${{ github.sha }}
+          path: trace-matrix.json
+          if-no-files-found: ignore
