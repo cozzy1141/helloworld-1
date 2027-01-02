@@ -42,3 +42,5 @@ scripts/session_actions/deploy_drift/deploy_drift.py 实现六函数使测绿:
   evidence 含 components=dash:ok,... 与 snapshot_age_s=<数值|UNKNOWN> 与 supply=True/False。
 写完运行 python3 -m unittest discover -s scripts/session_actions/deploy_drift -v
 须全绿, 回复列文件清单+测试结果。不要改其他文件, 不要提交 __pycache__。
+
+<!-- retrigger 2 -->
