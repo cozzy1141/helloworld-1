@@ -425,3 +425,54 @@ func TestRelayRemainingBoundaries(t *testing.T) {
 		t.Fatalf("relay projection exact: %+v", list[0])
 	}
 }
+
+// runner 样本任一字段非零即挂载; 投影 total/avail/cores/peak 精确值。
+func TestRunnerSamplePartialFieldsProjection(t *testing.T) {
+	for _, envelope := range []string{
+		`{"task_id":"relay-1","verdict":"done","session_rss_peak_mb":777}`,
+		`{"task_id":"relay-1","verdict":"done","runner_mem_total_mb":16000,"runner_mem_avail_mb":14000,"runner_cpu_cores":4,"session_rss_peak_mb":1000}`,
+	} {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodPut:
+				w.WriteHeader(201)
+				fmt.Fprint(w, `{"commit":{"sha":"abc123head"}}`)
+			case strings.Contains(p, "/actions/runs") && !strings.HasSuffix(p, "/artifacts"):
+				fmt.Fprint(w, `{"workflow_runs":[{"id":4242,"status":"completed","conclusion":"success","head_sha":"abc123head","html_url":"https://example/run/4242"}]}`)
+			case strings.HasSuffix(p, "/artifacts"):
+				fmt.Fprint(w, `{"artifacts":[{"id":7,"name":"session-relay-1","archive_download_url":"http://`+r.Host+`/dl/7"}]}`)
+			case p == "/dl/7":
+				writeEnvelopeZip(w, envelope)
+			default:
+				w.WriteHeader(404)
+			}
+		})
+		srv := httptest.NewServer(mux)
+		store := NewStore(filepath.Join(t.TempDir(), "a.json"))
+		if _, err := store.Add(testAccount("cozzy1141")); err != nil {
+			t.Fatal(err)
+		}
+		d := &Dispatcher{Store: store, GitHubBase: srv.URL, PollInterval: time.Millisecond, MaxPolls: 5,
+			ResolveToken: func(ctx context.Context, ref, repo, branch string) (string, error) { return "tok", nil }}
+		res, err := d.Dispatch(context.Background(), "relay-1", "book")
+		srv.Close()
+		if err != nil || res.Runner == nil || res.ParallelLimit == nil || res.ParallelLimit.State != "UNKNOWN" {
+			t.Fatalf("envelope %s: %+v err=%v", envelope, res, err)
+		}
+		list, _ := store.List()
+		a := list[0]
+		if a.RunnerSamples != 1 || a.LastParallelLimit != nil || a.LastParallelLimitState != "UNKNOWN" {
+			t.Fatalf("projection state: %+v", a)
+		}
+		if strings.Contains(envelope, "16000") {
+			if *a.LastRunnerMemTotalMB != 16000 || *a.LastRunnerMemAvailMB != 14000 ||
+				*a.LastRunnerCPUCores != 4 || *a.LastSessionRSSPeakMB != 1000 {
+				t.Fatalf("projection exact: %+v", a)
+			}
+		} else if *a.LastSessionRSSPeakMB != 777 {
+			t.Fatalf("peak projection: %+v", a)
+		}
+	}
+}
