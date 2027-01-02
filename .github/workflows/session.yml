@@ -8,6 +8,7 @@ on:
     inputs:
       task_id: {description: "task-table 行 id", required: true}
       task_ref: {description: "仓内任务书相对路径指针(空=smoke)", default: ""}
+      checkpoint_ref: {description: "仓内 checkpoint JSON 指针(空=首发,非空=relay successor)", default: ""}
       mode: {description: "smoke|pi|canary", default: "smoke"}
       parallel: {description: "单job多pi并行路数1-32", default: "1"}
       model: {description: "pi model(空=默认)", default: ""}
@@ -36,6 +37,7 @@ jobs:
           --task-id "${{ inputs.task_id }}"
           --mode "${{ inputs.mode }}"
           --task-ref "${{ inputs.task_ref }}"
+          --checkpoint-ref "${{ inputs.checkpoint_ref }}"
           --model "${{ inputs.model }}"
           --timeout-minutes "${{ inputs.timeout_minutes }}" --parallel "${{ inputs.parallel }}"
           --out-dir session-out

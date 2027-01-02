@@ -72,8 +72,9 @@ type actionsRequest struct {
 	Token       string `json:"token"` // add-token only; never stored/logged/echoed
 	Concurrency *int   `json:"concurrency"`
 	Enabled     *bool  `json:"enabled"`
-	TaskID      string `json:"task_id"`
-	TaskBook    string `json:"task_book"`
+	TaskID      string          `json:"task_id"`
+	TaskBook    string          `json:"task_book"`
+	Checkpoint  json.RawMessage `json:"checkpoint,omitempty"` // relay successor handover, optional
 }
 
 // dispatchRecord is the pollable state of one async dispatch-test.
@@ -87,6 +88,7 @@ type dispatchRecord struct {
 	RunID      int64     `json:"run_id,omitempty"`
 	RunURL     string    `json:"run_url,omitempty"`
 	Verdict    string    `json:"verdict,omitempty"`
+	Relay      string    `json:"relay,omitempty"` // relay decision action, empty = no relay
 	Error      string    `json:"error,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
@@ -216,7 +218,7 @@ func (c *Collector) handleActions(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, map[string]any{"ok": true, "dispatch_id": rec.DispatchID, "account_id": rec.AccountID,
 			"task_id": rec.TaskID, "status": rec.Status, "run_id": rec.RunID, "run_url": rec.RunURL,
-			"verdict": rec.Verdict, "error": rec.Error, "created_at": rec.CreatedAt, "updated_at": rec.UpdatedAt})
+			"verdict": rec.Verdict, "relay": rec.Relay, "error": rec.Error, "created_at": rec.CreatedAt, "updated_at": rec.UpdatedAt})
 	default:
 		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "unknown actions route"})
 	}
@@ -273,6 +275,9 @@ func (c *Collector) handleActionsDispatchTest(w http.ResponseWriter, r *http.Req
 		res, err := d.DispatchTo(ctx, accountID, dispatchID, taskID, taskBook)
 		actionsDispatches.update(dispatchID, func(rec *dispatchRecord) {
 			rec.RunID, rec.RunURL, rec.Verdict = res.RunID, res.RunURL, res.Verdict
+			if res.Relay != nil {
+				rec.Relay = res.Relay.Action
+			}
 			if err != nil {
 				rec.Status = "failed"
 				rec.Error = err.Error()
@@ -363,7 +368,18 @@ func (c *Collector) handleActionsPost(w http.ResponseWriter, r *http.Request, st
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Minute)
 		defer cancel()
-		res, err := d.Dispatch(ctx, taskID, taskBook)
+		var res actionsdispatch.Result
+		var err error
+		if len(req.Checkpoint) > 0 {
+			// relay successor: checkpoint 校验失败 fail-closed, 不派空白 successor
+			var cp actionsdispatch.Checkpoint
+			cp, err = actionsdispatch.ParseCheckpoint(req.Checkpoint)
+			if err == nil {
+				res, err = d.DispatchSuccessor(ctx, taskID, taskBook, cp)
+			}
+		} else {
+			res, err = d.Dispatch(ctx, taskID, taskBook)
+		}
 		if err != nil {
 			c.audit(r, action, taskID, false, err.Error())
 			writeJSONStatus(w, statusForActionsErr(err), map[string]any{"ok": false, "error": err.Error(), "result": res})
