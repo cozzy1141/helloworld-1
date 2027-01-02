@@ -63,3 +63,5 @@ scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路�
 | S8 | presentation | 样本0/bridge不可达与差分>0 | 读一行 | 预期降级中性禁Error,差分>0才红带数值 |
 
 <!-- rerun 1798884657: prior session run 53282741964 cancelled by concurrency -->
+
+<!-- rerun 1798884689 try1 -->
