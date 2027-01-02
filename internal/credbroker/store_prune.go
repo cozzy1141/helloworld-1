@@ -59,15 +59,12 @@ func (s *Store) Prune() (int, error) {
 	deleted := make([]*Capability, 0, len(doomed))
 	var firstErr error
 	for _, c := range doomed {
-		if s.capSink != nil {
-			if err := s.capSink.WriteCapability(*c.Clone()); err != nil {
-				if firstErr == nil {
-					firstErr = fmt.Errorf("cred-broker: prune sink write %s: %w", c.ID, err)
-				}
-				continue
+		if err := s.deletePrunedLocked(c); err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
+			continue
 		}
-		delete(s.caps, c.TokenSHA256)
 		deleted = append(deleted, c)
 	}
 	if len(deleted) == 0 {
@@ -90,4 +87,16 @@ func (s *Store) CapsStats() (total int, prunedTotal int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.caps), s.prunedTotal
+}
+
+// deletePrunedLocked notifies the sink before deleting one record; a sink
+// failure keeps the record (audit zero-gap) and returns the error.
+func (s *Store) deletePrunedLocked(c *Capability) error {
+	if s.capSink != nil {
+		if err := s.capSink.WriteCapability(*c.Clone()); err != nil {
+			return fmt.Errorf("cred-broker: prune sink write %s: %w", c.ID, err)
+		}
+	}
+	delete(s.caps, c.TokenSHA256)
+	return nil
 }

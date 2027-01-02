@@ -68,7 +68,7 @@ func apply(lookup func(string) (string, bool), d Defaults) Result {
 	r := Result{MemoryLimit: -1}
 	// 部署 env 是生产权威：合法值或显式 off 让位；空/0/畸形不是运维
 	// 决策，回退服务默认并标 invalid_env，调用方留持久日志（S2/S3）。
-	if v, ok := lookup("GOMEMLIMIT"); ok && envMemoryLimitWins(v) {
+	if v, ok := lookup("GOMEMLIMIT"); ok && envWins(v, func(v string) bool { _, ok := ParseSize(v); return ok }) {
 		r.SkippedMemoryLimit = true
 	} else {
 		if ok {
@@ -83,7 +83,7 @@ func apply(lookup func(string) (string, bool), d Defaults) Result {
 			}
 		}
 	}
-	if v, ok := lookup("GOGC"); ok && envGCWins(v) {
+	if v, ok := lookup("GOGC"); ok && envWins(v, func(v string) bool { n, err := strconv.Atoi(v); return err == nil && n > 0 }) {
 		r.SkippedGC = true
 	} else {
 		if ok {
@@ -97,25 +97,12 @@ func apply(lookup func(string) (string, bool), d Defaults) Result {
 	return r
 }
 
-// envMemoryLimitWins reports whether a GOMEMLIMIT env value is an operator
-// decision Apply must respect: "off" or a parseable positive size.
-func envMemoryLimitWins(v string) bool {
+// envWins reports whether an env value is an operator decision Apply must
+// respect: the explicit "off" disable, or a value the knob's parser
+// accepts (positive size for GOMEMLIMIT, positive percent for GOGC).
+func envWins(v string, valid func(string) bool) bool {
 	v = strings.TrimSpace(v)
-	if strings.EqualFold(v, "off") {
-		return true
-	}
-	_, ok := ParseSize(v)
-	return ok
-}
-
-// envGCWins is the GOGC counterpart: "off" or a positive integer percent.
-func envGCWins(v string) bool {
-	v = strings.TrimSpace(v)
-	if strings.EqualFold(v, "off") {
-		return true
-	}
-	n, err := strconv.Atoi(v)
-	return err == nil && n > 0
+	return strings.EqualFold(v, "off") || valid(v)
 }
 
 // ParseSize parses a byte size accepted by Go's GOMEMLIMIT syntax ("96MiB",

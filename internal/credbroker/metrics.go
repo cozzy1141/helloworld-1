@@ -18,6 +18,12 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.metricsPayload())
+}
+
+func (s *Server) metricsPayload() map[string]any {
 	total, prunedTotal := 0, int64(0)
 	if s.Store != nil {
 		total, prunedTotal = s.Store.CapsStats()
@@ -26,13 +32,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if !s.startedAt.IsZero() {
 		uptime = int64(time.Since(s.startedAt).Seconds())
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	return map[string]any{
 		"name":              "cred-broker",
 		"uptime_s":          uptime,
 		"caps_total":        total,
 		"caps_pruned_total": prunedTotal,
 		"memory_snapshot":   metrics.MemorySnapshot(),
-	})
+	}
 }
