@@ -506,13 +506,14 @@ func (d *Dispatcher) attempt(ctx context.Context, acct Account, dispatchID, task
 		return res, nil // timeout/unknown is unverified, never fake done/failed switch
 	}
 	res.RunID, res.RunURL = run.ID, run.HTMLURL
-	env, err := d.collectEnvelope(ctx, token, acct, run.ID, taskID)
+	env, err := d.collectEnvelopeDetail(ctx, token, acct, run.ID, taskID, taskBook)
 	if err != nil {
 		res.Verdict = "unverified"
 		res.Detail = err.Error()
 		res.Relay = d.relayDecision(acct, SignalEnvelopeMissing)
 	} else {
 		res.Verdict = env.Verdict
+		res.Detail = env.Detail
 		if env.Runner.MemTotalMB > 0 || env.Runner.SessionRSSPeakMB > 0 {
 			runner := env.Runner
 			res.Runner = &runner
@@ -618,10 +619,59 @@ func (d *Dispatcher) pushTask(ctx context.Context, token string, acct Account, d
 
 type workflowRun struct {
 	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	HeadSHA    string `json:"head_sha"`
 	HTMLURL    string `json:"html_url"`
+}
+
+// isSessionRun identifies the session workflow run. A push to the agent
+// branch also triggers ci runs on the same head_sha (2027-01-02 实测:
+// ci completed first, no artifact, envelope falsely missing), so only
+// session runs may be picked. Runs with neither path nor name (legacy
+// fakes) are unknown, not non-session.
+func (r workflowRun) isSessionRun() (session, known bool) {
+	if strings.HasSuffix(r.Path, ".github/workflows/session.yml") || strings.EqualFold(r.Name, "session") {
+		return true, true
+	}
+	return false, r.Path != "" || r.Name != ""
+}
+
+// pickSessionRun returns the completed session run for headSHA. It waits
+// (ok=false) while a session run is still running or only identified
+// non-session runs (ci) have appeared; an unknown-identity completed run
+// is accepted only when no identified run exists at all.
+func pickSessionRun(runs []workflowRun, headSHA string) (workflowRun, bool) {
+	var unknown *workflowRun
+	identified := false
+	for i := range runs {
+		run := runs[i]
+		if run.HeadSHA != headSHA {
+			continue
+		}
+		session, known := run.isSessionRun()
+		if session {
+			if run.Status == "completed" {
+				return run, true
+			}
+			identified = true
+			continue
+		}
+		if known {
+			identified = true
+			continue
+		}
+		if run.Status == "completed" && unknown == nil {
+			cp := run
+			unknown = &cp
+		}
+	}
+	if unknown != nil && !identified {
+		return *unknown, true
+	}
+	return workflowRun{}, false
 }
 
 func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, headSHA string) (workflowRun, error) {
@@ -641,10 +691,8 @@ func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, he
 		if err := d.gh(ctx, token, http.MethodGet, path, nil, &out); err != nil {
 			return workflowRun{}, err
 		}
-		for _, run := range out.Runs {
-			if run.HeadSHA == headSHA && run.Status == "completed" {
-				return run, nil
-			}
+		if run, ok := pickSessionRun(out.Runs, headSHA); ok {
+			return run, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -657,10 +705,22 @@ func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, he
 
 type envelopeInfo struct {
 	Verdict string
+	Detail  string
 	Runner  RunnerSample
 }
 
-func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Account, runID int64, taskID string) (envelopeInfo, error) {
+func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Account, runID int64, taskID string) (string, error) {
+	info, err := d.collectEnvelopeDetail(ctx, token, acct, runID, taskID, "")
+	return info.Verdict, err
+}
+
+// collectEnvelopeDetail additionally applies the BDD gate using the task
+// book: a task book carrying scenario_ref may only land done when the
+// envelope proves scenario_count>0, trace_coverage>=100, then_hash set
+// and author!=executor; otherwise done is downgraded to unverified with
+// a "bdd gate" detail. Legacy task books without scenario_ref are not
+// gated (keeps the S9 dispatch path working).
+func (d *Dispatcher) collectEnvelopeDetail(ctx context.Context, token string, acct Account, runID int64, taskID, taskBook string) (envelopeInfo, error) {
 	var out struct {
 		Artifacts []struct {
 			ID                 int64  `json:"id"`
@@ -676,7 +736,7 @@ func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Acc
 		if !strings.Contains(art.Name, "envelope") && !strings.Contains(art.Name, "session") {
 			continue
 		}
-		info, err := d.downloadEnvelope(ctx, token, art.ArchiveDownloadURL, taskID)
+		info, err := d.downloadEnvelopeDetail(ctx, token, art.ArchiveDownloadURL, taskID, taskBook)
 		if err == nil {
 			return info, nil
 		}
@@ -685,7 +745,78 @@ func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Acc
 	return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope artifact missing")
 }
 
-func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID string) (envelopeInfo, error) {
+// envelopeBDD is the BDD slice of a session envelope (actions-bdd-machine).
+type envelopeBDD struct {
+	TaskID         string  `json:"task_id"`
+	Verdict        string  `json:"verdict"`
+	RunnerSample
+	ScenarioRef    string  `json:"scenario_ref"`
+	ScenarioCount  int     `json:"scenario_count"`
+	TraceCoverage  float64 `json:"trace_coverage"`
+	ThenHash       string  `json:"then_hash"`
+	Author         string  `json:"author"`
+	Executor       string  `json:"executor"`
+}
+
+var taskBookField = map[string]*regexp.Regexp{
+	"scenario_ref":    regexp.MustCompile(`(?m)^scenario_ref:\s*(\S+)\s*$`),
+	"scenario_author": regexp.MustCompile(`(?m)^scenario_author:\s*(\S+)\s*$`),
+	"executor":        regexp.MustCompile(`(?m)^executor:\s*(\S+)\s*$`),
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func taskBookValue(taskBook, key string) string {
+	m := taskBookField[key].FindStringSubmatch(taskBook)
+	if m == nil {
+		return ""
+	}
+	return m[1]
+}
+
+// bddGateVerdict downgrades an unproven done to unverified. It returns
+// the verdict and a detail (empty when the gate passes or does not apply).
+func bddGateVerdict(taskBook string, env envelopeBDD) (string, string) {
+	if env.Verdict != "done" {
+		return env.Verdict, ""
+	}
+	if taskBookValue(taskBook, "scenario_ref") == "" && env.ScenarioRef == "" {
+		return env.Verdict, "" // legacy: no scenario_ref, not gated
+	}
+	author := firstNonEmpty(env.Author, taskBookValue(taskBook, "scenario_author"))
+	executor := firstNonEmpty(env.Executor, taskBookValue(taskBook, "executor"))
+	var reasons []string
+	if env.ScenarioCount <= 0 {
+		reasons = append(reasons, fmt.Sprintf("scenario_count=%d", env.ScenarioCount))
+	}
+	if env.TraceCoverage < 100 {
+		reasons = append(reasons, fmt.Sprintf("trace_coverage=%v<100", env.TraceCoverage))
+	}
+	if env.ThenHash == "" {
+		reasons = append(reasons, "then_hash missing")
+	}
+	if author == "" || executor == "" || author == executor {
+		reasons = append(reasons, fmt.Sprintf("author=%q executor=%q must differ", author, executor))
+	}
+	if len(reasons) == 0 {
+		return env.Verdict, ""
+	}
+	return "unverified", "bdd gate: " + strings.Join(reasons, "; ")
+}
+
+func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID string) (string, error) {
+	info, err := d.downloadEnvelopeDetail(ctx, token, dlURL, taskID, "")
+	return info.Verdict, err
+}
+
+func (d *Dispatcher) downloadEnvelopeDetail(ctx context.Context, token, dlURL, taskID, taskBook string) (envelopeInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return envelopeInfo{}, err
@@ -720,11 +851,7 @@ func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID 
 		if err != nil {
 			return envelopeInfo{}, err
 		}
-		var env struct {
-			TaskID  string `json:"task_id"`
-			Verdict string `json:"verdict"`
-			RunnerSample
-		}
+		var env envelopeBDD
 		if err := json.Unmarshal(data, &env); err != nil {
 			return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope malformed")
 		}
@@ -733,7 +860,8 @@ func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID 
 		}
 		switch env.Verdict {
 		case "done", "blocked", "unverified":
-			return envelopeInfo{Verdict: env.Verdict, Runner: env.RunnerSample}, nil
+			verdict, detail := bddGateVerdict(taskBook, env)
+			return envelopeInfo{Verdict: verdict, Detail: detail, Runner: env.RunnerSample}, nil
 		default:
 			return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope verdict %q unknown", env.Verdict)
 		}
