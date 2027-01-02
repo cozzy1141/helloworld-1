@@ -637,7 +637,7 @@ func TestBackendPoolAttributionUsesMetadataNotNamePrefix(t *testing.T) {
 		t.Fatalf("应归并 3 条 live: %+v", reg)
 	}
 	if reg.LiveByPool[OverviewPoolColab] != 1 || reg.LiveByPool[OverviewPoolDevice] != 1 ||
-		reg.LiveByPool[OverviewPoolLocal] != 1 || reg.LiveByPool[OverviewPoolDevice] != 0 {
+		reg.LiveByPool[OverviewPoolLocal] != 1 {
 		t.Fatalf("按元数据归池错位: %+v", reg.LiveByPool)
 	}
 	if got := poolOfBackend("GPU-X", pools); got != OverviewPoolColab {
