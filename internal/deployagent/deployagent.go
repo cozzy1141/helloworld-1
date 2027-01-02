@@ -28,6 +28,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/stickland1101/bridge/internal/pipelinedeploy"
 )
 
 const (
@@ -93,6 +95,8 @@ type Receipt struct {
 	Components            []string        `json:"components,omitempty"`
 	UnsupportedComponents []string        `json:"unsupported_components,omitempty"`
 	Canary                map[string]bool `json:"canary,omitempty"`
+	Decision              string          `json:"decision,omitempty"`
+	GateEventIDs          []string        `json:"gate_event_ids,omitempty"`
 	Noop                  bool            `json:"noop,omitempty"`
 	Reason                string          `json:"reason,omitempty"`
 	TS                    string          `json:"ts"`
@@ -232,6 +236,11 @@ type Agent struct {
 	Registry    map[string]ComponentSpec
 	ReceiptDir  string
 	StatePath   string
+	// GateEventsPath is the append-only gate_events.jsonl surface;
+	// empty defaults next to receipts. ExpectedTrunk, when set,
+	// rejects tickets for another trunk (dual-trunk isolation).
+	GateEventsPath string
+	ExpectedTrunk  string
 	Disabled    bool
 	DisableFile string
 	HealthzURL  string
@@ -293,6 +302,14 @@ func (a *Agent) RunOnce(ctx context.Context) ([]Receipt, error) {
 		receipts = append(receipts, rc)
 		if err := a.Source.Ack(ctx, t); err != nil {
 			a.logf("deploy-agent: ack %s failed: %v", t.TicketID, err)
+		}
+		if chainStops(rc) {
+			// Failure segment stops the chain (S3): later claims
+			// stay queued unacked for the next poll, never deploy
+			// on top of a rolled-back/failed segment.
+			a.logf("deploy-agent: pipeline segment %s, chain stopped, %d claim(s) queued",
+				rc.Status, len(claims)-len(receipts))
+			break
 		}
 	}
 	return receipts, nil
@@ -412,6 +429,78 @@ type deployedComp struct {
 	had  bool // an old container was renamed to <name>-bak
 }
 
+// chainStops reports whether a receipt ends this poll's chain:
+// rolled back, failed, noop canary failure or unknown decision.
+func chainStops(rc Receipt) bool {
+	switch rc.Status {
+	case "rolled_back", "failed", "noop_canary_failed", "deployed_unknown":
+		return true
+	}
+	return false
+}
+
+// finishWithEvents appends pipeline_stage events to gate_events
+// before writing the receipt, so the receipt carries their ids.
+// A gate write failure is named in the receipt, never faked away.
+func (a *Agent) finishWithEvents(rc Receipt, t ClaimTicket,
+	events []pipelinedeploy.StageEvent) Receipt {
+	ids, err := a.appendGateEvents(t, events)
+	rc.GateEventIDs = ids
+	if err != nil {
+		a.logf("deploy-agent: gate_events: %v", err)
+		if rc.Reason != "" {
+			rc.Reason += "; "
+		}
+		rc.Reason += "gate_events: " + err.Error()
+	}
+	return a.finish(rc)
+}
+
+// decideTicket maps this agent's ticket+canary map onto the pure
+// pipelinedeploy.Decide core (single decision truth, pipeline B).
+// preDigest is the digest running before this ticket; canaryDigest
+// is the digest running when canary ran. Unrequested checks do not
+// fail the decision, but any failed check (incl. unknown names)
+// forces rollback through the true_row leg.
+func decideTicket(t ClaimTicket, preDigest, canaryDigest string,
+	canary map[string]bool) pipelinedeploy.Decision {
+	requested := map[string]bool{}
+	for _, c := range t.CanaryChecks {
+		requested[c] = true
+	}
+	leg := func(name string) bool {
+		if len(requested) > 0 && !requested[name] {
+			return true
+		}
+		return canary[name]
+	}
+	return pipelinedeploy.Decide(pipelinedeploy.ClaimTicket{
+		RowID: t.RowID, Trunk: t.Trunk, SHA: t.SHA, Image: t.Image,
+		Digest: t.Digest, PreviousDigest: t.PreviousDigest,
+		Components: t.Components, DashEnvFile: t.DashEnvFile,
+		CanaryChecks: t.CanaryChecks,
+	}, preDigest, pipelinedeploy.Canary{
+		Healthz: leg("healthz"), Dash: leg("dash"),
+		TrueRow: leg("true_row") && allTrue(canary),
+		Digest:  canaryDigest,
+	})
+}
+
+// preDigestOf derives the pre-ticket running digest: a todo
+// component's recorded digest, else the ticket previous_digest
+// (unless it equals the target, which would fake a noop).
+func preDigestOf(st State, todo []string, t ClaimTicket) string {
+	for _, comp := range todo {
+		if d := st.Components[comp].Digest; d != "" && d != t.Digest {
+			return d
+		}
+	}
+	if t.PreviousDigest != t.Digest {
+		return t.PreviousDigest
+	}
+	return ""
+}
+
 func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 	rc := Receipt{
 		TicketID: t.TicketID, RowID: t.RowID, Trunk: t.Trunk, SHA: t.SHA,
@@ -420,11 +509,20 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 	}
 	if t.Kind != "" && t.Kind != "pipeline_deploy_claim" {
 		rc.Status, rc.Reason = "rejected", "unknown claim kind "+t.Kind
-		return a.finish(rc)
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("rejected", "fail", EventRejected)})
+	}
+	if a.ExpectedTrunk != "" && t.Trunk != a.ExpectedTrunk {
+		rc.Status = "rejected"
+		rc.Reason = fmt.Sprintf("trunk %q != expected trunk %q",
+			t.Trunk, a.ExpectedTrunk)
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("trunk_mismatch", "fail", EventTrunkMismatch)})
 	}
 	if err := ValidateDigest(t.Digest); err != nil {
 		rc.Status, rc.Reason = "rejected", err.Error()
-		return a.finish(rc)
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("rejected", "fail", EventRejected)})
 	}
 	supported, unsupported := a.partition(t)
 	rc.Components = supported
@@ -432,7 +530,8 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 	if len(supported) == 0 {
 		rc.Status = "unsupported"
 		rc.Reason = "no supported component (mcp/unknown have no deploy path)"
-		return a.finish(rc)
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("unsupported", "unknown", EventUnsupported)})
 	}
 
 	st := a.loadState()
@@ -444,16 +543,23 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 	}
 	if len(todo) == 0 {
 		rc.Canary = a.canary(ctx, t)
+		dec := decideTicket(t, t.Digest, t.Digest, rc.Canary)
+		rc.Decision = string(dec.Action)
 		if allTrue(rc.Canary) {
 			rc.Event, rc.Status, rc.Noop = EventDeployOK, "noop", true
-		} else {
-			rc.Status, rc.Noop = "noop_canary_failed", true
-			rc.Reason = "same digest already deployed but canary failed: " +
-				failedChecks(rc.Canary)
+			return a.finishWithEvents(rc, t, dec.Events)
 		}
-		return a.finish(rc)
+		// Decide noop ignores canary; a failed canary on the
+		// running digest must not leave a pass pipeline_noop.
+		rc.Status, rc.Noop = "noop_canary_failed", true
+		rc.Reason = "same digest already deployed but canary failed: " +
+			failedChecks(rc.Canary)
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			{Stage: "canary", Transition: "three_checks",
+				Verdict: "fail", Keyword: "pipeline_noop_canary_failed"}})
 	}
 
+	preDigest := preDigestOf(st, todo, t)
 	var done []deployedComp
 	for _, comp := range todo {
 		spec := a.specFor(t, comp)
@@ -463,23 +569,64 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 		}
 		if err != nil {
 			a.rollback(ctx, done)
-			if len(done) > 0 {
-				rc.Event, rc.Status = EventRollback, "rolled_back"
-			} else {
-				rc.Status = "failed"
-			}
 			rc.Reason = err.Error()
-			return a.finish(rc)
+			if len(done) > 0 {
+				dec := decideTicket(t, preDigest, t.Digest,
+					map[string]bool{"healthz": false})
+				rc.Decision = string(dec.Action)
+				rc.Event, rc.Status = EventRollback, "rolled_back"
+				return a.finishWithEvents(rc, t, dec.Events)
+			}
+			rc.Status = "failed"
+			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+				stageEvent("failed", "fail", EventFailed)})
 		}
 	}
 
 	rc.Canary = a.canary(ctx, t)
-	if !allTrue(rc.Canary) {
+	dec := decideTicket(t, preDigest, t.Digest, rc.Canary)
+	rc.Decision = string(dec.Action)
+	switch dec.Action {
+	case pipelinedeploy.ActionDeploy:
+		// judged below after state save
+	case pipelinedeploy.ActionRollback:
 		a.rollback(ctx, done)
 		rc.Event, rc.Status = EventRollback, "rolled_back"
 		rc.Reason = "canary failed: " + failedChecks(rc.Canary)
-		return a.finish(rc)
+		return a.finishWithEvents(rc, t, dec.Events)
+	default: // unknown: missing pre-digest evidence (first deploy)
+		if !allTrue(rc.Canary) {
+			a.rollback(ctx, done)
+			rc.Event, rc.Status = EventRollback, "rolled_back"
+			rc.Reason = "canary failed: " + failedChecks(rc.Canary)
+			return a.finishWithEvents(rc, t, append(dec.Events,
+				stageEvent("rollback", "fail", EventRollback)))
+		}
+		// Canary passed on the target digest but Decide lacks
+		// pre-digest evidence: record state, stay UNKNOWN on the
+		// gate surface, stop the chain. Never fake deploy_ok.
+		a.recordDeployed(&st, done, t)
+		if err := a.saveState(st); err != nil {
+			rc.Status, rc.Reason = "failed", "save state: "+err.Error()
+			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+				stageEvent("failed", "fail", EventFailed)})
+		}
+		rc.Status = "deployed_unknown"
+		rc.Reason = dec.Reason
+		return a.finishWithEvents(rc, t, dec.Events)
 	}
+	a.recordDeployed(&st, done, t)
+	if err := a.saveState(st); err != nil {
+		rc.Status, rc.Reason = "failed", "save state: "+err.Error()
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("failed", "fail", EventFailed)})
+	}
+	rc.Event, rc.Status = EventDeployOK, "deployed"
+	return a.finishWithEvents(rc, t, dec.Events)
+}
+
+// recordDeployed marks deployed components at the ticket digest.
+func (a *Agent) recordDeployed(st *State, done []deployedComp, t ClaimTicket) {
 	for _, dc := range done {
 		st.Components[dc.comp] = ComponentState{
 			Digest: t.Digest, Container: dc.spec.Container,
@@ -487,12 +634,6 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 		}
 	}
 	st.LastEvent, st.LastTicketID = EventDeployOK, t.TicketID
-	if err := a.saveState(st); err != nil {
-		rc.Status, rc.Reason = "failed", "save state: "+err.Error()
-		return a.finish(rc)
-	}
-	rc.Event, rc.Status = EventDeployOK, "deployed"
-	return a.finish(rc)
 }
 
 // deployOne pulls image@digest and swaps one container, keeping the old
@@ -704,6 +845,11 @@ type Config struct {
 	ClaimDir    string
 	ReceiptDir  string
 	StatePath   string
+	// GateEventsPath is the append-only gate_events.jsonl surface;
+	// empty defaults next to receipts. ExpectedTrunk, when set,
+	// rejects tickets for another trunk (dual-trunk isolation).
+	GateEventsPath string
+	ExpectedTrunk  string
 	DisableFile string
 	Disabled    bool
 	HealthzURL  string
@@ -722,6 +868,7 @@ func ConfigFromEnv(getenv func(string) string) Config {
 		ClaimDir:    filepath.Join(base, "claims"),
 		ReceiptDir:  filepath.Join(base, "receipts"),
 		StatePath:   filepath.Join(base, "state.json"),
+		GateEventsPath: filepath.Join(base, "gate_events.jsonl"),
 		DisableFile: filepath.Join(base, "disabled"),
 		HealthzURL:  "http://127.0.0.1:8767/healthz",
 		DashURL:     "http://127.0.0.1:8767/",
@@ -735,6 +882,8 @@ func ConfigFromEnv(getenv func(string) string) Config {
 		{"DEPLOY_AGENT_CLAIM_DIR", &cfg.ClaimDir},
 		{"DEPLOY_AGENT_RECEIPT_DIR", &cfg.ReceiptDir},
 		{"DEPLOY_AGENT_STATE", &cfg.StatePath},
+		{"DEPLOY_AGENT_GATE_EVENTS", &cfg.GateEventsPath},
+		{"DEPLOY_AGENT_TRUNK", &cfg.ExpectedTrunk},
 		{"DEPLOY_AGENT_DISABLE_FILE", &cfg.DisableFile},
 		{"DEPLOY_AGENT_HEALTHZ_URL", &cfg.HealthzURL},
 		{"DEPLOY_AGENT_DASH_URL", &cfg.DashURL},
@@ -766,6 +915,7 @@ func (c Config) NewAgent() *Agent {
 	return &Agent{
 		Source: src, Runner: ExecRunner{}, Registry: DefaultRegistry(),
 		ReceiptDir: c.ReceiptDir, StatePath: c.StatePath,
+		GateEventsPath: c.GateEventsPath, ExpectedTrunk: c.ExpectedTrunk,
 		Disabled: c.Disabled, DisableFile: c.DisableFile,
 		HealthzURL: c.HealthzURL, DashURL: c.DashURL, DashNeedle: c.DashNeedle,
 		Fetch: HTTPFetcher, CanaryAttempts: 5, CanaryInterval: 3 * time.Second,
