@@ -1,5 +1,8 @@
 """keeper tick caller for task-table DB truth (db-hub P2 wiring)."""
-from scripts.session_actions.db_hub_p2_tasktable.tasktable_db import TaskTableTruth
+try:
+    from scripts.session_actions.db_hub_p2_tasktable.tasktable_db import TaskTableTruth
+except ImportError:
+    from tasktable_db import TaskTableTruth
 
 
 def keeper_tick_tasktable(rows, epoch=1, db_available=True):
