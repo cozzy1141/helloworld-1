@@ -55,3 +55,5 @@ artifact envelope), patch.diff 83442B。绿以该patch落测为冻结基线,
 禁改测; 实现后21测全绿+既有不回归才标绿。
 
 <!-- retrigger 1: green run 53277280906 verdict blocked pi repetition + test-file phase violations; impl only internal/bridgedb, do not touch *_test.go -->
+
+<!-- retrigger 2: green run 53280820507 verdict green but patch.diff 0B files[] empty, impl absent on feature-bridge; must produce non-empty impl patch internal/bridgedb, tests unchanged -->
