@@ -41,7 +41,7 @@ func (p *ProviderFallbackState) deriveStatus() string {
 		return ProviderFallbackStatusAllDown
 	case p.Effective != "" && p.Primary != "" && p.Effective != p.Primary:
 		return ProviderFallbackStatusDegraded
-	case p.Effective == "" && p.Primary == "":
+	case p.Action == "" && p.Effective == "" && p.Primary == "":
 		return ProviderFallbackStatusNoData
 	default:
 		return ProviderFallbackStatusOK
