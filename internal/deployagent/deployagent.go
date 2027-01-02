@@ -51,10 +51,33 @@ func ValidateDigest(d string) error {
 // ComponentSpec overrides how one component maps to a container.
 // Empty fields fall back to the registry / ticket values.
 type ComponentSpec struct {
-	Container string   `json:"container,omitempty"`
-	Image     string   `json:"image,omitempty"`
-	RunArgs   []string `json:"run_args,omitempty"`
-	Command   []string `json:"command,omitempty"`
+	Container string `json:"container,omitempty"`
+	Image     string `json:"image,omitempty"`
+	// Digest is this component's own image digest pin. Components
+	// never borrow another component's digest: dash and relay are
+	// different images, so relay@<dash digest> is manifest unknown
+	// (true-row receipt deploy-10970bb-wire-20270102). The ticket
+	// top-level digest is only the dash default (or a sole
+	// component's, for legacy single-component tickets).
+	Digest string `json:"digest,omitempty"`
+	// PreviousDigest is this component's pre-deploy digest.
+	PreviousDigest string `json:"previous_digest,omitempty"`
+	// ResolveDigest asks the agent to resolve Digest by pulling
+	// Image:tag and reading RepoDigests when Digest is missing.
+	// A valid Digest pin always wins over resolution.
+	ResolveDigest bool     `json:"resolve_digest,omitempty"`
+	RunArgs       []string `json:"run_args,omitempty"`
+	Command       []string `json:"command,omitempty"`
+}
+
+// ComponentDetail is the per-component deploy record in a receipt:
+// each component's own image/digest/previous_digest, so keeper
+// never has to guess which digest belongs to which component.
+type ComponentDetail struct {
+	Image          string `json:"image,omitempty"`
+	Digest         string `json:"digest,omitempty"`
+	PreviousDigest string `json:"previous_digest,omitempty"`
+	Container      string `json:"container,omitempty"`
 }
 
 // ClaimTicket is one deploy claim (pipeline.py build_claim_ticket shape,
@@ -84,23 +107,28 @@ type ClaimTicket struct {
 
 // Receipt is the persistent deploy verdict written per claim.
 type Receipt struct {
-	Event                 string          `json:"event"`
-	Status                string          `json:"status"` // deployed|noop|rolled_back|unsupported|rejected|failed
-	TicketID              string          `json:"ticket_id"`
-	RowID                 string          `json:"row_id,omitempty"`
-	Trunk                 string          `json:"trunk,omitempty"`
-	SHA                   string          `json:"sha,omitempty"`
-	Image                 string          `json:"image,omitempty"`
-	Digest                string          `json:"digest,omitempty"`
-	PreviousDigest        string          `json:"previous_digest,omitempty"`
-	Components            []string        `json:"components,omitempty"`
-	UnsupportedComponents []string        `json:"unsupported_components,omitempty"`
-	Canary                map[string]bool `json:"canary,omitempty"`
-	Decision              string          `json:"decision,omitempty"`
-	GateEventIDs          []string        `json:"gate_event_ids,omitempty"`
-	Noop                  bool            `json:"noop,omitempty"`
-	Reason                string          `json:"reason,omitempty"`
-	TS                    string          `json:"ts"`
+	Event          string   `json:"event"`
+	Status         string   `json:"status"` // deployed|noop|rolled_back|unsupported|rejected|failed
+	TicketID       string   `json:"ticket_id"`
+	RowID          string   `json:"row_id,omitempty"`
+	Trunk          string   `json:"trunk,omitempty"`
+	SHA            string   `json:"sha,omitempty"`
+	Image          string   `json:"image,omitempty"`
+	Digest         string   `json:"digest,omitempty"`
+	PreviousDigest string   `json:"previous_digest,omitempty"`
+	Components     []string `json:"components,omitempty"`
+	// ComponentsDetail carries every component's own digest;
+	// top-level Digest/PreviousDigest above stay the dash
+	// component's for keeper parsers that read only the top level.
+	ComponentsDetail      map[string]ComponentDetail `json:"components_detail,omitempty"`
+	ComponentDigests      map[string]string          `json:"component_digests,omitempty"`
+	UnsupportedComponents []string                   `json:"unsupported_components,omitempty"`
+	Canary                map[string]bool            `json:"canary,omitempty"`
+	Decision              string                     `json:"decision,omitempty"`
+	GateEventIDs          []string                   `json:"gate_event_ids,omitempty"`
+	Noop                  bool                       `json:"noop,omitempty"`
+	Reason                string                     `json:"reason,omitempty"`
+	TS                    string                     `json:"ts"`
 }
 
 // ComponentState records the digest currently deployed for a component.
@@ -232,22 +260,22 @@ func DefaultRegistry() map[string]ComponentSpec {
 
 // Agent consumes claim tickets and deploys them.
 type Agent struct {
-	Source      ClaimSource
-	Runner      Runner
-	Registry    map[string]ComponentSpec
-	ReceiptDir  string
-	StatePath   string
+	Source     ClaimSource
+	Runner     Runner
+	Registry   map[string]ComponentSpec
+	ReceiptDir string
+	StatePath  string
 	// GateEventsPath is the append-only gate_events.jsonl surface;
 	// empty defaults next to receipts. ExpectedTrunk, when set,
 	// rejects tickets for another trunk (dual-trunk isolation).
 	GateEventsPath string
 	ExpectedTrunk  string
-	Disabled    bool
-	DisableFile string
-	HealthzURL  string
-	DashURL     string
-	DashNeedle  string
-	Fetch       Fetcher
+	Disabled       bool
+	DisableFile    string
+	HealthzURL     string
+	DashURL        string
+	DashNeedle     string
+	Fetch          Fetcher
 
 	CanaryAttempts int
 	CanaryInterval time.Duration
@@ -337,6 +365,15 @@ func (a *Agent) specFor(t ClaimTicket, comp string) ComponentSpec {
 		}
 		if override.Command != nil {
 			spec.Command = override.Command
+		}
+		if override.Digest != "" {
+			spec.Digest = override.Digest
+		}
+		if override.PreviousDigest != "" {
+			spec.PreviousDigest = override.PreviousDigest
+		}
+		if override.ResolveDigest {
+			spec.ResolveDigest = true
 		}
 	}
 	if spec.Image == "" {
@@ -487,17 +524,114 @@ func decideTicket(t ClaimTicket, preDigest, canaryDigest string,
 	})
 }
 
-// preDigestOf derives the pre-ticket running digest: a todo
-// component's recorded digest, else the ticket previous_digest
-// (unless it equals the target, which would fake a noop).
-func preDigestOf(st State, todo []string, t ClaimTicket) string {
-	for _, comp := range todo {
-		if d := st.Components[comp].Digest; d != "" && d != t.Digest {
-			return d
+// primaryComponent is the component the ticket top level mirrors:
+// dash when present, else the first supported component.
+func primaryComponent(supported []string) string {
+	for _, comp := range supported {
+		if comp == "dash" {
+			return comp
 		}
 	}
-	if t.PreviousDigest != t.Digest {
-		return t.PreviousDigest
+	if len(supported) > 0 {
+		return supported[0]
+	}
+	return ""
+}
+
+// resolveComponents gives every supported component its own digest:
+// a valid spec.digest pin wins; a missing digest resolves by
+// pulling spec.image:tag and reading RepoDigests; the ticket
+// top-level digest is only the dash default (sole component:
+// legacy default). A non-dash component in a multi-component
+// ticket never borrows the top-level (dash) digest. Resolution
+// for all components happens before any container swap, so a
+// rejected ticket has zero run side effects.
+func (a *Agent) resolveComponents(ctx context.Context, t ClaimTicket,
+	supported []string) (map[string]ComponentSpec, error) {
+	specs := map[string]ComponentSpec{}
+	for _, comp := range supported {
+		spec := a.specFor(t, comp)
+		// Top-level digest may default a component only when it
+		// is dash, the sole component, or it deploys the very
+		// same image as the ticket (legacy no-specs ticket where
+		// dash+relay share one image). A component with its own
+		// different image must carry/resolve its own digest.
+		topDefault := comp == "dash" || len(supported) == 1 ||
+			imageRepo(spec.Image) == imageRepo(t.Image)
+		if spec.PreviousDigest == "" && topDefault {
+			spec.PreviousDigest = t.PreviousDigest
+		}
+		if spec.PreviousDigest != "" {
+			if err := ValidateDigest(spec.PreviousDigest); err != nil {
+				return specs, fmt.Errorf("component %s previous_digest: %w", comp, err)
+			}
+		}
+		switch {
+		case spec.Digest != "":
+			if err := ValidateDigest(spec.Digest); err != nil {
+				return specs, fmt.Errorf("component %s digest: %w", comp, err)
+			}
+		default:
+			if _, _, tagged := imageTag(spec.Image); tagged {
+				resolved, err := a.resolveImageTagDigest(ctx, spec.Image)
+				if err != nil {
+					return specs, fmt.Errorf("component %s: %w", comp, err)
+				}
+				spec.Digest = resolved
+			} else if topDefault && ValidateDigest(t.Digest) == nil {
+				spec.Digest = t.Digest
+			} else {
+				return specs, fmt.Errorf(
+					"component %s: missing digest and image %q has no tag to resolve "+
+						"(top-level digest never borrowed across images)",
+					comp, spec.Image)
+			}
+		}
+		spec.Image = imageRepo(spec.Image)
+		specs[comp] = spec
+	}
+	return specs, nil
+}
+
+// applyComponentDetail records per-component digests on the receipt
+// and mirrors the primary (dash) component at the top level.
+func applyComponentDetail(rc *Receipt, specs map[string]ComponentSpec,
+	supported []string) {
+	if len(specs) == 0 {
+		return
+	}
+	rc.ComponentsDetail = map[string]ComponentDetail{}
+	rc.ComponentDigests = map[string]string{}
+	for _, comp := range supported {
+		spec, ok := specs[comp]
+		if !ok {
+			continue
+		}
+		rc.ComponentsDetail[comp] = ComponentDetail{
+			Image: spec.Image, Digest: spec.Digest,
+			PreviousDigest: spec.PreviousDigest, Container: spec.Container,
+		}
+		rc.ComponentDigests[comp] = spec.Digest
+	}
+	if spec, ok := specs[primaryComponent(supported)]; ok {
+		rc.Image, rc.Digest, rc.PreviousDigest =
+			spec.Image, spec.Digest, spec.PreviousDigest
+	}
+}
+
+// preDigestOf derives the pre-ticket running digest for Decide:
+// a todo component's recorded/spec previous digest that differs
+// from both its own target and the primary target (else Decide
+// would fake a noop). Empty means missing evidence (unknown).
+func preDigestOf(st State, todo []string,
+	specs map[string]ComponentSpec, primaryDigest string) string {
+	for _, comp := range todo {
+		for _, d := range []string{
+			st.Components[comp].Digest, specs[comp].PreviousDigest} {
+			if d != "" && d != specs[comp].Digest && d != primaryDigest {
+				return d
+			}
+		}
 	}
 	return ""
 }
@@ -520,26 +654,6 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
 			stageEvent("trunk_mismatch", "fail", EventTrunkMismatch)})
 	}
-	if err := ValidateDigest(t.Digest); err != nil {
-		// image:tag ticket without a digest: pull the tag, resolve
-		// RepoDigests, then deploy digest-pinned like a digest
-		// ticket. Untagged image + bad digest stays rejected with
-		// zero docker side effects.
-		if _, _, tagged := imageTag(t.Image); !tagged {
-			rc.Status, rc.Reason = "rejected", err.Error()
-			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
-				stageEvent("rejected", "fail", EventRejected)})
-		}
-		resolved, rerr := a.resolveTagDigest(ctx, t)
-		if rerr != nil {
-			rc.Status, rc.Reason = "rejected", rerr.Error()
-			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
-				stageEvent("rejected", "fail", EventRejected)})
-		}
-		t.Digest = resolved
-		t.Image = imageRepo(t.Image)
-		rc.Digest, rc.Image = t.Digest, t.Image
-	}
 	supported, unsupported := a.partition(t)
 	rc.Components = supported
 	rc.UnsupportedComponents = unsupported
@@ -549,11 +663,23 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
 			stageEvent("unsupported", "unknown", EventUnsupported)})
 	}
+	specs, err := a.resolveComponents(ctx, t, supported)
+	applyComponentDetail(&rc, specs, supported)
+	if err != nil {
+		rc.Status, rc.Reason = "rejected", err.Error()
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("rejected", "fail", EventRejected)})
+	}
+	// Effective ticket mirrors the primary (dash) component for
+	// Decide/canary; each component still deploys its own digest.
+	primary := specs[primaryComponent(supported)]
+	t.Image, t.Digest, t.PreviousDigest =
+		primary.Image, primary.Digest, primary.PreviousDigest
 
 	st := a.loadState()
 	var todo []string
 	for _, comp := range supported {
-		if st.Components[comp].Digest != t.Digest {
+		if st.Components[comp].Digest != specs[comp].Digest {
 			todo = append(todo, comp)
 		}
 	}
@@ -575,10 +701,10 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 				Verdict: "fail", Keyword: "pipeline_noop_canary_failed"}})
 	}
 
-	preDigest := preDigestOf(st, todo, t)
+	preDigest := preDigestOf(st, todo, specs, t.Digest)
 	var done []deployedComp
 	for _, comp := range todo {
-		spec := a.specFor(t, comp)
+		spec := specs[comp]
 		dc, err := a.deployOne(ctx, t, comp, spec)
 		if dc != nil {
 			done = append(done, *dc)
@@ -641,11 +767,20 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 	return a.finishWithEvents(rc, t, dec.Events)
 }
 
-// recordDeployed marks deployed components at the ticket digest.
+// specDigest is the component's own digest, falling back to the
+// ticket digest only for direct callers that bypass resolution.
+func specDigest(spec ComponentSpec, t ClaimTicket) string {
+	if spec.Digest != "" {
+		return spec.Digest
+	}
+	return t.Digest
+}
+
+// recordDeployed marks each deployed component at its own digest.
 func (a *Agent) recordDeployed(st *State, done []deployedComp, t ClaimTicket) {
 	for _, dc := range done {
 		st.Components[dc.comp] = ComponentState{
-			Digest: t.Digest, Container: dc.spec.Container,
+			Digest: specDigest(dc.spec, t), Container: dc.spec.Container,
 			UpdatedAt: a.now().UTC().Format(time.RFC3339),
 		}
 	}
@@ -657,7 +792,7 @@ func (a *Agent) recordDeployed(st *State, done []deployedComp, t ClaimTicket) {
 // container has been renamed, so the caller can roll back.
 func (a *Agent) deployOne(ctx context.Context, t ClaimTicket, comp string,
 	spec ComponentSpec) (*deployedComp, error) {
-	ref := imageRepo(spec.Image) + "@" + t.Digest
+	ref := imageRepo(spec.Image) + "@" + specDigest(spec, t)
 	if _, err := a.Runner.Run(ctx, "docker", "pull", ref); err != nil {
 		return nil, fmt.Errorf("pull %s: %w", ref, err)
 	}
@@ -887,38 +1022,38 @@ func canaryBadge(m map[string]bool) string {
 
 // Config wires the agent from environment (production caller: cmd).
 type Config struct {
-	SourceKind  string
-	ClaimDir    string
-	ReceiptDir  string
-	StatePath   string
+	SourceKind string
+	ClaimDir   string
+	ReceiptDir string
+	StatePath  string
 	// GateEventsPath is the append-only gate_events.jsonl surface;
 	// empty defaults next to receipts. ExpectedTrunk, when set,
 	// rejects tickets for another trunk (dual-trunk isolation).
 	GateEventsPath string
 	ExpectedTrunk  string
-	DisableFile string
-	Disabled    bool
-	HealthzURL  string
-	DashURL     string
-	DashNeedle  string
-	BrokerURL   string
-	Once        bool
-	Interval    time.Duration
+	DisableFile    string
+	Disabled       bool
+	HealthzURL     string
+	DashURL        string
+	DashNeedle     string
+	BrokerURL      string
+	Once           bool
+	Interval       time.Duration
 }
 
 // ConfigFromEnv reads DEPLOY_AGENT_* settings with production defaults.
 func ConfigFromEnv(getenv func(string) string) Config {
 	base := "/home/collin/.local/state/bridge/deploy-agent"
 	cfg := Config{
-		SourceKind:  "file",
-		ClaimDir:    filepath.Join(base, "claims"),
-		ReceiptDir:  filepath.Join(base, "receipts"),
-		StatePath:   filepath.Join(base, "state.json"),
+		SourceKind:     "file",
+		ClaimDir:       filepath.Join(base, "claims"),
+		ReceiptDir:     filepath.Join(base, "receipts"),
+		StatePath:      filepath.Join(base, "state.json"),
 		GateEventsPath: filepath.Join(base, "gate_events.jsonl"),
-		DisableFile: filepath.Join(base, "disabled"),
-		HealthzURL:  "http://127.0.0.1:8767/healthz",
-		DashURL:     "http://127.0.0.1:8767/",
-		Interval:    30 * time.Second,
+		DisableFile:    filepath.Join(base, "disabled"),
+		HealthzURL:     "http://127.0.0.1:8767/healthz",
+		DashURL:        "http://127.0.0.1:8767/",
+		Interval:       30 * time.Second,
 	}
 	for _, override := range []struct {
 		env string
