@@ -58,7 +58,7 @@ func TestDashActionsUISection(t *testing.T) {
 			t.Errorf("旧表单残留 %q", bad)
 		}
 	}
-	if !strings.Contains(sec, "尚无 Actions 账号") || strings.Contains(sec, ">Error<") {
+	if !strings.Contains(Page, "尚无 Actions 账号") || strings.Contains(sec, ">Error<") {
 		t.Errorf("S8 空态须中性文案不显 Error")
 	}
 }
