@@ -1,5 +1,6 @@
-import unittest
-from scripts.session_actions.db_hub_p2_tasktable.keeper_caller import keeper_tick_tasktable
+import os, sys, unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from keeper_caller import keeper_tick_tasktable
 
 class TestKeeperCaller(unittest.TestCase):
     def test_tick_switches_to_db_and_emits(self):
@@ -11,3 +12,6 @@ class TestKeeperCaller(unittest.TestCase):
         r = keeper_tick_tasktable({"a": {}}, epoch=2, db_available=False)
         self.assertEqual(r["truth_source"], "snapshot")
         self.assertIn("snapshot_degraded", r["keywords"])
+
+if __name__ == "__main__":
+    unittest.main()
