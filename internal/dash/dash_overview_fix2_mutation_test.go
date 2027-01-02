@@ -321,3 +321,43 @@ func TestFix2NumericDegradedBoundaryMutation(t *testing.T) {
 		t.Fatalf("right-zero numeric must mismatch: %+v", rc)
 	}
 }
+
+func TestFix2NormalizeExplicitModesMutation(t *testing.T) {
+	one := func(e DataSourceEnvelope, modes PoolModes) DataSourceEnvelope {
+		out := normalizeDataSourceModes([]DataSourceEnvelope{e}, modes)
+		if len(out) != 1 {
+			t.Fatalf("want 1, got %+v", out)
+		}
+		return out[0]
+	}
+	tr := DataSourceEnvelope{Source: "session_transcripts", Expected: true, Status: DataSourceStatusNoData}
+	for _, modes := range []PoolModes{{"transcripts": SourceModeActive}, {"session_transcripts": SourceModeActive}} {
+		if got := one(tr, modes); got.Status != DataSourceStatusNoData || !got.Expected || got.Mode != string(SourceModeActive) {
+			t.Fatalf("explicit active transcripts %v must stay: %+v", modes, got)
+		}
+	}
+	if got := one(tr, PoolModes{"transcripts": SourceModeColdStandby}); got.Status != string(SourceModeColdStandby) || got.Expected {
+		t.Fatalf("cold transcripts: %+v", got)
+	}
+	trOK := DataSourceEnvelope{Source: "session_transcripts", Expected: true, Status: DataSourceStatusOK, Observed: true}
+	if got := one(trOK, DefaultPoolModes()); got.Status != DataSourceStatusOK || !got.Expected {
+		t.Fatalf("observed ok transcripts: %+v", got)
+	}
+	lq := DataSourceEnvelope{Source: "lane_queue", Expected: true, Status: DataSourceStatusNoData, Detail: "尚未初始化"}
+	if got := one(lq, PoolModes{"lane_queue": SourceModeColdStandby}); got.Status != string(SourceModeColdStandby) || got.Expected {
+		t.Fatalf("cold lane_queue: %+v", got)
+	}
+	if got := one(lq, PoolModes{"lane_queue": SourceModeDisabled}); got.Status != string(SourceModeDisabled) || got.Expected {
+		t.Fatalf("disabled lane_queue: %+v", got)
+	}
+	// codeg cold_standby also synthesizes disabled (non-active = not collected).
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	cfg := Config{History: 5, SchedPolicyPath: policy, LeasesPath: leases,
+		PoolModes: PoolModes{"codeg_connections": SourceModeColdStandby}}
+	isolateColabStatePaths(t, &cfg)
+	snap := New(loadRouter(t, ""), cfg).Refresh(context.Background())
+	if snap.CodegConnections == nil || snap.CodegConnections.Status != string(SourceModeDisabled) {
+		t.Fatalf("codeg cold must synthesize disabled: %+v", snap.CodegConnections)
+	}
+}
