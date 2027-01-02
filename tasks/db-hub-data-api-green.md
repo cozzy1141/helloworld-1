@@ -1,4 +1,5 @@
 phase: green
+then_hash: 278b03650477b5731dc3c72e49f64a9145da12210ee7feb131cc807e372beab1
 # tasks/db-hub-data-api-green.md — db-hub-data-api 绿段任务书
 
 写测必读: 先读 ~/workspace/custom-skills/lane_fleet_dispatch/test-writing.md 全文
