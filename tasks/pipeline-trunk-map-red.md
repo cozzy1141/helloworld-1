@@ -57,3 +57,4 @@ scenarios全文:
 
 重触发注: 队列已排空 (2027-01-02 17:50 CST 核 queued=0 pending=0), 重跑红段。
 重触发注2: owner feae9da9 2027-01-02 18:18 CST 接管, workflow_dispatch 独立并发组跑红段, push 带 [skip ci] 防互 cancel。
+<!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
