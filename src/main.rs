@@ -1,7 +1,10 @@
 // Headless account-node daemon: Muse accounts (via extracted diehao
 // protocol modules, Apache-2.0) exposed as development nodes.
 // Binds 127.0.0.1 only; Bearer auth via env ACCOUNT_NODE_TOKEN.
-// Endpoints never return cookie headers.
+// Endpoints never return cookie headers. LoginFlow injects only a cred_ref;
+// the cookie is resolved per use from the cred-broker 0600 admin socket
+// (env BROKER_ADMIN_SOCKET, kind=login-session, consumer=account-node-daemon)
+// and never persisted (accounts.json is ref-only).
 mod accounts;
 mod extensions;
 mod observability;
@@ -18,7 +21,7 @@ use axum::{
   http::{header, StatusCode},
   middleware::{self, Next},
   response::{IntoResponse, Response},
-  routing::{get, post},
+  routing::{delete, get, post},
   Json, Router,
 };
 use protocol_client::ProtocolOutcome;
@@ -79,8 +82,86 @@ async fn list_accounts(State(state): State<Arc<AppState>>) -> Json<Value> {
 struct UpsertAccount {
   uuid: String,
   alias: String,
+  /// Legacy direct injection; LoginFlow sends cred_ref instead and the
+  /// cookie never transits dash->daemon nor lands on disk.
+  #[serde(default)]
   cookie_header: String,
+  #[serde(default)]
+  cred_ref: Option<String>,
+  #[serde(default)]
+  provider: Option<String>,
   proxy_url: Option<String>,
+}
+
+/// Resolve the cookie header for one use: in-memory legacy value first,
+/// otherwise broker vault via the 0600 admin unix socket. The value exists
+/// only in this call's memory; errors never carry it.
+async fn resolve_cookie(account: &Account) -> Result<String, String> {
+  if !account.cookie_header.trim().is_empty() {
+    return Ok(account.cookie_header.clone());
+  }
+  let cred_ref = account
+    .cred_ref
+    .as_deref()
+    .ok_or_else(|| "needs_auth: no cred_ref, re-login via dash".to_string())?;
+  let name = cred_ref.strip_prefix("cred://").unwrap_or(cred_ref);
+  let socket = std::env::var("BROKER_ADMIN_SOCKET").unwrap_or_default();
+  if socket.is_empty() {
+    return Err("needs_auth: BROKER_ADMIN_SOCKET not configured".to_string());
+  }
+  let body = serde_json::json!({
+    "actor": "account-node-daemon", "name": name, "kind": "login-session",
+    "consumer": "account-node-daemon", "host": ".muse.ai",
+  })
+  .to_string();
+  let raw = unix_http_post(&socket, "/v1/keystore/resolve", &body).await?;
+  let v: Value = serde_json::from_str(&raw)
+    .map_err(|_| "broker resolve: bad response".to_string())?;
+  if v.get("ok").and_then(|b| b.as_bool()) != Some(true) {
+    let code = v.get("error").and_then(|e| e.as_str()).unwrap_or("denied");
+    return Err(format!("needs_auth: broker resolve {code}"));
+  }
+  v.get("secret")
+    .and_then(|x| x.as_str())
+    .filter(|x| !x.is_empty())
+    .map(|x| x.to_string())
+    .ok_or_else(|| "broker resolve: empty secret".to_string())
+}
+
+async fn unix_http_post(socket: &str, path: &str, body: &str) -> Result<String, String> {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  let mut stream = tokio::net::UnixStream::connect(socket)
+    .await
+    .map_err(|e| format!("broker socket: {e}"))?;
+  let req = format!(
+    "POST {path} HTTP/1.1\r\nHost: unix\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    body.len()
+  );
+  stream
+    .write_all(req.as_bytes())
+    .await
+    .map_err(|e| format!("broker socket write: {e}"))?;
+  let mut raw = Vec::new();
+  stream
+    .read_to_end(&mut raw)
+    .await
+    .map_err(|e| format!("broker socket read: {e}"))?;
+  let text = String::from_utf8_lossy(&raw).to_string();
+  let (_, payload) = text
+    .split_once("\r\n\r\n")
+    .ok_or_else(|| "broker resolve: malformed HTTP".to_string())?;
+  Ok(payload.trim().to_string())
+}
+
+async fn delete_account(
+  State(state): State<Arc<AppState>>,
+  axum::extract::Path(uuid): axum::extract::Path<String>,
+) -> Response {
+  if state.store.delete(&uuid) {
+    Json(json!({"ok": true})).into_response()
+  } else {
+    err(StatusCode::NOT_FOUND, "account not found")
+  }
 }
 
 async fn upsert_account(
@@ -91,6 +172,7 @@ async fn upsert_account(
     uuid: body.uuid,
     alias: body.alias,
     cookie_header: body.cookie_header,
+    cred_ref: body.cred_ref,
     proxy_url: body.proxy_url,
     auth_state: "unknown".to_string(),
     quota_percent: None,
@@ -141,10 +223,14 @@ async fn ask_inner(state: &AppState, account: &Account, prompt: &str) -> Respons
     Ok(p) => p,
     Err(r) => return r,
   };
+  let cookie = match resolve_cookie(account).await {
+    Ok(c) => c,
+    Err(e) => return err(StatusCode::UNAUTHORIZED, &e),
+  };
   let outcome = protocol_muse::send_side_chat_prompt(
     &account.uuid,
     proxy.as_ref(),
-    &account.cookie_header,
+    &cookie,
     prompt,
   )
   .await;
@@ -200,8 +286,18 @@ async fn canary(State(state): State<Arc<AppState>>, Json(body): Json<CanaryBody>
       return r;
     }
   };
+  let cookie = match resolve_cookie(&account).await {
+    Ok(c) => c,
+    Err(e) => {
+      state.store.release(&account.uuid);
+      state
+        .store
+        .update_status(&account.uuid, Some("needs_auth"), None, None);
+      return err(StatusCode::UNAUTHORIZED, &e);
+    }
+  };
   let outcome =
-    protocol_muse::fetch_account_status(proxy.as_ref(), &account.cookie_header).await;
+    protocol_muse::fetch_account_status(proxy.as_ref(), &cookie).await;
   state.store.release(&account.uuid);
   match outcome {
     ProtocolOutcome::Ok(status) => {
@@ -237,6 +333,7 @@ async fn canary(State(state): State<Arc<AppState>>, Json(body): Json<CanaryBody>
 pub fn router(state: Arc<AppState>) -> Router {
   let protected = Router::new()
     .route("/accounts", get(list_accounts).post(upsert_account))
+    .route("/accounts/:uuid", delete(delete_account))
     .route("/ask", post(ask))
     .route("/canary", post(canary))
     .route_layer(middleware::from_fn_with_state(state.clone(), auth_mw));

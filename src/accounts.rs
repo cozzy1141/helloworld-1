@@ -1,7 +1,9 @@
 // Account store for the headless daemon. New code (not upstream):
 // JSON file, mode 600, sanitized public view, per-account single-flight
-// claim, quota circuit break. Cookie headers live only in this file and
-// in memory; they are never serialized into any API response.
+// claim, quota circuit break. Since LoginFlow (2027-01-02) the file holds
+// only cred_ref (broker vault ciphertext reference); cookie headers are
+// never persisted — legacy plaintext rows are stripped on load/persist and
+// the cookie survives only in memory for the current process.
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -13,7 +15,13 @@ pub const QUOTA_CIRCUIT_BREAK: u8 = 90;
 pub struct Account {
   pub uuid: String,
   pub alias: String,
+  /// In-memory only: skip_serializing keeps it out of accounts.json.
+  #[serde(default, skip_serializing)]
   pub cookie_header: String,
+  /// Broker vault reference (cred://login/muse/<id>); the only credential
+  /// material allowed on disk.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cred_ref: Option<String>,
   #[serde(default)]
   pub proxy_url: Option<String>,
   /// "online" | "needs_auth" | "unknown"
@@ -37,6 +45,7 @@ pub struct PublicAccount {
   pub auth_state: String,
   pub quota_percent: Option<u8>,
   pub quota_text: Option<String>,
+  pub cred_ref: Option<String>,
   pub has_proxy: bool,
   pub busy: bool,
 }
@@ -49,6 +58,7 @@ impl Account {
       auth_state: self.auth_state.clone(),
       quota_percent: self.quota_percent,
       quota_text: self.quota_text.clone(),
+      cred_ref: self.cred_ref.clone(),
       has_proxy: self.proxy_url.is_some(),
       busy,
     }
@@ -78,11 +88,19 @@ impl AccountStore {
     } else {
       HashMap::new()
     };
-    Ok(Self {
+    let store = Self {
       path,
       inner: Mutex::new(inner),
       claims: Mutex::new(HashSet::new()),
-    })
+    };
+    // Migration: rewrite immediately so any legacy plaintext cookie_header
+    // is erased from disk (persist never serializes it). Rows without a
+    // cred_ref keep working from memory until restart, then need re-login.
+    {
+      let map = store.inner.lock().unwrap();
+      let _ = store.persist_locked(&map);
+    }
+    Ok(store)
   }
 
   fn persist_locked(&self, map: &HashMap<String, Account>) -> Result<(), String> {
@@ -103,13 +121,29 @@ impl AccountStore {
   }
 
   pub fn upsert(&self, account: Account) -> Result<PublicAccount, String> {
-    if account.uuid.trim().is_empty() || account.cookie_header.trim().is_empty() {
-      return Err("uuid and cookie_header are required".to_string());
+    let has_ref = account
+      .cred_ref
+      .as_deref()
+      .map(|r| r.starts_with("cred://login/"))
+      .unwrap_or(false);
+    if account.uuid.trim().is_empty()
+      || (account.cookie_header.trim().is_empty() && !has_ref)
+    {
+      return Err("uuid and cookie_header or cred_ref are required".to_string());
     }
     let mut map = self.inner.lock().unwrap();
     map.insert(account.uuid.clone(), account.clone());
     self.persist_locked(&map)?;
     Ok(account.public(self.is_busy(&account.uuid)))
+  }
+
+  pub fn delete(&self, uuid: &str) -> bool {
+    let mut map = self.inner.lock().unwrap();
+    let removed = map.remove(uuid).is_some();
+    if removed {
+      let _ = self.persist_locked(&map);
+    }
+    removed
   }
 
   pub fn get(&self, uuid: &str) -> Option<Account> {
