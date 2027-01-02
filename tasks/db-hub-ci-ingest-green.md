@@ -55,3 +55,5 @@ scenarios全文:
 | S8 | presentation | 无新ci行预期态 | 打开dash Actions区块 | 中性空态禁Error红字,入库故障才红带原因 |
 
 <!-- retrigger 1: red harvested run 53279917399 artifact 18458367312 verdict red, 17 tests S1-S8 frozen, no phase violations; green impl only ci_ingest.py, test file as frozen -->
+
+<!-- retrigger 2: session 53280875072 cancelled by concurrency -->
