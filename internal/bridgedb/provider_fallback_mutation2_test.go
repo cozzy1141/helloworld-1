@@ -196,7 +196,7 @@ func TestProviderFallbackReadDefaultsExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	// now=0/maxAge=0 defaults: fresh tick is degraded, not stale/no_data.
-	if got, err := ReadProviderFallbackLatest(nil, path, 0, 0); err != nil || got.Status != "degraded" {
+	if got, err := ReadProviderFallbackLatest(ctx, path, 0, 0); err != nil || got.Status != "degraded" {
 		t.Fatalf("defaults degraded %+v err=%v", got, err)
 	}
 	// negative maxAge also defaults (tick 1ms old still fresh).
