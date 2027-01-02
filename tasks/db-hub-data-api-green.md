@@ -141,3 +141,5 @@ SSH secret 注入、GitHub merge queue、自托管 runner、全自动 enable。
 - blocked 时写明缺件句柄（artifact / patch / then_hash / 契约文件），
   不自创测、不自签绿、不宣称 done。
 <!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
+
+<!-- retrigger 1: red frozen test_db_hub_data_api.py patch52103B run53292458080; impl only, non-empty patch -->
