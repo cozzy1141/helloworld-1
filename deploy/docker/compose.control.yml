@@ -9,8 +9,9 @@
 #   sudo docker compose -f deploy/docker/compose.control.yml down
 #
 # 设计原则
-# - 一个镜像 bridge-control:local，10 个常驻 service + 3 个 profile 内服务
-#   （cred-broker、cred-lease、laneq-owner），只换 command/entrypoint，不换镜像。
+# - 两个镜像：bridge-control-slim:local 供 12 个 service（10 常驻中的 9 个
+#   + cred-broker、cred-lease、laneq-owner），bridge-control:local（full，
+#   含 acp-bun）只供 a2a-server；同镜像内只换 command/entrypoint。
 #   reconciler-owner 是 10 个常驻 service 之一，随默认 `up -d` 启动并跑 shadow
 #   tick；其余三者默认不随 `up -d` 启动，cred-lease 只在 broker 与租约声明都
 #   就绪后显式启用，laneq-owner 需要 0600 laneq.env 后按 canary 显式启用。
@@ -76,10 +77,35 @@ x-control-image: &control-image
     - no-new-privileges:true
   logging: *default-logging
 
+# slim 镜像（2027-01-02 image-slim P2）：除 a2a-server 外 12 个 service 用
+# control-slim（无 acp-bun/Node，压缩约小 80%）；a2a-server 唯一吃
+# acp-bun，留在上面的 full anchor。agent create 的一次性 reconcile 容器
+# 同样必须用 full（要 node/npm，见 deploy/cron/bridge-agent-reconcile.cron）。
+x-control-slim-image: &control-slim-image
+  image: "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}"
+  build:
+    context: ../..
+    dockerfile: deploy/docker/Dockerfile
+    target: control-slim
+    args:
+      VERSION: "${BRIDGE_VERSION:-dev}"
+  restart: unless-stopped
+  init: true
+  network_mode: host
+  user: "1000:1000"
+  environment:
+    HOME: /home/bridge
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  logging: *default-logging
+
 services:
   # 合并后的 relay：agent + colab 两个 group，单进程（沿用 run-control-docker.sh 的命令）
   relay:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-relay
     # 显式重复固定 user 1000:1000（anchor 已设；避免 relay 单服务被覆盖回镜像
     # 默认 uid 10001 后读不了 0700 executors 策略目录而静默降级）。
@@ -166,7 +192,7 @@ services:
 
   # dash 主面板 8765：要看宿主 /proc，必须 pid: host
   dash:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-dash
     pid: host
     volumes:
@@ -247,7 +273,7 @@ services:
   # dash 任务面板 8767：同一份快照 + /api/tasks 与 queue 票据。
   # 凭据走 0600 文件：entrypoint 只传 -auth-file，口令值不出现在 argv/ps。
   dash-tasks:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-dash-tasks
     environment:
       HOME: /home/bridge
@@ -287,7 +313,7 @@ services:
 
   # codeg MCP stdio relay 18990：必须 pid: host + 宿主 /tmp，见文件头注释
   mcp-relay:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-mcp-relay
     pid: host
     environment:
@@ -364,7 +390,7 @@ services:
 
   # codeg-mcp WebSocket 桥 18995：公网经 Cloudflare tunnel 转发到这里
   mcp-bridge:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-mcp-bridge
     depends_on:
       mcp-relay:
@@ -390,7 +416,7 @@ services:
   # ~/.config/bridge/executor-link.yaml）；无目标时空转健康、不连任何主机。
   # 需要临时覆盖单个执行端时可设 BRIDGE_EXECUTOR（默认空 = 走配置）。
   transcript-sync:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-transcript-sync
     environment:
       HOME: /home/bridge
@@ -422,7 +448,7 @@ services:
 
   # codeg UI ACP 补丁代理 18771：把 3080 的静态 JS 打补丁，让 custom:* 显示 ACP 视图
   ui-proxy:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-ui-proxy
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
@@ -448,7 +474,7 @@ services:
   # 绝不把 token 写进 compose environment（由 entrypoint 解析 0600 文件，非 shell source）。
   # 挂宿主 /tmp 与 shadow 的 per-project dispatch-lock-<project> 探针共享。
   laneq-owner:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-laneq-owner
     profiles: ["laneq"]
     environment:
@@ -488,7 +514,7 @@ services:
   # 完整启用/回滚步骤见 docs/cred-broker-control-image-20261214.md。本服务不设
   # 任何 BRIDGE_CRED_* 开关：能力面是否打开只由配置文件决定，默认 false。
   cred-broker:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-cred-broker
     profiles: ["cred-broker"]
     environment:
@@ -531,7 +557,7 @@ services:
   # 目录（0700），文件名与 acp-remote 的 BRIDGE_CRED_LEASE_TOKEN_FILE 对齐。
   # 令牌绝不进 argv/日志；`cred-lease` 只把 token 写进 0600 文件。
   cred-lease:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-cred-lease
     profiles: ["cred-lease"]
     # 等 broker healthcheck（18996/healthz）过才起，避免 admin.sock 未就绪
@@ -572,7 +598,7 @@ services:
   # 配置：宿主 /home/collin/.config/bridge/executor-link.yaml（不存在则 entrypoint
   # 建一份空配置=无目标=空转）。接入新执行端只需编辑该文件，无需改镜像。
   executor-link:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-executor-link
     volumes:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge
@@ -599,7 +625,7 @@ services:
   # 默认 60s tick，BRIDGE_RECONCILER_ONCE=1 仅用于冷启动冒烟。
   # BRIDGE_OWNER_MATERIALIZE / BRIDGE_OWNER_PIPELINE / BRIDGE_OWNER_TASKS 默认 1；逃生关闭分别设 0。
   reconciler-owner:
-    <<: *control-image
+    <<: *control-slim-image
     container_name: bridge-reconciler-owner
     environment:
       HOME: /home/bridge

@@ -39,6 +39,8 @@ if [ ! -f "$RELAY_ENV_FILE" ] || [ ! -r "$RELAY_ENV_FILE" ]; then
 fi
 CONTROL_IMAGE=$(sed -n 's/^[[:space:]]*BRIDGE_CONTROL_IMAGE=//p' "$ENV_FILE" | tail -1)
 CONTROL_IMAGE="${CONTROL_IMAGE:-bridge-control:local}"
+CONTROL_SLIM_IMAGE=$(sed -n 's/^[[:space:]]*BRIDGE_CONTROL_SLIM_IMAGE=//p' "$ENV_FILE" | tail -1)
+CONTROL_SLIM_IMAGE="${CONTROL_SLIM_IMAGE:-bridge-control-slim:local}"
 CONTROL_VERSION=$(sed -n 's/^[[:space:]]*BRIDGE_VERSION=//p' "$ENV_FILE" | tail -1)
 CONTROL_VERSION="${CONTROL_VERSION:-dev}"
 # laneq owner 仅在 0600 laneq.env 已就绪时随全栈启动（默认 prod 无该文件则
@@ -151,6 +153,9 @@ log "=== 3. 构建镜像并启动（--env-file $ENV_FILE）==="
 $SUDO docker build -f deploy/docker/Dockerfile --target control \
   --build-arg VERSION="$CONTROL_VERSION" \
   -t "$CONTROL_IMAGE" .
+$SUDO docker build -f deploy/docker/Dockerfile --target control-slim \
+  --build-arg VERSION="$CONTROL_VERSION" \
+  -t "$CONTROL_SLIM_IMAGE" .
 $SUDO docker compose -f deploy/docker/compose.control.yml --env-file "$ENV_FILE" "${LANEQ_COMPOSE_ARGS[@]}" up -d
 
 log "=== 4. 自检 ==="

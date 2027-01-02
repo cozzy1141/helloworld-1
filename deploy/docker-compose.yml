@@ -1,10 +1,11 @@
 # plan-220774ea: broker + cred-lease 最小部署（真镜像/真入口）。
-# 镜像 bridge-control 内含 /usr/local/bin/cred-broker 与 cred-lease
-# （deploy/docker/Dockerfile control stage）；部署时 BRIDGE_CONTROL_IMAGE
-# 钉 digest。生产全量栈见 deploy/docker/compose.control.yml。
+# 镜像 bridge-control-slim 内含 /usr/local/bin/cred-broker 与 cred-lease
+# （deploy/docker/Dockerfile control-slim stage）；部署时
+# BRIDGE_CONTROL_SLIM_IMAGE 钉 digest。生产全量栈见
+# deploy/docker/compose.control.yml。
 services:
   broker:
-    image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control:latest}"
+    image: "${BRIDGE_CONTROL_SLIM_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control-slim:latest}"
     entrypoint: ["/usr/local/bin/cred-broker"]
     environment:
       # dash-broker-memory-opt: broker Go 软内存帽（与 compose.control.yml
@@ -30,7 +31,7 @@ services:
       retries: 30
       start_period: 1s
   cred-lease:
-    image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control:latest}"
+    image: "${BRIDGE_CONTROL_SLIM_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control-slim:latest}"
     entrypoint: ["/usr/local/bin/cred-lease"]
     command: ["watch"]
     environment:
