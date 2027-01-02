@@ -56,7 +56,7 @@ from merge_queue import MergeQueue, Candidate
 禁创建/修改任何实现文件。写完运行
 python3 -m unittest discover -s scripts/session_actions/merge_queue
 预期断言失败 (merge_queue.py 不存在), 在回复中列冻结清单+失败名单。
-不要改其他文件。
+不要改其他文件。用例名必须与 scenarios trace 绑定一致 (test_S1_... 至 test_S8_... 全名见 trace)。写完必须执行 git add -N scripts/session_actions/merge_queue/test_merge_queue.py 使新文件进 git diff patch (runner 只收 git diff, untracked 新文件会丢, 上轮 run 53276101415 patch 为空实证), 并在回复中贴 git diff --stat 输出。
 
 scenarios全文 (runner 任务书门要求随包):
 | S1 | happy | 同trunk两feat并发绿 | 组合门判定 | 串行合并后者rebase重验,pipeline_merged逐发落持久面无丢班 |
