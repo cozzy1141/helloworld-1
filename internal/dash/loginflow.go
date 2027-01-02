@@ -287,6 +287,10 @@ func (c *Collector) handleLoginFlowAdd(w http.ResponseWriter, r *http.Request) {
 		out := map[string]any{"ok": false, "step": step, "error": err.Error()}
 		if res.ID != "" { // stored+injected but canary failed: keep the row visible
 			out["account"] = c.loginFlowUpsert(res)
+			loginFlowMu.Lock()
+			list, _ := c.loginFlowLoad()
+			loginFlowMu.Unlock()
+			out["accounts"] = list
 		}
 		writeJSONStatus(w, status, out)
 		return
@@ -344,17 +348,25 @@ func (c *Collector) handleLoginFlowDelete(w http.ResponseWriter, r *http.Request
 		writeJSONStatus(w, http.StatusNotFound, map[string]any{"ok": false, "error": "account not found"})
 		return
 	}
-	// Lifecycle removal: vault entry + daemon row + registry row, in that
-	// order; a failure stops before the registry forgets the ref.
+	// Lifecycle removal: daemon row first, then vault entry, then registry.
+	// Any unconfirmed step stops before the registry forgets the ref, so a
+	// daemon outage cannot silently orphan the daemon-side account or
+	// destroy the vault entry while the row still points at it.
+	daemon := loginFlowDaemon{c: c}
+	status, _, err := daemon.call(r.Context(), http.MethodDelete, "/accounts/"+id, nil)
+	if err != nil {
+		c.audit(r, "loginflow.delete", id, false, "daemon")
+		writeJSONStatus(w, http.StatusBadGateway, map[string]any{"ok": false, "step": "inject", "error": "daemon delete unconfirmed: " + err.Error()})
+		return
+	}
+	if status >= 300 && status != http.StatusNotFound {
+		c.audit(r, "loginflow.delete", id, false, "daemon")
+		writeJSONStatus(w, http.StatusBadGateway, map[string]any{"ok": false, "step": "inject", "error": fmt.Sprintf("daemon delete HTTP %d", status)})
+		return
+	}
 	if err := c.loginFlowVaultDelete(r.Context(), strings.TrimPrefix(target.CredRef, "cred://")); err != nil {
 		c.audit(r, "loginflow.delete", id, false, "vault")
 		writeJSONStatus(w, http.StatusBadGateway, map[string]any{"ok": false, "step": "store", "error": err.Error()})
-		return
-	}
-	daemon := loginFlowDaemon{c: c}
-	if status, _, err := daemon.call(r.Context(), http.MethodDelete, "/accounts/"+id, nil); err == nil && status >= 300 && status != http.StatusNotFound {
-		c.audit(r, "loginflow.delete", id, false, "daemon")
-		writeJSONStatus(w, http.StatusBadGateway, map[string]any{"ok": false, "step": "inject", "error": fmt.Sprintf("daemon delete HTTP %d", status)})
 		return
 	}
 	loginFlowMu.Lock()

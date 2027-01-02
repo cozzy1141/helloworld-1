@@ -4867,6 +4867,11 @@ body.modal-open .content{overflow:hidden}
     el.className='notice'+(kind?(' '+kind):'');
     el.textContent=text||''; el.hidden=!text;
   }
+  function lfMaskEmail(email){
+    var s=String(email||''); var at=s.indexOf('@');
+    if(at<=0) return s;
+    return s.charAt(0)+'***'+s.slice(at);
+  }
   function renderLoginFlow(list){
     var box=$('#lfCards'), sub=$('#loginflowsub');
     if(!box) return;
@@ -4879,7 +4884,7 @@ body.modal-open .content{overflow:hidden}
     box.innerHTML=list.map(function(a){
       var quota=(a.quota_percent!==undefined&&a.quota_percent!==null)?(a.quota_percent+'%'):(a.quota_text||'UNKNOWN');
       var canary=a.canary==='pass'?'canary 通过':'canary '+esc(a.canary||'UNKNOWN');
-      return '<div class="act-card"><div class="act-head"><span class="act-name">'+esc(a.email||a.id)+'</span>'
+      return '<div class="act-card"><div class="act-head"><span class="act-name">'+esc(a.email?lfMaskEmail(a.email):a.id)+'</span>'
         +'<span class="tl-muted">'+esc(a.auth_state||'unknown')+' · quota '+esc(quota)+' · '+canary+'</span></div>'
         +'<div class="act-rows"><div class="act-row"><span>cred ref</span><span>'+esc(a.cred_ref||'')+'</span></div></div>'
         +'<div class="act-ops"><button class="btn danger" type="button" data-lf-del="'+esc(a.id)+'">删除</button></div></div>';
@@ -4911,12 +4916,13 @@ body.modal-open .content{overflow:hidden}
       if($('#lfPaste')) $('#lfPaste').value='';
       if(!r.ok||r.v.ok===false){
         var step=(r.v&&r.v.step)?('['+r.v.step+'] '):'';
+        if(r.v&&r.v.accounts) renderLoginFlow(r.v.accounts);
+        else if(r.v&&r.v.account) renderLoginFlow([r.v.account]);
         lfNotice(step+((r.v&&r.v.error)||('添加失败 HTTP '+r.status)),'danger');
-        if(r.v&&r.v.account) loadLoginFlow();
         return;
       }
       var a=r.v.account||{};
-      lfNotice('已添加 '+(a.email||a.id)+' · quota '+((a.quota_percent!==undefined&&a.quota_percent!==null)?a.quota_percent+'%':'UNKNOWN')+' · canary '+(a.canary==='pass'?'通过':a.canary),'success');
+      lfNotice('已添加 '+(a.email?lfMaskEmail(a.email):a.id)+' · quota '+((a.quota_percent!==undefined&&a.quota_percent!==null)?a.quota_percent+'%':'UNKNOWN')+' · canary '+(a.canary==='pass'?'通过':a.canary),'success');
       renderLoginFlow(r.v.accounts||[a]);
     }catch(e){
       if($('#lfPaste')) $('#lfPaste').value='';
