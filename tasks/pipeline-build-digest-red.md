@@ -53,3 +53,5 @@ scenarios全文 (runner 任务书门要求随包; 指针见上):
 | S6 | behavior | dash查build状态 | 打开页面 | 截图可指认digest与head,文本断言命中 |
 | S7 | lifecycle | 镜像注册/prune/恢复 | prune后触发部署再重建 | 四问齐:谁注册/谁prune/移除后报digest缺失UNKNOWN/重建恢复 |
 | S8 | presentation | 无build记录预期空态 | 打开呈现面 | 中性文案禁Error红字 |
+
+retrigger: 2027-01-02 red run cancelled by concurrency, rerun same frozen task
