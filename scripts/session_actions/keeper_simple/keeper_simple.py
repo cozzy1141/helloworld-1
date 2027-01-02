@@ -1,5 +1,7 @@
 """Minimal keeper-simple routing and REPORT rendering implementation."""
 
+_SEND_FAILURE_LINE = "发送失败 待重试"
+
 
 def pkg_route(owner, mapped):
     """Route an owner to send/forward without ever guessing a chat_id."""
@@ -21,11 +23,8 @@ def _forward_line(item):
 
 def report_block(line, sends, forwards, blocks):
     """Render a neutral REPORT block from keeper state."""
-    out = ["===REPORT", line, "发送失败 待重试"]
-    for send in sends:
-        out.append(send)
-    for item in forwards:
-        out.append(_forward_line(item))
-    for block in blocks:
-        out.append(block)
+    out = ["===REPORT", line, _SEND_FAILURE_LINE]
+    out.extend(sends)
+    out.extend(_forward_line(item) for item in forwards)
+    out.extend(blocks)
     return "\n".join(out)
