@@ -65,6 +65,22 @@ class TestChain(unittest.TestCase):
             self.assertEqual(out["provider"]["error_class"], "rate_limited")
             self.assertEqual(out["provider"]["attempts"][-1]["provider"], "local-subagent")
 
+    def test_preflight_reasoning_only_ok_and_token_budget(self):
+        bodies = []
+        def opener(req, timeout=None):
+            bodies.append(json.loads(req.data.decode()))
+            body = json.dumps({"choices": [{"message": {
+                "content": "", "reasoning_content": "thinking"}}]}).encode()
+            class R:
+                def read(self): return body
+                def __enter__(self): return self
+                def __exit__(self, *a): pass
+            return R()
+        res = rs.preflight_chain(rs.DEFAULT_PROVIDER_CHAIN,
+                                 {"SESSION_PI_API_KEY": "k"}, opener=opener)
+        self.assertEqual(res["effective"], "gptload")
+        self.assertGreaterEqual(bodies[0]["max_tokens"], 256)
+
     def test_dispatch_payload_chain(self):
         p = rs.dispatch_payload("t-1", "docs/x.md", "pi", "", 30)
         self.assertIn("gptload/deepseek-v4.1-flash", p["inputs"]["provider_chain"])
