@@ -1,0 +1,71 @@
+{
+ "row_id": "pipeline-merge-queue",
+ "author": "main-20270102",
+ "change_kind": "deploy",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "同trunk两feat并发绿",
+   "when": "组合门判定",
+   "then": "串行合并后者rebase重验,pipeline_merged逐发落持久面无丢班",
+   "red_cards": 0
+  },
+  {
+   "id": "S2",
+   "kind": "boundary",
+   "given": "队列空/单候选",
+   "when": "判定",
+   "then": "直通不等待",
+   "red_cards": 0
+  },
+  {
+   "id": "S3",
+   "kind": "error",
+   "given": "毒候选组合红",
+   "when": "组合门",
+   "then": "踢毒候选其余继续,毒行回红带原因",
+   "red_cards": 0
+  },
+  {
+   "id": "S4",
+   "kind": "wiring",
+   "given": "生产caller keeper auto_merge",
+   "when": "真入口",
+   "then": "合并事件回写envelope/gate_events命中",
+   "red_cards": 0
+  },
+  {
+   "id": "S5",
+   "kind": "regression",
+   "given": "旧手动merge",
+   "when": "回放",
+   "then": "仍可用不回归",
+   "red_cards": 0
+  },
+  {
+   "id": "S6",
+   "kind": "behavior",
+   "given": "dash查合并队列",
+   "when": "打开页面",
+   "then": "截图可指认队列顺序与终态徽标,文本断言命中",
+   "red_cards": 0
+  },
+  {
+   "id": "S7",
+   "kind": "lifecycle",
+   "given": "队列来源注册/停用/恢复",
+   "when": "停用auto-merge后观察再恢复",
+   "then": "四问齐:谁注册/谁停用/停用后候选排队不丢不假合/恢复后继续消费",
+   "red_cards": 0
+  },
+  {
+   "id": "S8",
+   "kind": "presentation",
+   "given": "队列空预期空态",
+   "when": "打开呈现面",
+   "then": "中性文案禁Error红字",
+   "red_cards": 0
+  }
+ ]
+}
