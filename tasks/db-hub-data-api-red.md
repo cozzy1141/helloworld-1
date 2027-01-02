@@ -52,3 +52,5 @@ scenarios全文:
 | S7 | lifecycle | 数据源writer注册态(keeper/dispatcher) | 停用/移除writer后恢复 | 四问齐:谁注册=启动登记;谁移除=keeper停用;移除后呈现=中性空态历史审计保留;恢复=重登记+cbd_续期后继续append;retention三层:热表/done+90天sweep冷存/过期删,VM hidden_files retention同步,移除源后冷存可恢复 |
 | S8 | presentation | 无数据/长轮询空批预期态 | 打开dash DB卡 | 中性空态禁Error红字,真故障(429风暴/SQLITE_FULL)才红带原因;超限(df70/blobcas1G/DB2G/日增500)才红带数值,预期空态中性 |
 redispatch 2027-01-02 18:10: prior session run 53275304938 head d53a7c63 was a concurrent task, no db-hub-data-api commit; execute this red task now.
+
+<!-- retrigger 1 owner d782b2bc: prior session cancelled by concurrency; red tests only + failure list -->
