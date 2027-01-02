@@ -241,12 +241,12 @@ type Agent struct {
 	// rejects tickets for another trunk (dual-trunk isolation).
 	GateEventsPath string
 	ExpectedTrunk  string
-	Disabled    bool
-	DisableFile string
-	HealthzURL  string
-	DashURL     string
-	DashNeedle  string
-	Fetch       Fetcher
+	Disabled       bool
+	DisableFile    string
+	HealthzURL     string
+	DashURL        string
+	DashNeedle     string
+	Fetch          Fetcher
 
 	CanaryAttempts int
 	CanaryInterval time.Duration
@@ -606,23 +606,30 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 		// pre-digest evidence: record state, stay UNKNOWN on the
 		// gate surface, stop the chain. Never fake deploy_ok.
 		a.recordDeployed(&st, done, t)
-		if err := a.saveState(st); err != nil {
-			rc.Status, rc.Reason = "failed", "save state: "+err.Error()
-			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
-				stageEvent("failed", "fail", EventFailed)})
+		if rc, ok := a.saveOrFail(rc, t, st); !ok {
+			return rc
 		}
 		rc.Status = "deployed_unknown"
 		rc.Reason = dec.Reason
 		return a.finishWithEvents(rc, t, dec.Events)
 	}
 	a.recordDeployed(&st, done, t)
-	if err := a.saveState(st); err != nil {
-		rc.Status, rc.Reason = "failed", "save state: "+err.Error()
-		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
-			stageEvent("failed", "fail", EventFailed)})
+	if rc, ok := a.saveOrFail(rc, t, st); !ok {
+		return rc
 	}
 	rc.Event, rc.Status = EventDeployOK, "deployed"
 	return a.finishWithEvents(rc, t, dec.Events)
+}
+
+// saveOrFail persists state; on failure it finishes the receipt as
+// failed with a pipeline_failed gate event (never a fake pass).
+func (a *Agent) saveOrFail(rc Receipt, t ClaimTicket, st State) (Receipt, bool) {
+	if err := a.saveState(st); err != nil {
+		rc.Status, rc.Reason = "failed", "save state: "+err.Error()
+		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+			stageEvent("failed", "fail", EventFailed)}), false
+	}
+	return rc, true
 }
 
 // recordDeployed marks deployed components at the ticket digest.
@@ -850,14 +857,14 @@ type Config struct {
 	// rejects tickets for another trunk (dual-trunk isolation).
 	GateEventsPath string
 	ExpectedTrunk  string
-	DisableFile string
-	Disabled    bool
-	HealthzURL  string
-	DashURL     string
-	DashNeedle  string
-	BrokerURL   string
-	Once        bool
-	Interval    time.Duration
+	DisableFile    string
+	Disabled       bool
+	HealthzURL     string
+	DashURL        string
+	DashNeedle     string
+	BrokerURL      string
+	Once           bool
+	Interval       time.Duration
 }
 
 // ConfigFromEnv reads DEPLOY_AGENT_* settings with production defaults.
