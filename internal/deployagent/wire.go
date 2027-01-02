@@ -282,29 +282,7 @@ func parseInspectCopy(out string, skipEnv map[string]bool) (*copiedRun, error) {
 		cpus := strconv.FormatFloat(float64(ci.HostConfig.NanoCPUs)/1e9, 'f', -1, 64)
 		c.Args = append(c.Args, "--cpus", cpus)
 	}
-	if hc := ci.Config.Healthcheck; hc != nil && len(hc.Test) > 0 {
-		switch hc.Test[0] {
-		case "NONE":
-			c.Args = append(c.Args, "--no-healthcheck")
-		case "CMD", "CMD-SHELL":
-			c.Args = append(c.Args, "--health-cmd", strings.Join(hc.Test[1:], " "))
-			if hc.Interval > 0 {
-				c.Args = append(c.Args, "--health-interval",
-					time.Duration(hc.Interval).String())
-			}
-			if hc.Timeout > 0 {
-				c.Args = append(c.Args, "--health-timeout",
-					time.Duration(hc.Timeout).String())
-			}
-			if hc.Retries > 0 {
-				c.Args = append(c.Args, "--health-retries", strconv.Itoa(hc.Retries))
-			}
-			if hc.StartPeriod > 0 {
-				c.Args = append(c.Args, "--health-start-period",
-					time.Duration(hc.StartPeriod).String())
-			}
-		}
-	}
+	c.Args = append(c.Args, healthcheckArgs(ci)...)
 	// docker run --entrypoint takes one executable; extra entrypoint
 	// words prepend the command, preserving the original argv.
 	c.Command = append([]string{}, ci.Config.Cmd...)
@@ -320,6 +298,37 @@ func parseInspectCopy(out string, skipEnv map[string]bool) (*copiedRun, error) {
 		}
 	}
 	return c, nil
+}
+
+// healthcheckArgs converts the inspect healthcheck to run flags.
+func healthcheckArgs(ci containerInspect) []string {
+	hc := ci.Config.Healthcheck
+	if hc == nil || len(hc.Test) == 0 {
+		return nil
+	}
+	switch hc.Test[0] {
+	case "NONE":
+		return []string{"--no-healthcheck"}
+	case "CMD", "CMD-SHELL":
+		args := []string{"--health-cmd", strings.Join(hc.Test[1:], " ")}
+		for _, f := range []struct {
+			flag string
+			ns   int64
+		}{
+			{"--health-interval", hc.Interval},
+			{"--health-timeout", hc.Timeout},
+			{"--health-start-period", hc.StartPeriod},
+		} {
+			if f.ns > 0 {
+				args = append(args, f.flag, time.Duration(f.ns).String())
+			}
+		}
+		if hc.Retries > 0 {
+			args = append(args, "--health-retries", strconv.Itoa(hc.Retries))
+		}
+		return args
+	}
+	return nil
 }
 
 // redactArgs hides -e/--env values in error messages: copied env may

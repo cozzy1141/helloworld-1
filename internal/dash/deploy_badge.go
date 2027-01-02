@@ -164,16 +164,7 @@ func readDeployBadge(configured string) *DeployBadge {
 }
 
 func deployCanaryText(canary map[string]bool) string {
-	var parts []string
-	for _, name := range []string{"healthz", "dash", "true_row"} {
-		if ok, present := canary[name]; present {
-			mark := "ok"
-			if !ok {
-				mark = "FAIL"
-			}
-			parts = append(parts, name+"="+mark)
-		}
-	}
+	names := []string{"healthz", "dash", "true_row"}
 	extra := make([]string, 0, len(canary))
 	for name := range canary {
 		if name != "healthz" && name != "dash" && name != "true_row" {
@@ -181,9 +172,14 @@ func deployCanaryText(canary map[string]bool) string {
 		}
 	}
 	sort.Strings(extra)
-	for _, name := range extra {
+	var parts []string
+	for _, name := range append(names, extra...) {
+		ok, present := canary[name]
+		if !present {
+			continue
+		}
 		mark := "ok"
-		if !canary[name] {
+		if !ok {
 			mark = "FAIL"
 		}
 		parts = append(parts, name+"="+mark)

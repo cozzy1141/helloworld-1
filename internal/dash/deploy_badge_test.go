@@ -102,3 +102,35 @@ func TestDeployBadgeCorruptFileNeutral(t *testing.T) {
 		t.Fatalf("corrupt-file badge text=%q want neutral, no Error", text)
 	}
 }
+
+// 蓝步补强: 路径三形态 + 仅 receipts + canary FAIL 文案。
+func TestDeployBadgePathVariants(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "receipts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	digest := "sha256:" + strings.Repeat("c", 64)
+	receipt := `{"event":"pipeline_rollback","status":"rolled_back","digest":"` +
+		digest + `","canary":{"healthz":false,"dash":true,"true_row":true,"extra":false}}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "receipts", "receipts.jsonl"),
+		[]byte(receipt), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, configured := range []string{
+		filepath.Join(dir, "state.json"),
+		filepath.Join(dir, "receipts", "receipts.jsonl"),
+		dir,
+	} {
+		badge := readDeployBadge(configured)
+		if !badge.Present || badge.Status != "rolled_back" ||
+			!strings.Contains(badge.Text, "healthz=FAIL") ||
+			!strings.Contains(badge.Text, "extra=FAIL") ||
+			!strings.Contains(badge.Text, "sha256:cccccccccccc") {
+			t.Fatalf("configured=%s badge=%+v", configured, badge)
+		}
+	}
+	if badge := readDeployBadge(filepath.Join(dir, "missing")); badge.Present ||
+		strings.Contains(badge.Text, "Error") {
+		t.Fatalf("missing dir badge=%+v", badge)
+	}
+}

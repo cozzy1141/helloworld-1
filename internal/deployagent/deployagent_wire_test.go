@@ -242,3 +242,98 @@ func TestWireTagTicketUnresolvableRejected(t *testing.T) {
 		}
 	}
 }
+
+// 蓝步补强: inspect-copy 分支全覆盖 (mounts-only/CMD-SHELL/NONE/
+// on-failure/privileged/device/memory/cpus/bridge 网络跳过/IPv6)。
+func TestWireParseInspectCopyBranches(t *testing.T) {
+	copied, err := parseInspectCopy(`{"Config":{"Env":["A=1"],
+		"Healthcheck":{"Test":["CMD-SHELL","curl -f http://x/healthz"]}},
+		"HostConfig":{"NetworkMode":"host","Privileged":true,
+		"RestartPolicy":{"Name":"on-failure","MaximumRetryCount":5},
+		"Memory":268435456,"NanoCpus":1500000000,
+		"Devices":[{"PathOnHost":"/dev/kvm","PathInContainer":"/dev/kvm","CgroupPermissions":"rwm"}],
+		"PortBindings":{"53/udp":[{"HostIp":"::1","HostPort":"5353"}],
+			"80/tcp":[{"HostIp":"0.0.0.0","HostPort":"8080"}]}},
+		"Mounts":[{"Type":"volume","Source":"data-vol","Destination":"/data","RW":false},
+			{"Type":"tmpfs","Destination":"/run","RW":true}]}`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := strings.Join(copied.Args, " ")
+	for _, want := range []string{
+		"--mount type=volume,source=data-vol,destination=/data,readonly",
+		"--mount type=tmpfs,destination=/run",
+		"-p [::1]:5353:53/udp", "-p 8080:80/tcp",
+		"--network host", "--privileged",
+		"--device /dev/kvm:/dev/kvm:rwm",
+		"--memory 268435456", "--cpus 1.5",
+		"--health-cmd curl -f http://x/healthz",
+	} {
+		if !strings.Contains(j, want) {
+			t.Fatalf("missing %q in %q", want, j)
+		}
+	}
+	if copied.Restart != "on-failure:5" {
+		t.Fatalf("restart=%q", copied.Restart)
+	}
+	none, err := parseInspectCopy(
+		`[{"Config":{"Healthcheck":{"Test":["NONE"]}},
+		  "HostConfig":{"NetworkMode":"bridge"}}]`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j = strings.Join(none.Args, " ")
+	if !strings.Contains(j, "--no-healthcheck") || strings.Contains(j, "--network") {
+		t.Fatalf("NONE/bridge args=%q", j)
+	}
+	if _, err := parseInspectCopy(`[]`, nil); err == nil {
+		t.Fatal("empty inspect array must error")
+	}
+	if _, err := parseInspectCopy(`{bad`, nil); err == nil {
+		t.Fatal("malformed inspect must error")
+	}
+}
+
+func TestWireImageRefHelpers(t *testing.T) {
+	for image, want := range map[string]string{
+		"ghcr.io/a/b":            "ghcr.io/a/b",
+		"ghcr.io/a/b:v1":         "ghcr.io/a/b",
+		"localhost:5000/a/b:v1":  "localhost:5000/a/b",
+		"localhost:5000/a/b":     "localhost:5000/a/b",
+		"ghcr.io/a/b@sha256:abc": "ghcr.io/a/b",
+	} {
+		if got := imageRepo(image); got != want {
+			t.Fatalf("imageRepo(%q)=%q want %q", image, got, want)
+		}
+	}
+	if repo, tag, ok := imageTag("localhost:5000/a/b:v2"); !ok ||
+		repo != "localhost:5000/a/b" || tag != "v2" {
+		t.Fatalf("imageTag registry-port=%q %q %v", repo, tag, ok)
+	}
+	for _, untagged := range []string{"ghcr.io/a/b", "localhost:5000/a/b",
+		"ghcr.io/a/b@sha256:abc", "ghcr.io/a/b:"} {
+		if _, _, ok := imageTag(untagged); ok {
+			t.Fatalf("imageTag(%q) must be untagged", untagged)
+		}
+	}
+}
+
+func TestWireDashEnvFilesAndRedact(t *testing.T) {
+	if got := dashEnvFiles(ClaimTicket{}); got[0] !=
+		"/home/collin/.config/bridge/dash.env" ||
+		got[1] != "/home/collin/.config/bridge/account-node.env" {
+		t.Fatalf("default env files=%v", got)
+	}
+	got := dashEnvFiles(ClaimTicket{DashEnvFile: "/x/dash.env",
+		AccountNodeEnvFile: "/y/account.env"})
+	if got[0] != "/x/dash.env" || got[1] != "/y/account.env" {
+		t.Fatalf("override env files=%v", got)
+	}
+	redacted := redactArgs([]string{"run", "-e", "TOKEN=s3cret",
+		"--env", "PLAIN", "--name", "bridge-dash"})
+	if strings.Contains(redacted, "s3cret") ||
+		!strings.Contains(redacted, "TOKEN=***") ||
+		!strings.Contains(redacted, "bridge-dash") {
+		t.Fatalf("redactArgs=%q", redacted)
+	}
+}
