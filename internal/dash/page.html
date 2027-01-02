@@ -1275,6 +1275,7 @@ body.modal-open .content{overflow:hidden}
             <strong id="fSched">—</strong>
             <span class="sub" id="fSchedSub">调度未启用</span>
           </div>
+          <div class="recon" id="deployBadge" aria-label="部署状态">deploy-badge 暂无部署记录</div>
           <div class="pool-split" id="poolSplit" aria-label="按池拆分（任务槽与会话）" hidden></div>
           <div class="recon" id="sessionRecon" aria-label="会话三源对账" hidden></div>
         </section>
@@ -2598,6 +2599,12 @@ body.modal-open .content{overflow:hidden}
       }).join('\n'))+'">No Data/Error '+badSources.length+' 源</span>';
     }
     sub.innerHTML=caption;
+    var dbEl=$('#deployBadge');
+    if(dbEl){
+      var db=ov&&ov.deploy_badge;
+      var dbText=(db&&db.text)?db.text:'deploy-badge 暂无部署记录';
+      if(dbEl.__h!==dbText){dbEl.textContent=dbText;dbEl.__h=dbText}
+    }
     var ps=$('#poolSplit');
     if(ps){
       var pools=(ov&&ov.pools)||[];

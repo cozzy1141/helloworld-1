@@ -6,6 +6,7 @@
 #   docker build --target executor -t bridge-executor:local -f deploy/docker/Dockerfile .
 #   docker build --target a2a-server -t bridge-a2a-server:local -f deploy/docker/Dockerfile .
 #   docker build --target control  -t bridge-control:local  -f deploy/docker/Dockerfile .
+#   docker build --target control-slim -t bridge-control-slim:local -f deploy/docker/Dockerfile .
 #   docker build --target lane     -t bridge-lane:local     -f deploy/docker/Dockerfile .
 #
 # lane 是租约宿主（Kaggle/Colab 执行端）镜像：与 executor 同一层，另保证
@@ -499,3 +500,76 @@ LABEL org.opencontainers.image.title="bridge-control" \
 WORKDIR /home/bridge
 # 端口由 network_mode: host 直接用宿主网络，这里只作声明。
 EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771 18993
+
+# ---------- 控制面 slim（2027-01-02 image-slim P2） ----------
+# compose.control.yml 除 a2a-server 外 12 个 service 的镜像：alpine + apk
+# 子集 + 7 个 Go 二进制 + Python 脚本/entrypoint/healthcheck。完整 control
+# 阶段保留给 a2a-server（唯一 ACP payload 消费者）、agent create 的一次性
+# reconcile 容器（要 Node 运行时装 adapter，dash 只写 ops 队列不执行）与
+# 运维二进制提取。slim 不带 Node 运行时：误用 slim 跑上述两类任务会因缺
+# 运行时直接失败，而不是半可用。层序固定：apk -> 二进制（字母序）-> 脚本
+# -> chmod/冒烟 -> label（末尾，防 VERSION 破层共享）。
+#   docker build --target control-slim -t bridge-control-slim:local -f deploy/docker/Dockerfile .
+FROM alpine:3.22 AS control-slim
+RUN apk add --no-cache ca-certificates tzdata bash git openssh-client curl procps \
+        su-exec python3 py3-yaml rsync wget
+RUN mkdir -p /home/bridge \
+    && chown 1000:1000 /home/bridge \
+    && addgroup -g 1000 collin \
+    && adduser -D -u 1000 -G collin -h /home/bridge -s /bin/bash collin
+COPY --from=build /out/audit-redact /usr/local/bin/audit-redact
+COPY --from=build /out/bridge /usr/local/bin/bridge
+COPY --from=build /out/cred-broker /usr/local/bin/cred-broker
+COPY --from=build /out/cred-key /usr/local/bin/cred-key
+COPY --from=build /out/cred-lease /usr/local/bin/cred-lease
+COPY --from=build /out/deploy-agent /usr/local/bin/deploy-agent
+COPY --from=build /out/deploy-manifest /usr/local/bin/deploy-manifest
+COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
+COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
+COPY deploy/codeg-mcp-workspace.py /usr/local/bin/codeg-mcp-workspace
+COPY deploy/executor_target.py /usr/local/bin/executor_target.py
+COPY deploy/gitcred_guard.py /usr/local/bin/gitcred_guard
+COPY deploy/docker/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-ui-proxy.sh
+COPY deploy/docker/entrypoint-dash-tasks.sh /usr/local/bin/entrypoint-dash-tasks.sh
+COPY deploy/docker/entrypoint-executor-link.sh /usr/local/bin/entrypoint-executor-link.sh
+COPY deploy/docker/entrypoint-laneq-owner.sh /usr/local/bin/entrypoint-laneq-owner.sh
+COPY deploy/docker/entrypoint-reconciler-owner.sh /usr/local/bin/entrypoint-reconciler-owner.sh
+COPY deploy/docker/healthcheck-relay.sh /usr/local/bin/healthcheck
+COPY deploy/docker/healthcheck-laneq.sh /usr/local/bin/healthcheck-laneq
+COPY deploy/docker/healthcheck-reconciler-owner.sh /usr/local/bin/healthcheck-reconciler-owner
+COPY deploy/docker/healthcheck-tcp.sh /usr/local/bin/healthcheck-tcp
+RUN chmod 0755 /usr/local/bin/audit-redact /usr/local/bin/bridge \
+        /usr/local/bin/cred-broker /usr/local/bin/cred-key /usr/local/bin/cred-lease \
+        /usr/local/bin/deploy-agent /usr/local/bin/deploy-manifest \
+        /usr/local/bin/codeg-mcp-relay /usr/local/bin/codeg-mcp-workspace \
+        /usr/local/bin/claude-transcript-sync /usr/local/bin/gitcred_guard \
+        /usr/local/bin/entrypoint-ui-proxy.sh /usr/local/bin/entrypoint-dash-tasks.sh \
+        /usr/local/bin/entrypoint-executor-link.sh /usr/local/bin/entrypoint-laneq-owner.sh \
+        /usr/local/bin/entrypoint-reconciler-owner.sh \
+        /usr/local/bin/healthcheck /usr/local/bin/healthcheck-tcp \
+        /usr/local/bin/healthcheck-laneq /usr/local/bin/healthcheck-reconciler-owner \
+    && ln -sf /usr/local/bin/gitcred_guard /usr/local/bin/gitcred_guard.py \
+    && test -x /usr/local/bin/audit-redact \
+    && test -x /usr/local/bin/bridge \
+    && test -x /usr/local/bin/cred-broker \
+    && test -x /usr/local/bin/cred-key \
+    && test -x /usr/local/bin/cred-lease \
+    && test -x /usr/local/bin/deploy-agent \
+    && test -x /usr/local/bin/deploy-manifest \
+    && test -x /usr/local/bin/codeg-mcp-workspace \
+    && grep -q '"name": "lane_notify"' /usr/local/bin/codeg-mcp-workspace \
+    && grep -q 'def lane_notify(' /usr/local/bin/codeg-mcp-workspace \
+    && grep -q 'check_user_feedback' /usr/local/bin/codeg-mcp-workspace \
+    && grep -q 'BROKER_TOOLS' /usr/local/bin/codeg-mcp-workspace \
+    && /usr/local/bin/cred-key --help >/dev/null 2>&1 \
+    && /usr/local/bin/cred-broker --help >/dev/null 2>&1 \
+    && /usr/local/bin/cred-lease --help >/dev/null 2>&1 \
+    && /usr/local/bin/audit-redact --help >/dev/null 2>&1 \
+    && git --version >/dev/null 2>&1 \
+    && python3 -c 'import yaml'
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-control-slim" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge control-plane slim: relay, dash, mcp-relay, executor-link, transcript-sync, laneq-owner, reconciler-owner, cred-broker"
+WORKDIR /home/bridge
+EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771

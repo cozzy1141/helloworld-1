@@ -1,7 +1,8 @@
 # 静默CI (2026-12-29): job恒success不发fail邮件, 成败看VERDICT行/verdict artifact, ci_probe判读打回.
 # bridge Docker images -> GHCR
 #
-# Builds the targets of deploy/docker/Dockerfile (relay, executor, lane, control)
+# Builds the targets of deploy/docker/Dockerfile (relay, executor, lane, control,
+# control-slim; pushed as helloworld-bridge-control-slim)
 # and pushes them to ghcr.io/<repository_owner>/*.
 #
 # The `lane` target (executor + cred-lease + cred-git-helper) is built on every
@@ -17,15 +18,15 @@
 #     check: deploy/image_tag_caliber.py)
 #   - push of a v* tag: build + push, tags `<version>` (without the v),
 #     `latest`, and bare 7-char `<short sha>`
-#   - pull_request to main: build only (no push), to catch Dockerfile
-#     breakage before merge
+#   - pull_request to main/feature-bridge: build only (no push), to catch
+#     Dockerfile breakage before merge (PR slow lane)
 #
 # Auth uses the automatic GITHUB_TOKEN (permissions: packages: write below);
 # no PAT or repository secret is needed. The build only pulls public
 # resources (golang image, claude-agent-acp GitHub release, pi-acp from npm),
 # and .dockerignore keeps secrets and env files out of the image.
 #
-# Artifact reuse (2026-12-27): compile single job builds 7 binaries once
+# Artifact reuse (2026-12-27): compile single job builds 10 binaries once
 # (bin-export type=local -> upload-artifact, sha256 manifest); image matrix
 # downloads and injects named context build=./bin-artifact shadowing the
 # build stage, so COPY --from=build is unchanged and Go compile runs once
@@ -34,13 +35,22 @@
 # binary sha256 matches artifact SHA256SUMS; else shadowing failed.
 #
 # Cache (2026-12-27): per-target GHA cache scope (bridge-<target>, so the
-# four matrix jobs stop evicting each other from the shared 10GB repo cache)
+# five matrix jobs stop evicting each other from the shared 10GB repo cache)
 # plus a GHCR registry cache (bridge-<target>:buildcache, mode=max) that
 # survives GHA cache eviction and is shared across branches/runners.
 # Registry cache is written only on non-PR builds of pushed targets:
 # PR builds (possibly from forks, no packages:write) and the unpushed
 # `lane` target use GHA cache only, so lane layers are never published
 # indirectly through a buildcache tag.
+# Compression (2027-01-02 image-slim P2): gzip retained explicitly.
+# buildx/BuildKit image exporter supports zstd compression +
+# force-compression via outputs, but (1) pull-side Docker/containerd
+# version on the deploy host is unverified (zstd layers need Docker
+# Engine 23+ / containerd 1.5+; a failed pull breaks deploy), and
+# (2) force-compression would recompress the shared acp-base layers and
+# break layer dedup between control/executor. Revisit zstd only after
+# the deploy host version is verified and layer sharing is re-measured.
+#
 # Cache export is best-effort (ignore-error=true on every cache-to):
 # a PR run whose token has no cache-write scope (fork PR, or a run
 # created after the PR already merged, cache mode=read) must not fail
@@ -56,9 +66,9 @@ on:
     branches: [main, feature-bridge]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, feature-bridge]
     paths:
-      - "deploy/docker/**"
+      - "deploy/**"
       - "cmd/**"
       - "internal/**"
       - "go.mod"
@@ -119,7 +129,7 @@ jobs:
         run: |
           cd bin-artifact
           ls -la out/
-          for b in bridge a2a-server cred-lease cred-git-helper cred-key cred-broker acp-remote; do
+          for b in bridge a2a-server cred-lease cred-git-helper cred-key cred-broker acp-remote audit-redact deploy-manifest deploy-agent; do
             test -x "out/$b" || { echo "missing out/$b"; exit 1; }
           done
           sha256sum out/* | tee SHA256SUMS
@@ -156,7 +166,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [relay, executor, lane, control]
+        target: [relay, executor, lane, control, control-slim]
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -172,6 +182,11 @@ jobs:
           cd bin-artifact
           sha256sum -c SHA256SUMS
           chmod 0755 out/*
+          # Normalise mtime: artifact download stamps differ per matrix
+          # job, so identical binaries produced distinct COPY layers per
+          # target (no cross-image layer sharing). Epoch mtime makes the
+          # tar header identical wherever the same binary is copied.
+          touch -d @0 out/*
 
       - name: Set image version
         id: version
