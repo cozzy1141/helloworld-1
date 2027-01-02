@@ -123,6 +123,12 @@ def _scenario_kinds(scenarios):
     return kinds
 
 
+def _blocked_out(out, reasons):
+    out["blocked"] = True
+    out["reason"] = "; ".join(reasons)
+    return out
+
+
 def validate_bdd(workspace, fm):
     """BDD 启动前校验. 返回 dict; blocked=True 时 pi 不得启动."""
     fm = fm or {}
@@ -141,30 +147,21 @@ def validate_bdd(workspace, fm):
     if phase and phase not in PHASES:
         reasons.append("bdd: invalid phase %s" % phase)
     if not ref:
-        reasons.append("bdd: scenario_ref missing")
-        out["blocked"] = True
-        out["reason"] = "; ".join(reasons)
-        return out
+        return _blocked_out(out, reasons + ["bdd: scenario_ref missing"])
     if "://" in ref or os.path.isabs(ref):
-        reasons.append("bdd: scenario_ref must be repo-relative")
-        out["blocked"] = True
-        out["reason"] = "; ".join(reasons)
-        return out
+        return _blocked_out(
+            out, reasons + ["bdd: scenario_ref must be repo-relative"])
     path = os.path.realpath(os.path.join(workspace, ref))
     if os.path.commonpath([path, os.path.realpath(workspace)]) != \
             os.path.realpath(workspace):
-        reasons.append("bdd: scenario_ref escapes workspace")
-        out["blocked"] = True
-        out["reason"] = "; ".join(reasons)
-        return out
+        return _blocked_out(
+            out, reasons + ["bdd: scenario_ref escapes workspace"])
     try:
         with open(path) as f:
             doc = json.load(f)
     except (OSError, ValueError) as e:
-        reasons.append("bdd: scenario file unreadable %s (%s)" % (ref, e))
-        out["blocked"] = True
-        out["reason"] = "; ".join(reasons)
-        return out
+        return _blocked_out(out, reasons + [
+            "bdd: scenario file unreadable %s (%s)" % (ref, e)])
     scenarios = doc.get("scenarios") if isinstance(doc, dict) else None
     scenarios = scenarios if isinstance(scenarios, list) else []
     out["scenarios"] = scenarios
