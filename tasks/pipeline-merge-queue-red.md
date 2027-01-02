@@ -10,7 +10,10 @@ S6 behavior ui/infra/deploy必填 Then写截图可指认物 PASS须snapshot/Play
 回执首行注明 test-writing 已读 + 本行 change_kind + 必需类清单。
 change_kind=deploy 必需类 integration/acceptance/regression
 then_hash: 200bc3a079aaf50dcae5be50a75bf2cbcc8f839cad99c54f0d249e286c74ef81
-scenario_author: main-20270102 (author!=owner f8a43d32, 盲写step)
+scenario_author: main-20270102
+executor: f8a43d32
+change_kind: deploy
+scenario_ref: scenarios/pipeline-merge-queue.scenarios.json
 scenario_count=8 追溯=0/0 (bdd-trace.json 由 CI 产出, 数字不手填)
 example_mapping: {"rules": ["同trunk串行", "毒候选踢出不堵队", "合并事件逐发落持久面"], "examples": ["两feat并发绿串行合并", "毒候选回红其余继续"], "open_questions": []}
 红卡=0, 可进红。
