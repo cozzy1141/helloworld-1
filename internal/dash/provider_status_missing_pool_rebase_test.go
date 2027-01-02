@@ -45,9 +45,9 @@ func missingPoolRebaseFixture(t *testing.T, includeColab, includeKaggle bool) (*
 	return New(loadRouter(t, ""), cfg), now
 }
 
-// TestProviderStatusEnvelopeMissingKagglePoolNoData 覆盖与缺 colab 对称的场景：
-// 只有 colab.json、缺 kaggle.json 时聚合必须降级为 no_data，并显式输出
-// provider_status.kaggle=expected/no_data，不能因 colab 在就报 ok。
+// TestProviderStatusEnvelopeMissingKagglePoolNoData：kaggle 已移除、
+// 不再是期望池——只有 colab.json、缺 kaggle.json 时聚合照常 ok，
+// 且不输出 provider_status.kaggle 信封（缺失不报 No Data 残留）。
 func TestProviderStatusEnvelopeMissingKagglePoolNoData(t *testing.T) {
 	c, _ := missingPoolRebaseFixture(t, true, false)
 	snap := c.Refresh(context.Background())
@@ -56,17 +56,14 @@ func TestProviderStatusEnvelopeMissingKagglePoolNoData(t *testing.T) {
 	}
 
 	agg := envelopeBySource(t, snap.DataSources, "provider_status")
-	if agg.Status == DataSourceStatusOK {
-		t.Fatalf("缺 kaggle 池时 provider_status 聚合不得为 ok: %+v", agg)
+	if agg.Status != DataSourceStatusOK || !agg.Expected || !agg.Observed {
+		t.Fatalf("期望池只剩 colab 且在源时聚合应为 expected/observed/ok: %+v", agg)
 	}
-	if agg.Status != DataSourceStatusNoData || !agg.Expected || !agg.Observed {
-		t.Fatalf("缺 kaggle 池时聚合应为 expected/observed/no_data: %+v", agg)
-	}
-	if !strings.Contains(agg.Detail, "missing=kaggle") {
-		t.Fatalf("聚合明细应指出缺 kaggle 池: %q", agg.Detail)
+	if strings.Contains(agg.Detail, "missing=") {
+		t.Fatalf("聚合明细不得再列缺池（含 kaggle）: %q", agg.Detail)
 	}
 	if agg.AgeS == nil {
-		t.Fatalf("部分观测时聚合仍应带已观测源的新鲜度: %+v", agg)
+		t.Fatalf("聚合应带 colab 的新鲜度: %+v", agg)
 	}
 
 	colabEnv := envelopeBySource(t, snap.DataSources, "provider_status.colab")
@@ -74,20 +71,13 @@ func TestProviderStatusEnvelopeMissingKagglePoolNoData(t *testing.T) {
 		t.Fatalf("已观测 colab 条目应保持 ok/observed/age: %+v", colabEnv)
 	}
 
-	kaggleEnv := envelopeBySource(t, snap.DataSources, "provider_status.kaggle")
-	if kaggleEnv.Status != DataSourceStatusNoData || !kaggleEnv.Expected || kaggleEnv.Observed {
-		t.Fatalf("缺 kaggle 条目应为 expected/no_data/未观测: %+v", kaggleEnv)
-	}
-	if kaggleEnv.AgeS != nil || kaggleEnv.UpdatedAt != 0 {
-		t.Fatalf("缺 kaggle 条目不得伪造年龄或时间戳: %+v", kaggleEnv)
-	}
-	if kaggleEnv.Scope == "" || !strings.Contains(kaggleEnv.Detail, "kaggle.json") {
-		t.Fatalf("缺 kaggle 条目必须带口径并指明 kaggle.json: %+v", kaggleEnv)
-	}
+	requireNoEnvelope(t, snap.DataSources, "provider_status.kaggle")
+	requireNoOverviewPool(t, snap.Overview, OverviewPoolKaggle)
 }
 
-// TestProviderStatusEnvelopeMissingBothPoolsNoData 覆盖两个期望池都缺失：
-// 聚合与 colab/kaggle 两条规范明细都必须显式 no_data，且不伪造观测与年龄。
+// TestProviderStatusEnvelopeMissingBothPoolsNoData：期望池（只剩
+// colab）与历史 kaggle 文件都缺失时，聚合与 colab 规范明细显式
+// no_data 且不伪造观测与年龄，kaggle 不出信封。
 func TestProviderStatusEnvelopeMissingBothPoolsNoData(t *testing.T) {
 	c, _ := missingPoolRebaseFixture(t, false, false)
 	snap := c.Refresh(context.Background())
@@ -97,28 +87,29 @@ func TestProviderStatusEnvelopeMissingBothPoolsNoData(t *testing.T) {
 
 	agg := envelopeBySource(t, snap.DataSources, "provider_status")
 	if agg.Status == DataSourceStatusOK {
-		t.Fatalf("两期望池都缺时 provider_status 聚合不得为 ok: %+v", agg)
+		t.Fatalf("期望池缺失时 provider_status 聚合不得为 ok: %+v", agg)
 	}
 	if agg.Status != DataSourceStatusNoData || !agg.Expected || agg.Observed {
-		t.Fatalf("两池都缺时聚合应为 expected/unobserved/no_data: %+v", agg)
+		t.Fatalf("期望池缺失时聚合应为 expected/unobserved/no_data: %+v", agg)
 	}
-	if !strings.Contains(agg.Detail, "missing=colab,kaggle") {
-		t.Fatalf("聚合明细应指出缺 colab,kaggle: %q", agg.Detail)
+	if !strings.Contains(agg.Detail, "missing=colab") || strings.Contains(agg.Detail, "missing=colab,kaggle") {
+		t.Fatalf("聚合明细应只指出缺 colab: %q", agg.Detail)
 	}
 	if agg.AgeS != nil {
 		t.Fatalf("无任何观测时聚合不得伪造年龄: %+v", agg)
 	}
 
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	for _, pool := range []string{OverviewPoolColab} {
 		env := envelopeBySource(t, snap.DataSources, "provider_status."+pool)
 		if env.Status != DataSourceStatusNoData || !env.Expected || env.Observed {
-			t.Fatalf("两池都缺时 %s 条目应为 expected/unobserved/no_data: %+v", pool, env)
+			t.Fatalf("期望池缺失时 %s 条目应为 expected/unobserved/no_data: %+v", pool, env)
 		}
 		if env.AgeS != nil || env.UpdatedAt != 0 {
-			t.Fatalf("两池都缺时 %s 条目不得伪造年龄或时间戳: %+v", pool, env)
+			t.Fatalf("期望池缺失时 %s 条目不得伪造年龄或时间戳: %+v", pool, env)
 		}
 		if env.Scope == "" || !strings.Contains(env.Detail, pool+".json") {
-			t.Fatalf("两池都缺时 %s 条目必须带口径并指明 %s.json: %+v", pool, pool, env)
+			t.Fatalf("期望池缺失时 %s 条目必须带口径并指明 %s.json: %+v", pool, pool, env)
 		}
 	}
+	requireNoEnvelope(t, snap.DataSources, "provider_status.kaggle")
 }
