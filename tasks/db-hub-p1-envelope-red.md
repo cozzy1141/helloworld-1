@@ -32,3 +32,5 @@ sys.path 插入本目录后 from envelope_cursor import harvest, reconcile。
 禁创建/修改任何实现文件。写完运行 python3 -m unittest discover -s scripts/db_hub
 预期失败 (envelope_cursor.py 不存在), 回复列失败名单。不要改其他文件。
 真行关键词: envelope_cursor_harvest
+
+重推注: 上轮session run 53275544629 cancelled (并发取消), 本次重触发红段。
