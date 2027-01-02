@@ -101,8 +101,11 @@ class AcpBackupHardlinkTest(unittest.TestCase):
 class DockerfileLabelTest(unittest.TestCase):
     def test_version_label_after_big_layers_control_stage(self):
         text = Path(HERE, "docker", "Dockerfile").read_text()
-        control = text[text.rindex("FROM alpine:3.22 AS control"):]
-        self.assertLess(control.index("COPY --from=executor /opt/bridge/acp-bun"),
+        # pi-only: control FROM shared base (pi-acp), no acp-bun payload;
+        # VERSION label still after the binary COPY layers.
+        control = text[text.rindex("AS control\n"):]
+        self.assertNotIn("/opt/bridge/acp-bun", control)
+        self.assertLess(control.index("COPY --from=build /out/bridge"),
                         control.index("org.opencontainers.image.version"))
         self.assertLess(control.index("RUN apk add"),
                         control.index("org.opencontainers.image.version"))

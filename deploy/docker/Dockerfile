@@ -22,11 +22,10 @@
 #   - 不带 systemd：relay/serve 本身就是单进程，信号由 PID 1 直接处理。
 
 ARG GO_VERSION=1.27
-# acp-base digest pin（2026-12-24 开源C）：executor/control 的 apk+acp-bun
-# 大层拆独立 base 镜像，CNB 先 ensure-base-image.sh 构建/复用并按
-# ghcr.io/stickland1101/bridge-acp-base@sha256:<digest> 传入；本地默认
-# 用同文件 acp-base stage，零外部依赖。acp 不升级则 base digest 不变，
-# 所有版本共享同一大层（此前每版 unique 717MB）。
+# acp-base（2027-01-02 pi-only）：executor/control 共享 apk+pi-acp 层。
+# claude/acp-bun 与 opencode 不再烘入（230+124MB），改 executor.yaml
+# manifest 按需装卷（docs/image-pi-only-distributor.md）。旧 stickland
+# acp-base digest pin 已去：pin 旧 base 会把 claude 烘回来。
 ARG BRIDGE_BASE_IMAGE=acp-base
 # 固定时间戳保层可复现：动态值（commit 时间）会每版破缓存，须恒定 0。
 ARG SOURCE_DATE_EPOCH=0
@@ -130,26 +129,41 @@ COPY --from=compile-src /out /out
 FROM compile-src AS build
 
 
-# ---------- acp-base：apk 工具集 + acp-bun（digest pin 的共享大层） ----------
-# executor 与 control 的 apk 并集 + claude-agent-acp 发布包。只在 acp
-# 版本/apk 集变化时重建；其余版本 FROM 同一 digest，层零新增。
+# ---------- acp-base：apk 工具集 + pi-acp（pi-only 共享层） ----------
+# executor 与 control 的 apk 并集 + pi-acp（默认唯一 agent payload）。
+# claude/opencode/mcp/skill 走 executor.yaml manifest 由 loader 装卷。
 FROM alpine:3.22 AS acp-base
 RUN apk add --no-cache ca-certificates tzdata bash git openssh-client curl procps \
         su-exec nodejs npm python3 py3-yaml rsync wget
-ARG CLAUDE_AGENT_ACP_VERSION=0.109.1
-ARG CLAUDE_AGENT_ACP_SHA256=e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70
-RUN mkdir -p /opt/bridge/acp-bun \
-    && cd /tmp \
-    && curl -fsSL -o claude-agent-acp.tar.gz "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v${CLAUDE_AGENT_ACP_VERSION}/claude-agent-acp-linux-x64.tar.gz" \
-    && echo "${CLAUDE_AGENT_ACP_SHA256}  claude-agent-acp.tar.gz" | sha256sum -c - \
-    && tar -xzf claude-agent-acp.tar.gz -C /opt/bridge/acp-bun \
-    && chmod 0755 /opt/bridge/acp-bun/claude-agent-acp /opt/bridge/acp-bun/claude \
-    && rm -f claude-agent-acp.tar.gz \
-    && chmod -R a+rX /opt/bridge/acp-bun \
-    && find /opt/bridge/acp-bun -exec touch -d @0 {} + \
-    && test -x /opt/bridge/acp-bun/claude-agent-acp
+# pi-acp@0.0.35 + 仓内 patched dist（MCP/silent-length 补丁，sha 权威在
+# deploy/pi-acp-dist-sync.json）。依赖平级包必须同拷 node_modules。
+RUN mkdir -p /opt/bridge/pi-acp-pkg \
+    && npm install --prefix /tmp/pi-acp-install --no-audit --no-fund "pi-acp@0.0.35" \
+    && cp -r /tmp/pi-acp-install/node_modules/pi-acp/. /opt/bridge/pi-acp-pkg/ \
+    && mkdir -p /opt/bridge/pi-acp-pkg/node_modules \
+    && cp -r /tmp/pi-acp-install/node_modules/. /opt/bridge/pi-acp-pkg/node_modules/ \
+    && rm -rf /tmp/pi-acp-install /opt/bridge/pi-acp-pkg/node_modules/pi-acp \
+    && test -f /opt/bridge/pi-acp-pkg/dist/index.js \
+    && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
+    && chmod -R a+rX /opt/bridge
+ARG PI_ACP_PATCHED_DIST_SHA256=40ca1cefb779784808cb62314ff29455b9c562a508f96088a3eadf0e91bf26e9
+COPY deploy/docker/pi-acp-mcp-patched-dist.js /opt/bridge/pi-acp-pkg/dist/index.js
+RUN echo "${PI_ACP_PATCHED_DIST_SHA256}  /opt/bridge/pi-acp-pkg/dist/index.js" | sha256sum -c - \
+    && grep -q "mcp.json" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && grep -q -- "--approve" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && grep -q "turnLength" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && grep -q "max_tokens" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && grep -q "PI_ACP_USAGE_UPDATE_MODE" /opt/bridge/pi-acp-pkg/dist/index.js \
+    && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
+    && chmod 0755 /opt/bridge/pi-acp-pkg/dist/index.js \
+    && chmod -R a+rX /opt/bridge/pi-acp-pkg
+# loader + manifest：entrypoint 对账装 agent/mcp/skill 到 BRIDGE_AGENT_HOME 卷
+COPY deploy/docker/executor_loader.py /usr/local/bin/executor_loader.py
+COPY deploy/docker/executor.yaml /etc/bridge/executor.yaml
+RUN chmod 0755 /usr/local/bin/executor_loader.py \
+    && python3 /usr/local/bin/executor_loader.py --print-config-hash >/dev/null
 LABEL org.opencontainers.image.title="bridge-acp-base" \
-      org.opencontainers.image.description="shared apk + acp-bun base layer, digest-pinned"
+      org.opencontainers.image.description="shared apk + pi-acp base layer (pi-only)"
 
 # ---------- 分发端：relay ----------
 FROM alpine:3.22 AS relay
@@ -187,8 +201,8 @@ CMD ["relay"]
 # ---------- 执行端：serve ----------
 FROM ${BRIDGE_BASE_IMAGE} AS executor
 
-# bash/git/ssh 是 agent 在 workspace 里工作的最低工具集；node/python/pi/claude
-# 等运行时请按需从本镜像扩展（见 docs/docker-deploy.md "扩展执行端镜像"）。
+# bash/git/ssh 是 agent 在 workspace 里工作的最低工具集；默认 agent 只 pi，
+# 其余 agent/mcp/skill 按 executor.yaml manifest 装卷。
 # nodejs/npm 在此是必需的：pi-acp adapter 是 Node 包，运行时也要 node。
 RUN addgroup -g 10001 bridge \
     && adduser -D -u 10001 -G bridge -h /home/bridge -s /bin/bash bridge \
@@ -222,76 +236,10 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/entrypoint /usr/local/bin/he
     && BRIDGE_CRED_LEASE_BOOTSTRAP=on /usr/local/bin/cred-lease --help >/dev/null \
     && printf '' | /usr/local/bin/cred-git-helper get >/dev/null
 
-# ACP adapter 与 agent：烘进镜像，不再依赖执行端宿主 /work 下的二进制。
-# - claude-agent-acp + claude：GitHub release v0.109.1（与 internal/artifact/colab.json
-#   原先的版本与 sha256 一致），解到 /opt/bridge/acp-bun；
-# - pi-acp：npm pi-acp@0.0.35（与执行端 /work/pi-acp-pkg 同一版本），装到
-#   /opt/bridge/pi-acp-pkg（包根目录即 dist/index.js，与原来一致）。
-#   注意：只拷包体不够，依赖（@agentclientprotocol/sdk 等）是 node_modules
-#   下的平级包，必须一起拷到 pi-acp-pkg/node_modules，否则运行时报
-#   ERR_MODULE_NOT_FOUND（2026-11-23 切 compose 后 pi 会话起不来就是这个原因）。
-#   另外 dist/index.js 会被 MCP 补丁版覆盖（见下面的 COPY + ARG
-#   PI_ACP_PATCHED_DIST_SHA256；权威 sha 在 deploy/pi-acp-dist-sync.json）。
-# 路径 /opt/bridge/*：需同步把 BRIDGE_ROOTS 加上 /opt/bridge（executor.env），
-# 否则 bridge 后端会以 403 拒绝该 adapter 路径。
-# pi CLI（/usr/local/bin/pi）仍由宿主挂载提供（与 node/python 同属 agent 运行时）。
-# acp-bun 已在 acp-base 大层（digest pin），此处只装 pi-acp。
-RUN mkdir -p /opt/bridge/pi-acp-pkg \
-    && test -x /opt/bridge/acp-bun/claude-agent-acp \
-    && npm install --prefix /tmp/pi-acp-install --no-audit --no-fund "pi-acp@0.0.35" \
-    && cp -r /tmp/pi-acp-install/node_modules/pi-acp/. /opt/bridge/pi-acp-pkg/ \
-    && mkdir -p /opt/bridge/pi-acp-pkg/node_modules \
-    && cp -r /tmp/pi-acp-install/node_modules/. /opt/bridge/pi-acp-pkg/node_modules/ \
-    && rm -rf /tmp/pi-acp-install /opt/bridge/pi-acp-pkg/node_modules/pi-acp \
-    && test -f /opt/bridge/pi-acp-pkg/dist/index.js \
-    && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
-    && chmod -R a+rX /opt/bridge
+# pi-acp 已在 acp-base 共享层；claude/opencode 改 manifest 装卷（executor.yaml）。
+RUN test -x /opt/bridge/pi-acp-pkg/dist/index.js
 
-# pi-acp MCP + silent-length patch: pristine pi-acp@0.0.35 accepts MCP servers
-# in ACP params but never wires them to pi (it stores mcpServers and never
-# reads them), and old dist lacked the stopReason=length -> max_tokens mapping
-# (JS-layer degradation). The pre-built patched dist (sha256 63afc889...,
-# canonical in deploy/pi-acp-dist-sync.json) replaces the pristine one: it
-# writes session stdio MCP servers to <cwd>/.pi/mcp.json with "exposure":
-# "direct" and spawns pi with --approve. Build context file is the source-level
-# path consumed here; sha256sum + marker greps fail the build on any drift.
-ARG PI_ACP_PATCHED_DIST_SHA256=40ca1cefb779784808cb62314ff29455b9c562a508f96088a3eadf0e91bf26e9
-COPY deploy/docker/pi-acp-mcp-patched-dist.js /opt/bridge/pi-acp-pkg/dist/index.js
-RUN echo "${PI_ACP_PATCHED_DIST_SHA256}  /opt/bridge/pi-acp-pkg/dist/index.js" | sha256sum -c - \
-    && grep -q "mcp.json" /opt/bridge/pi-acp-pkg/dist/index.js \
-    && grep -q -- "--approve" /opt/bridge/pi-acp-pkg/dist/index.js \
-    && grep -q "turnLength" /opt/bridge/pi-acp-pkg/dist/index.js \
-    && grep -q "max_tokens" /opt/bridge/pi-acp-pkg/dist/index.js \
-    && grep -q "PI_ACP_USAGE_UPDATE_MODE" /opt/bridge/pi-acp-pkg/dist/index.js \
-    && node --check /opt/bridge/pi-acp-pkg/dist/index.js \
-    && chmod 0755 /opt/bridge/pi-acp-pkg/dist/index.js \
-    && chmod -R a+rX /opt/bridge/pi-acp-pkg
-
-# opencode CLI v2.3.0 (anomalyco/opencode)：opencode-remote 的 adapter。
-# 烘在 /opt/bridge/opencode；/work 是宿主 bind mount，会遮住镜像里 /work 下
-# 的文件，所以不能直接烘到 /work/opencode。entrypoint 在容器启动时把它同步
-# 到 /work/opencode（spec 的 -adapter 指向 /work/opencode，spec 本身不动）。
-# 版本标记文件 /opt/bridge/opencode.version 供 entrypoint 做幂等比对。
-# 注意：不要在这里执行 opencode 做冒烟检查。v2.3.0 linux-x64 是动态链接
-# glibc 的 ELF（interpreter /lib64/ld-linux-x86-64.so.2），Alpine（musl）
-# 构建环境没有 glibc，执行即报 not found、exit 127（Actions run
-# 45574402692 实证）；apk add gcompat 也跑不起来（Error relocating:
-# __pthread_key_create: symbol not found，Bun 产物要真 glibc）。运行时靠
-# compose.executor.yml 的 /lib64:/lib64:ro 宿主挂载提供 glibc，live 容器
-# 内 /work/opencode --version 实测正常。所以构建期只做 sha256 校验 +
-# 解压 + test -x，不执行二进制。
-ARG OPENCODE_VERSION=2.3.0
-ARG OPENCODE_SHA256=fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b
-RUN mkdir -p /opt/bridge/opencode \
-    && cd /tmp \
-    && curl -fsSL -o opencode.tar.gz "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" \
-    && echo "${OPENCODE_SHA256}  opencode.tar.gz" | sha256sum -c - \
-    && tar -xzf opencode.tar.gz -C /opt/bridge/opencode \
-    && chmod 0755 /opt/bridge/opencode/opencode \
-    && printf '%s\n' "${OPENCODE_VERSION}" > /opt/bridge/opencode.version \
-    && rm -f opencode.tar.gz \
-    && test -x /opt/bridge/opencode/opencode \
-    && test -s /opt/bridge/opencode.version
+# opencode 不再烘入：manifest 可选装卷，entrypoint 从卷同步 /work/opencode。
 
 # 默认以 bridge 运行（与 systemd 的 User=runner 一致），因此 cap_drop: ALL 下
 # 仍可正常工作。若需要入口替你 chown workspace，可显式 --user root 并加回
@@ -424,15 +372,7 @@ COPY --from=build /out/deploy-agent /usr/local/bin/deploy-agent
 # docs/acp-remote-control-image-20261214.md）。relay/executor/lane 三个阶段
 # 都不装它，保持既有二进制集合不变。
 COPY --from=build /out/acp-remote /usr/local/bin/acp-remote
-# A2A 服务端（a2a-server）要求真实 ACP adapter（-acp-command）。控制面镜像必须自带
-# 一份，否则按仓库 compose 部署会以 "-acp-command is required to serve real ACP
-# turns" 崩溃循环（2026-12-01 线上实证）。这里复用 executor 阶段已经做过 sha256
-# 校验的 claude-agent-acp 发布包（v0.109.1，含 claude CLI），不重复下载、版本与
-# 执行端一致。注意：它是 bun 编译的 glibc 动态二进制（interpreter
-# /lib64/ld-linux-x86-64.so.2），Alpine/musl 镜像自身跑不起来；运行时依赖由
-# compose.control.yml 的 a2a-server 挂宿主 /lib64、/lib/x86_64-linux-gnu、
-# /etc/ld.so.cache 提供（与 mcp-relay 跑 glibc 版 codeg-mcp 同一做法）。
-# acp-bun 已在 acp-base 大层（digest pin），control 不再 COPY。
+# A2A 默认 pi：-acp-command 指 base 层 pi-acp；claude 改 manifest 可选装卷。
 # scripts were in repo but never packaged (2026-12-26 deploy probe FAIL).
 COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
 COPY deploy/claude-transcript-sync.py /usr/local/bin/claude-transcript-sync
@@ -469,9 +409,7 @@ RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/a2a-server /usr/local/bin/co
         /usr/local/bin/cred-key /usr/local/bin/cred-broker /usr/local/bin/cred-lease \
         /usr/local/bin/acp-remote /usr/local/bin/audit-redact /usr/local/bin/deploy-manifest \
         /usr/local/bin/deploy-agent \
-    && chmod -R a+rX /opt/bridge/acp-bun \
-    && test -x /opt/bridge/acp-bun/claude-agent-acp \
-    && test -x /opt/bridge/acp-bun/claude \
+    && test -x /opt/bridge/pi-acp-pkg/dist/index.js \
     && test -x /usr/local/bin/codeg-mcp-workspace \
     && grep -q '"name": "lane_notify"' /usr/local/bin/codeg-mcp-workspace \
     && grep -q 'def lane_notify(' /usr/local/bin/codeg-mcp-workspace \
@@ -573,3 +511,61 @@ LABEL org.opencontainers.image.title="bridge-control-slim" \
       org.opencontainers.image.description="bridge control-plane slim: relay, dash, mcp-relay, executor-link, transcript-sync, laneq-owner, reconciler-owner, cred-broker"
 WORKDIR /home/bridge
 EXPOSE 18880 18881 19001 19002 8765 8767 18990 18995 18771
+
+# ---------- distributor 空壳矩阵（2027-01-02 pi-only） ----------
+# dash/broker/mcp/relay 各单 payload 壳，pull 十几MB；compose 现行 slim
+# 切分不变，部署切空壳走真行逐容器复刻+bak 回滚（S10）。
+FROM alpine:3.22 AS dash
+RUN apk add --no-cache ca-certificates tzdata curl \
+    && addgroup -g 1000 collin \
+    && adduser -D -u 1000 -G collin -h /home/bridge -s /sbin/nologin collin \
+    && mkdir -p /home/bridge/.local/state && chown -R collin:collin /home/bridge
+COPY --from=build /out/bridge /usr/local/bin/bridge
+COPY deploy/docker/healthcheck-relay.sh /usr/local/bin/healthcheck
+RUN chmod 0755 /usr/local/bin/bridge /usr/local/bin/healthcheck
+ENV HOME=/home/bridge
+USER 1000:1000
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-dash" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge dash shell (single binary)"
+WORKDIR /home/bridge
+EXPOSE 8765 8767
+ENTRYPOINT ["/usr/local/bin/bridge"]
+
+FROM alpine:3.22 AS broker
+RUN apk add --no-cache ca-certificates tzdata git \
+    && addgroup -g 1000 collin \
+    && adduser -D -u 1000 -G collin -h /home/bridge -s /sbin/nologin collin \
+    && mkdir -p /home/bridge/.local/state && chown -R collin:collin /home/bridge
+COPY --from=build /out/cred-broker /usr/local/bin/cred-broker
+RUN chmod 0755 /usr/local/bin/cred-broker && git --version >/dev/null
+ENV HOME=/home/bridge
+USER 1000:1000
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-broker" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge cred-broker shell (single binary + git)"
+WORKDIR /home/bridge
+EXPOSE 18996
+ENTRYPOINT ["/usr/local/bin/cred-broker"]
+
+FROM alpine:3.22 AS mcp
+RUN apk add --no-cache ca-certificates tzdata python3 py3-yaml \
+    && addgroup -g 1000 collin \
+    && adduser -D -u 1000 -G collin -h /home/bridge -s /sbin/nologin collin \
+    && mkdir -p /home/bridge/.local/state && chown -R collin:collin /home/bridge
+COPY deploy/codeg-mcp-relay.py /usr/local/bin/codeg-mcp-relay
+COPY deploy/codeg-mcp-workspace.py /usr/local/bin/codeg-mcp-workspace
+COPY deploy/executor_target.py /usr/local/bin/executor_target.py
+RUN chmod 0755 /usr/local/bin/codeg-mcp-relay /usr/local/bin/codeg-mcp-workspace \
+    && python3 -c 'import yaml'
+ENV HOME=/home/bridge
+USER 1000:1000
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="bridge-mcp" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="bridge mcp shell (python relay/workspace)"
+WORKDIR /home/bridge
+EXPOSE 18990 18995
+ENTRYPOINT ["python3", "/usr/local/bin/codeg-mcp-relay"]

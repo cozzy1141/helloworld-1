@@ -1,0 +1,40 @@
+{
+  "schema_version": "2027-01-02",
+  "envelope": {
+    "required": ["schema_version", "op", "idempotency_key", "row_id"],
+    "properties": {
+      "schema_version": {"type": "string", "const": "2027-01-02"},
+      "op": {"type": "string", "enum": ["append", "query", "cursor", "adjudicate", "claim", "heartbeat"]},
+      "idempotency_key": {"type": "string"},
+      "row_id": {"type": "string"}
+    }
+  },
+  "ops": {
+    "append": {"required": ["batch"], "properties": {"batch": {"type": "array", "items": {"type": "object"}}}},
+    "query": {"required": ["cursor"], "properties": {"cursor": {"type": "integer"}}},
+    "cursor": {"required": ["cursor"], "properties": {"cursor": {"type": "integer"}, "wait_s": {"type": "integer"}}},
+    "adjudicate": {"required": ["payload"], "properties": {"payload": {"type": "object"}}},
+    "claim": {"required": ["worker"], "properties": {"worker": {"type": "string"}}},
+    "heartbeat": {"required": ["lease_id"], "properties": {"lease_id": {"type": "string"}}}
+  },
+  "response": {
+    "required": ["cursor", "applied"],
+    "properties": {
+      "http": {"type": "integer"},
+      "status": {"type": "string"},
+      "cursor": {"type": "integer"},
+      "applied": {"type": "integer"},
+      "rows": {"type": "array"},
+      "decision": {"type": "string"},
+      "lease_id": {"type": "string"},
+      "retry_after": {"type": "integer"}
+    }
+  },
+  "errors": {
+    "400": {"error": "malformed_envelope"},
+    "403": {"error": "forbidden"},
+    "409": {"error": "idempotency_conflict"},
+    "429": {"error": "data_backpressure_429", "retry_after": 1},
+    "507": {"error": "SQLITE_FULL"}
+  }
+}

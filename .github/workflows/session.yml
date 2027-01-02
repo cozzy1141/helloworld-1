@@ -12,6 +12,7 @@ on:
       mode: {description: "smoke|pi|canary", default: "smoke"}
       parallel: {description: "单job多pi并行路数1-32", default: "1"}
       model: {description: "pi model(空=默认)", default: ""}
+      provider_chain: {description: "provider链 gptload->cpa->local-subagent(subq/-1214禁入)", default: "gptload/deepseek-v4.1-flash,cpa/deepseek-v4.1-flash,local-subagent"}
       timeout_minutes: {description: "上限330", default: "60"}
 permissions: {contents: read}
 concurrency:
@@ -26,18 +27,27 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: inputs.mode == 'pi'
         with: {node-version: "22"}
+      - name: cache pi install (executor.yaml config-hash)
+        if: inputs.mode == 'pi'
+        uses: actions/cache@1bd1e32a3b5fa7d2be24d5f4a218729fe8a55c95 # v4
+        with:
+          path: ~/.npm
+          key: pi-${{ hashFiles('deploy/docker/executor.yaml') }}
       - name: install pi (pi mode only)
         if: inputs.mode == 'pi'
         run: npm install -g @mariozechner/pi-coding-agent
       - name: run session
         env:
           SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
+          SESSION_PI_API_KEY_FALLBACK: ${{ secrets.SESSION_PI_API_KEY_FALLBACK }}
+          SESSION_CPA_BASE_URL: ${{ secrets.SESSION_CPA_BASE_URL }}
         run: >
           python3 scripts/session_actions/run_session.py
           --task-id "${{ inputs.task_id }}"
           --mode "${{ inputs.mode }}"
           --task-ref "${{ inputs.task_ref }}"
           --checkpoint-ref "${{ inputs.checkpoint_ref }}"
+          --provider-chain "${{ inputs.provider_chain }}"
           --model "${{ inputs.model }}"
           --timeout-minutes "${{ inputs.timeout_minutes }}" --parallel "${{ inputs.parallel }}"
           --out-dir session-out

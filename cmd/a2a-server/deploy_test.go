@@ -67,14 +67,13 @@ func TestControlComposePassesA2ARequiredFlags(t *testing.T) {
 		// Mandatory since the a2a-server hardening: without these the process
 		// exits and Docker restart-loops.
 		"-bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token",
-		"-acp-command /opt/bridge/acp-bun/claude-agent-acp",
+		"-backend pi",
+		"-acp-command /opt/bridge/pi-acp-pkg/dist/index.js",
 		"-acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env",
 		// Writable scratch workspace under the rw state volume (rootfs is read_only).
 		"-cwd /home/bridge/.local/state/bridge/a2a/work",
-		// glibc loader + libs for the bun-compiled adapter, like mcp-relay.
-		"/lib64:/lib64:ro",
-		"/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
-		"/etc/ld.so.cache:/etc/ld.so.cache:ro",
+		// pi-only: no glibc mounts (pi-acp is node/musl); loader volume home.
+		"BRIDGE_AGENT_HOME: /home/bridge/.local/state/bridge/agents",
 		// The adapter env file lives in the state volume.
 		"/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
 	}
@@ -93,10 +92,9 @@ func TestControlComposePassesA2ARequiredFlags(t *testing.T) {
 
 func TestControlImageShipsACPServerAdapter(t *testing.T) {
 	src := mustRead(t, dockerfile)
-	// The adapter ships in the digest-pinned acp-base layer (2026-12-24):
-	// control inherits it via BRIDGE_BASE_IMAGE instead of COPYing acp-bun
-	// per release (which made every control layer unique). Pin all three
-	// links so a base/stage change cannot silently drop the adapter.
+	// pi-only (2027-01-02): pi-acp ships in the shared acp-base layer;
+	// claude/acp-bun is a disabled executor.yaml manifest item, not baked.
+	// Pin all links so a base/stage change cannot silently drop pi-acp.
 	if !strings.Contains(src, "ARG BRIDGE_BASE_IMAGE=acp-base") {
 		t.Error("Dockerfile: BRIDGE_BASE_IMAGE must default to the in-file acp-base stage")
 	}
@@ -109,8 +107,10 @@ func TestControlImageShipsACPServerAdapter(t *testing.T) {
 		base = base[:end]
 	}
 	for _, want := range []string{
-		"tar -xzf claude-agent-acp.tar.gz -C /opt/bridge/acp-bun",
-		"test -x /opt/bridge/acp-bun/claude-agent-acp",
+		"pi-acp@0.0.35",
+		"pi-acp-mcp-patched-dist.js",
+		"executor_loader.py",
+		"executor.yaml",
 	} {
 		if !strings.Contains(base, want) {
 			t.Errorf("acp-base stage must install the ACP adapter: missing %q", want)
@@ -121,7 +121,7 @@ func TestControlImageShipsACPServerAdapter(t *testing.T) {
 	}
 	idx := strings.Index(src, "AS control")
 	control := src[idx:]
-	if !strings.Contains(control, "test -x /opt/bridge/acp-bun/claude-agent-acp") {
+	if !strings.Contains(control, "test -x /opt/bridge/pi-acp-pkg/dist/index.js") {
 		t.Error("control stage should fail the build if the adapter is not executable")
 	}
 }
@@ -311,7 +311,7 @@ func TestEntrypointFillsDefaultsWithoutCommand(t *testing.T) {
 	args := readArgv(t, argvFile)
 	for _, pair := range [][2]string{
 		{"-addr", "127.0.0.1:18993"},
-		{"-backend", "claude"},
+		{"-backend", "pi"},
 		{"-bearer-token-file", token},
 		{"-acp-command", fake},
 		{"-acp-env-file", acpEnv},

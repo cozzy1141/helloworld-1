@@ -1,0 +1,128 @@
+{
+ "row_id": "image-pi-only-distributor",
+ "author": "design-20270102",
+ "change_kind": "infra",
+ "then_hash": "65d096d1592d2ab33cfaaec40adadca6c43af6778a96bfa6cdc993feb2921d0c",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "distributor空壳矩阵dash/broker/mcp/relay各单二进制alpine壳,executor/control去claude/acp-bun只pi-acp+pi",
+   "when": "docker PR慢道构建+merge后push GHCR",
+   "then": "四空壳压缩各<=25MB,control/executor manifest无acp-bun层且压缩较330/461MB各降>=200MB,evidence image_pi_only_shell_pull_mb",
+   "red_cards": 0
+  },
+  {
+   "id": "S2",
+   "kind": "boundary",
+   "given": "executor.yaml manifest空可选集/重复name/config-hash临界变更",
+   "when": "loader entrypoint启动",
+   "then": "空集零下载直起默认pi,重复name fail-closed报错,hash不变零重装hash变只重装变更项",
+   "red_cards": 0
+  },
+  {
+   "id": "S3",
+   "kind": "error",
+   "given": "manifest sha256不符/下载失败/未知kind",
+   "when": "loader装agent/mcp/skill到卷",
+   "then": "拒绝启用该项且不留半成品,已装默认pi不受影响,日志含image_pi_only_loader_reject与项名不含凭据值",
+   "red_cards": 0
+  },
+  {
+   "id": "S4",
+   "kind": "wiring",
+   "given": "生产caller compose entrypoint与Actions session.yml同读deploy/docker/executor.yaml",
+   "when": "真入口启动/session派发",
+   "then": "loader在exec主进程前完成manifest对账,Actions cache key含manifest config-hash且命中时不重下pi",
+   "red_cards": 0
+  },
+  {
+   "id": "S5",
+   "kind": "regression",
+   "given": "旧a2a claude backend与executor claude adapter使用面",
+   "when": "切pi默认+manifest可选claude项启用",
+   "then": "a2a默认backend=pi经pi-acp真turn,启用claude项后acp-bun装到卷可调用,pi session verdict=done不回归",
+   "red_cards": 0
+  },
+  {
+   "id": "S6",
+   "kind": "behavior",
+   "given": "用户看dash/keeper一行镜像段",
+   "when": "打开汇报",
+   "then": "截图可指认空壳pull十几MB与agent装载状态文案image_pi_only_shell_pull_mb,非仅DB字段",
+   "red_cards": 0
+  },
+  {
+   "id": "S7",
+   "kind": "lifecycle",
+   "given": "agent/mcp/skill由manifest注册到卷",
+   "when": "移除manifest项/卸载/恢复默认",
+   "then": "四问齐:manifest注册,loader移除卷内项,移除后回默认pi且呈现中性已卸载,重加项即恢复装载",
+   "red_cards": 0
+  },
+  {
+   "id": "S8",
+   "kind": "presentation",
+   "given": "可选agent未装/预期无数据",
+   "when": "dash呈现装载状态",
+   "then": "中性未装载文案禁Error红字,真装载失败才红且带项名",
+   "red_cards": 0
+  },
+  {
+   "id": "S9",
+   "kind": "happy",
+   "given": "zstd层压缩与prune Keep-2",
+   "when": "新端pull空壳+deploy同轮prune",
+   "then": "zstd在新端containerd实测可拉才启用否则保留gzip并记录重开条件,prune只删Keep-2外无引用旧tag白名单永不删",
+   "red_cards": 0
+  },
+  {
+   "id": "S10",
+   "kind": "acceptance",
+   "given": "新端部署空壳+真装一个agent调用",
+   "when": "部署后真行验收",
+   "then": "空壳部署healthz200且pull增量十几MB,真装agent调用成功,卸载后回默认pi,evidence_events含image_pi_only_loader_applied",
+   "red_cards": 0
+  }
+ ],
+ "trace": {
+  "S1": [
+   "test_s1_no_claude_payload_baked",
+   "test_s1_distributor_shell_matrix",
+   "test_s1_pi_acp_in_shared_base"
+  ],
+  "S2": [
+   "test_s2_empty_optional_zero_download_default_pi",
+   "test_s2_duplicate_name_fail_closed"
+  ],
+  "S3": [
+   "test_s3_unknown_kind_and_bad_sha_reject_no_partial"
+  ],
+  "S4": [
+   "test_s4_loader_and_manifest_baked_and_wired",
+   "test_s4_actions_session_manifest_hash_cache",
+   "test_s4_tarball_install_with_correct_sha"
+  ],
+  "S5": [
+   "test_s5_a2a_defaults_pi",
+   "test_s5_claude_only_disabled_manifest_item",
+   "TestEntrypointFillsDefaultsWithoutCommand"
+  ],
+  "S6": [
+   "test_s6_s8_presentation_and_evidence_keywords"
+  ],
+  "S7": [
+   "test_s7_uninstall_back_to_default"
+  ],
+  "S8": [
+   "test_s6_s8_presentation_and_evidence_keywords"
+  ],
+  "S9": [
+   "test_s9_zstd_not_enabled_unverified"
+  ],
+  "S10": [
+   "test_s4_tarball_install_with_correct_sha",
+   "test_s6_s8_presentation_and_evidence_keywords"
+  ]
+ }
+}

@@ -69,26 +69,17 @@ bool_opt -read-only           "${BRIDGE_READ_ONLY:-}"
 
 mkdir -p "$workdir" "$child_home" 2>/dev/null || true
 
-# opencode adapter（镜像已烘入 /opt/bridge/opencode）：/work 是宿主 bind mount，
-# 会遮住镜像里 /work 下的文件，而 opencode-remote 的 spec 把 -adapter 指向
-# /work/opencode，所以启动时把烘入的二进制同步到 /work/opencode。
-# 幂等：只在版本标记不一致或二进制缺失/不可执行时复制，已同步时不做任何事。
-if [ -x /opt/bridge/opencode/opencode ] && [ -f /opt/bridge/opencode.version ]; then
-  _want_opencode="$(cat /opt/bridge/opencode.version)"
-  _have_opencode="$(cat /work/opencode.version 2>/dev/null || true)"
-  if [ "$_have_opencode" != "$_want_opencode" ] || [ ! -x /work/opencode ]; then
-    log "syncing opencode $_want_opencode to /work/opencode"
-    if cp /opt/bridge/opencode/opencode "/work/opencode.tmp.$$" \
-        && chmod 0755 "/work/opencode.tmp.$$" \
-        && mv "/work/opencode.tmp.$$" /work/opencode \
-        && printf '%s\n' "$_want_opencode" > /work/opencode.version; then
-      /work/opencode --version >/dev/null 2>&1 || log "WARN: /work/opencode --version failed after sync"
-    else
-      log "WARN: opencode sync to /work/opencode failed"
-      rm -f "/work/opencode.tmp.$$" 2>/dev/null || true
-    fi
-  fi
-  unset _want_opencode _have_opencode
+# loader：executor.yaml manifest 对账装 agent/mcp/skill 到卷（默认 pi 零下载；
+# claude/opencode 启用后装卷）。失败 fail-closed，不半启动。
+export BRIDGE_AGENT_HOME="${BRIDGE_AGENT_HOME:-$workdir/.bridge-agents}"
+if [ -f /usr/local/bin/executor_loader.py ]; then
+  python3 /usr/local/bin/executor_loader.py || die "executor loader reconcile failed (see image_pi_only_loader_reject)"
+fi
+# opencode（manifest 装卷后）：spec 把 -adapter 指向 /work/opencode，同步之。
+if [ -x "$BRIDGE_AGENT_HOME/opencode/opencode" ]; then
+  cp "$BRIDGE_AGENT_HOME/opencode/opencode" "/work/opencode.tmp.$$" \
+    && chmod 0755 "/work/opencode.tmp.$$" && mv "/work/opencode.tmp.$$" /work/opencode \
+    || log "WARN: opencode sync to /work/opencode failed"
 fi
 
 if [ "$(id -u)" = 0 ]; then
