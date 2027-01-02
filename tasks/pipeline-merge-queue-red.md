@@ -64,3 +64,5 @@ scenarios全文 (runner 任务书门要求随包):
 | S6 | behavior | dash查合并队列 | 打开页面 | 截图可指认队列顺序与终态徽标,文本断言命中 |
 | S7 | lifecycle | 队列来源注册/停用/恢复 | 停用auto-merge后观察再恢复 | 四问齐:谁注册/谁停用/停用后候选排队不丢不假合/恢复后继续消费 |
 | S8 | presentation | 队列空预期空态 | 打开呈现面 | 中性文案禁Error红字 |
+
+<!-- redispatch after run 53275272259 cancelled by concurrency -->
