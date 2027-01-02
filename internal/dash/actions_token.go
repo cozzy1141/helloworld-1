@@ -262,11 +262,7 @@ func (c *Collector) handleAddToken(w http.ResponseWriter, r *http.Request, store
 	defer cancel()
 	owner, repo, branch, err := c.deriveActionsAccount(ctx, token, strings.TrimSpace(req.Repo), strings.TrimSpace(req.AgentBranch))
 	if err != nil {
-		status := http.StatusBadGateway
-		if se, ok := err.(*tokenStepError); ok {
-			status = se.status
-		}
-		fail(status, err)
+		fail(stepStatus(err), err)
 		return
 	}
 	name := "github/" + owner
@@ -282,14 +278,8 @@ func (c *Collector) handleAddToken(w http.ResponseWriter, r *http.Request, store
 		return
 	}
 	c.audit(r, "actions.add-token", acct.ID, true, acct.RepoFull()+" "+branch)
-	checks := []map[string]any{
-		{"name": "user", "ok": true, "status": "ok", "detail": owner},
-		{"name": "repo", "ok": true, "status": "ok", "detail": owner + "/" + repo},
-		{"name": "branch", "ok": true, "status": "ok", "detail": branch},
-		{"name": "workflow", "ok": true, "status": "ok", "detail": ".github/workflows/session.yml"},
-		{"name": "vault", "ok": true, "status": "ok", "detail": ref},
-	}
-	writeActionsAccounts(w, store, acct, map[string]any{"checks": checks, "rotated": rotated})
+	writeActionsAccounts(w, store, acct, map[string]any{
+		"checks": actionsTokenChecks(owner, repo, branch, ref), "rotated": rotated})
 }
 
 // upsertActionsAccount adds a new account or, for a repeat owner+repo,
@@ -312,4 +302,26 @@ func upsertActionsAccount(store *actionsdispatch.Store, owner, repo, branch, ref
 		Name: owner, Owner: owner, Repo: repo, AgentBranch: branch,
 		TokenRef: ref, Concurrency: conc, Enabled: true})
 	return acct, false, err
+}
+
+// stepStatus maps a derivation step error to its HTTP status (502 default).
+func stepStatus(err error) int {
+	if se, ok := err.(*tokenStepError); ok {
+		return se.status
+	}
+	return http.StatusBadGateway
+}
+
+// actionsTokenChecks is the add-time probe echo: every step that derived
+// the account, all real (unlike the legacy ref-only UNKNOWN checks).
+func actionsTokenChecks(owner, repo, branch, ref string) []map[string]any {
+	steps := []struct{ name, detail string }{
+		{"user", owner}, {"repo", owner + "/" + repo}, {"branch", branch},
+		{"workflow", ".github/workflows/session.yml"}, {"vault", ref},
+	}
+	checks := make([]map[string]any, 0, len(steps))
+	for _, st := range steps {
+		checks = append(checks, map[string]any{"name": st.name, "ok": true, "status": "ok", "detail": st.detail})
+	}
+	return checks
 }
