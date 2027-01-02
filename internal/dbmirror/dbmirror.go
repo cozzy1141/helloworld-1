@@ -107,14 +107,7 @@ func Reconcile(in Input) Result {
 		r.BrokerBytes = fmt.Sprint(*in.BrokerBytes)
 	}
 	r.OverLimit = overLimit(in)
-	switch {
-	case len(r.ConflictQueue) > 0:
-		r.Verdict = "conflict"
-	case in.BrokerBytes == nil:
-		r.Verdict = "unknown"
-	default:
-		r.Verdict = "pass"
-	}
+	r.Verdict = verdictOf(len(r.ConflictQueue) > 0, in.BrokerBytes == nil)
 	r.Red = r.Verdict == "conflict" || len(r.OverLimit) > 0
 	r.Presentation = presentation(in, r)
 	r.KeeperLine = fmt.Sprintf("DB镜像 对账 候选%d 应用%d 未知%d 跳过%d 不匹配%d gate_events%d broker_bytes=%s verdict=%s",
@@ -125,6 +118,19 @@ func Reconcile(in Input) Result {
 		in.Source.Skipped, in.Source.Mismatch, in.Source.GateEvents, r.BrokerBytes,
 		in.Cursor, in.BatchBytes, len(r.ConflictQueue), strings.Join(r.OverLimit, ","))
 	return r
+}
+
+// verdictOf is the single verdict classification point: conflict beats
+// unknown beats pass; missing metrics never masquerade as zero-diff pass.
+func verdictOf(conflict, brokerMissing bool) string {
+	switch {
+	case conflict:
+		return "conflict"
+	case brokerMissing:
+		return "unknown"
+	default:
+		return "pass"
+	}
 }
 
 func overLimit(in Input) []string {
