@@ -41,42 +41,56 @@ GENERIC_KEYWORDS = frozenset(
 HOMEWORLD_REPO = "cozzy1141/helloworld-1"
 BRIDGE_REPO = "stickland1101/bridge"
 
+COMPONENT_REPO = {
+    "dash": HOMEWORLD_REPO,
+    "broker": HOMEWORLD_REPO,
+    "relay": BRIDGE_REPO,
+    "mcp": BRIDGE_REPO,
+}
+
+PROD_PREFIXES = frozenset({"db", "audit"})
+SYMBOL_PREFIX = "sym"
+
+PASS_SOURCE = "生产持久面"
+UNKNOWN_SUCCESSOR = "补 DB 证据面"
+
 
 def _specific_token(token):
     token = str(token or "").lower()
     if token in GENERIC_KEYWORDS:
         return False
-    if len(token) < 8:
-        return False
-    return True
+    return len(token) >= 8
 
 
-def judge_evidence(hits, ancestry="ok"):
-    hits = hits or {}
+def _collect_hits(hits, ancestry):
     hits_prod = []
     hits_sym = []
-    successor = "补 DB 证据面"
+    ancestry_ok = ancestry == "ok"
 
-    for key in hits:
+    for key in hits or {}:
         raw = str(key)
         prefix, sep, token = raw.partition(":")
         if not sep:
             continue
-        if prefix in ("db", "audit"):
-            if ancestry == "ok" and _specific_token(token):
+        if prefix in PROD_PREFIXES:
+            if ancestry_ok and _specific_token(token):
                 hits_prod.append(raw)
-        elif prefix == "sym":
+        elif prefix == SYMBOL_PREFIX:
             hits_sym.append(raw)
-        elif prefix == "kw":
-            # Keyword hits are candidates only; never production evidence.
-            continue
+        # kw hits are candidates only; never production evidence.
 
-    if hits_prod and ancestry == "ok":
+    return hits_prod, hits_sym
+
+
+def judge_evidence(hits, ancestry="ok"):
+    hits_prod, hits_sym = _collect_hits(hits, ancestry)
+
+    if hits_prod:
         return {
             "verdict": "PASS",
             "hits_prod": hits_prod,
             "hits_sym": hits_sym,
-            "source": "生产持久面",
+            "source": PASS_SOURCE,
             "successor": "无",
         }
 
@@ -85,17 +99,13 @@ def judge_evidence(hits, ancestry="ok"):
         "hits_prod": [],
         "hits_sym": hits_sym,
         "source": "",
-        "successor": successor,
+        "successor": UNKNOWN_SUCCESSOR,
     }
 
 
 def keyword_specific(keyword, row_id="", corpus=None):
     kw = str(keyword or "")
-    if not kw:
-        return False
-    if kw.lower() in GENERIC_KEYWORDS:
-        return False
-    if len(kw) < 8:
+    if not _specific_token(kw):
         return False
 
     corpus = corpus or []
@@ -109,9 +119,7 @@ def keyword_specific(keyword, row_id="", corpus=None):
         parts = [p for p in rid.replace("_", "-").split("-") if p]
         related_to_row = any(len(p) >= 4 and p in kw for p in parts)
 
-    if "_" in kw or related_to_row:
-        return True
-    return False
+    return "_" in kw or related_to_row
 
 
 def snapshot_pick(db_row=None, api_row=None):
@@ -122,8 +130,7 @@ def snapshot_pick(db_row=None, api_row=None):
 
 def ancestry_target(component):
     comp = str(component or "").lower()
-    if comp in ("dash", "broker"):
-        return HOMEWORLD_REPO
-    if comp in ("relay", "mcp"):
-        return BRIDGE_REPO
-    raise ValueError("unknown component: %s" % component)
+    try:
+        return COMPONENT_REPO[comp]
+    except KeyError:
+        raise ValueError("unknown component: %s" % component)
