@@ -30,6 +30,9 @@ const (
 	MinParallelSamples  = 3
 	DefaultSafetyFactor = 0.7
 	MaxParallel         = 32
+	// DefaultWatchdogThreshold: checkpoint staleness beyond this with no
+	// byte growth marks a zombie run.
+	DefaultWatchdogThreshold = 30 * time.Minute
 )
 
 // Checkpoint is the relay handover format v1. Done items must not be
@@ -220,18 +223,24 @@ func DecideRelay(in RelayInput) RelayDecision {
 			return RelayDecision{Action: "blocked_escalate",
 				Reason: fmt.Sprintf("%s but no alternate account available", in.Signal)}
 		}
-		return RelayDecision{Action: "switch_account_successor", SwitchAccount: true,
-			NextAttempt: in.Attempt + 1,
-			Reason:      fmt.Sprintf("%s: relay on alternate account, predecessor account cools down", in.Signal),
-			Keywords:    relayKeywords}
+		return successorDecision(in, true,
+			fmt.Sprintf("%s: relay on alternate account, predecessor account cools down", in.Signal))
 	case SignalEnvelopeMissing, SignalCancelled, SignalTimeout:
-		return RelayDecision{Action: "successor", NextAttempt: in.Attempt + 1,
-			Reason:   fmt.Sprintf("%s: successor continues from checkpoint", in.Signal),
-			Keywords: relayKeywords}
+		return successorDecision(in, false,
+			fmt.Sprintf("%s: successor continues from checkpoint", in.Signal))
 	default:
 		return RelayDecision{Action: "blocked_escalate",
 			Reason: fmt.Sprintf("unknown relay signal %q", in.Signal)}
 	}
+}
+
+func successorDecision(in RelayInput, switchAccount bool, reason string) RelayDecision {
+	action := "successor"
+	if switchAccount {
+		action = "switch_account_successor"
+	}
+	return RelayDecision{Action: action, SwitchAccount: switchAccount,
+		NextAttempt: in.Attempt + 1, Reason: reason, Keywords: relayKeywords}
 }
 
 // WatchdogInput is one inflight run's liveness evidence. BytesGrowing is
@@ -276,7 +285,7 @@ func DecideWatchdog(in WatchdogInput) WatchdogDecision {
 	}
 	threshold := in.Threshold
 	if threshold <= 0 {
-		threshold = 30 * time.Minute
+		threshold = DefaultWatchdogThreshold
 	}
 	if in.Now.Sub(last) > threshold {
 		return WatchdogDecision{Action: "cancel_then_relay",
