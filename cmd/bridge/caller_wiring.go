@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/stickland1101/bridge/internal/accesskey"
+	"github.com/stickland1101/bridge/internal/dbhub"
 	"github.com/stickland1101/bridge/internal/flakyledger"
 	"github.com/stickland1101/bridge/internal/flakyrigor"
 	"github.com/stickland1101/bridge/internal/kit"
@@ -32,6 +36,7 @@ func wiringCheck(now time.Time) string {
 		{"watchdog", fmt.Sprint(session.WatchdogTimeout(120, 60))},
 	}
 	kv = append(kv, accesskeyWiringFields()...)
+	kv = append(kv, dbhubWiringFields()...)
 	parts := make([]string, len(kv))
 	for i, p := range kv {
 		parts[i] = p[0] + "=" + p[1]
@@ -59,4 +64,26 @@ func accesskeyWiringFields() [][2]string {
 		{"keypool_drain", fmt.Sprint(!afterDrain)},
 		{"accesskey_limit_blocked", fmt.Sprint(!accesskey.CheckLimit(1, 1, 2))},
 	}
+}
+
+// dbhubWiringFields exercises the DB hub store from wiring-check:
+// migrate + append + evidence keyword readback on a temp sqlite file.
+func dbhubWiringFields() [][2]string {
+	dir, err := os.MkdirTemp("", "dbhub-wire")
+	if err != nil {
+		return [][2]string{{"db_hub", "fail"}}
+	}
+	defer os.RemoveAll(dir)
+	store, err := dbhub.Open(filepath.Join(dir, "bridge.db"), dbhub.Options{})
+	if err != nil {
+		return [][2]string{{"db_hub", "fail"}}
+	}
+	defer store.Close()
+	grant := dbhub.Grant{Token: "cbd_wiring", Ops: []string{"append", "read"}, Role: "keeper"}
+	_, err = store.AppendBatch(context.Background(), grant, dbhub.Batch{ID: "wiring",
+		Tasks: []dbhub.Row{{ID: "wiring", Payload: "{}"}}})
+	kw, _ := store.EvidenceKeywords(grant)
+	ok := err == nil && strings.Contains(strings.Join(kw, ","), "data_append_ok")
+	status := map[bool]string{true: "ok", false: "fail"}[ok]
+	return [][2]string{{"db_hub", status}, {"data_append_ok", fmt.Sprint(ok)}}
 }
