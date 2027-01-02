@@ -518,6 +518,9 @@ type Config struct {
 	// ActionsTokenResolver 可注入 token 解析（测试用）；nil 时经 cred-broker
 	// 0600 admin socket resolve（kind=github-actions 白名单+policy+审计）。
 	ActionsTokenResolver func(ctx context.Context, ref, repo, branch string) (string, error)
+	// ActionsTokenPutter 可注入 token 入 vault（测试用）；nil 时经 cred-broker
+	// 0600 admin socket put（kind=github-actions，replace=rotate）。
+	ActionsTokenPutter func(ctx context.Context, name, owner, repo, token string) error
 	// DashPassword 是 dash 登录密码（env BRIDGE_DASH_PASSWORD 注入）。
 	// 空=保持现状不设门；设置后全部页面/API 需登录，仅 /healthz 豁免。
 	DashPassword string
