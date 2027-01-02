@@ -19,11 +19,17 @@ import (
 
 const removedSourceLabel = "已移除源"
 
+// removedSourceAt 判定 s[i:] 是否以已移除源名开头（大小写不敏感）。
+func removedSourceAt(s string, i int) bool {
+	return i+len(removedProviderKey) <= len(s) &&
+		(s[i] == 'k' || s[i] == 'K') &&
+		strings.EqualFold(s[i:i+len(removedProviderKey)], removedProviderKey)
+}
+
 // containsRemovedSourceText 大小写不敏感子串判定（kaggle-1/Kaggle 均命中）。
 func containsRemovedSourceText(s string) bool {
-	for i := 0; i+len(removedProviderKey) <= len(s); i++ {
-		if (s[i] == 'k' || s[i] == 'K') &&
-			strings.EqualFold(s[i:i+len(removedProviderKey)], removedProviderKey) {
+	for i := 0; i < len(s); i++ {
+		if removedSourceAt(s, i) {
 			return true
 		}
 	}
@@ -38,9 +44,7 @@ func sanitizeRemovedSourceText(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
-		if i+len(removedProviderKey) <= len(s) &&
-			(s[i] == 'k' || s[i] == 'K') &&
-			strings.EqualFold(s[i:i+len(removedProviderKey)], removedProviderKey) {
+		if removedSourceAt(s, i) {
 			b.WriteString(removedSourceLabel)
 			i += len(removedProviderKey)
 			continue
