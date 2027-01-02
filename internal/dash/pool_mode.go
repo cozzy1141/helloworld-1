@@ -103,7 +103,9 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 	if modes == nil {
 		out := make([]DataSourceEnvelope, 0, len(envs))
 		for _, e := range envs {
-			if e.Source != "provider_status.kaggle" && e.Source != "three_pool.kaggle" {
+			switch e.Source {
+			case "provider_status.kaggle", "three_pool.kaggle":
+			default:
 				out = append(out, e)
 			}
 		}
