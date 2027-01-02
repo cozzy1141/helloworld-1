@@ -8,6 +8,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"time"
@@ -15,19 +16,27 @@ import (
 	"github.com/stickland1101/bridge/internal/deployagent"
 )
 
-func main() {
-	cfg := deployagent.ConfigFromEnv(os.Getenv)
-	once := flag.Bool("once", cfg.Once, "process claims once and exit")
-	source := flag.String("source", cfg.SourceKind, "claim source: file|broker")
-	claimDir := flag.String("claim-dir", cfg.ClaimDir, "file claim directory")
-	receiptDir := flag.String("receipt-dir", cfg.ReceiptDir, "receipt directory")
-	statePath := flag.String("state", cfg.StatePath, "deployed state file")
-	disableFile := flag.String("disable-file", cfg.DisableFile, "disable switch file")
-	healthzURL := flag.String("healthz-url", cfg.HealthzURL, "canary healthz URL")
-	dashURL := flag.String("dash-url", cfg.DashURL, "canary dash URL")
-	dashNeedle := flag.String("dash-needle", cfg.DashNeedle, "canary dash page needle")
-	interval := flag.Duration("interval", cfg.Interval, "poll interval")
-	flag.Parse()
+func main() { os.Exit(run(os.Args[1:], os.Getenv, os.Stderr)) }
+
+// run is main's testable body: 0 on clean once exit, 1 when a once
+// run fails (e.g. broker source not wired), 2 on flag errors.
+func run(args []string, getenv func(string) string, stderr io.Writer) int {
+	cfg := deployagent.ConfigFromEnv(getenv)
+	fs := flag.NewFlagSet("deploy-agent", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	once := fs.Bool("once", cfg.Once, "process claims once and exit")
+	source := fs.String("source", cfg.SourceKind, "claim source: file|broker")
+	claimDir := fs.String("claim-dir", cfg.ClaimDir, "file claim directory")
+	receiptDir := fs.String("receipt-dir", cfg.ReceiptDir, "receipt directory")
+	statePath := fs.String("state", cfg.StatePath, "deployed state file")
+	disableFile := fs.String("disable-file", cfg.DisableFile, "disable switch file")
+	healthzURL := fs.String("healthz-url", cfg.HealthzURL, "canary healthz URL")
+	dashURL := fs.String("dash-url", cfg.DashURL, "canary dash URL")
+	dashNeedle := fs.String("dash-needle", cfg.DashNeedle, "canary dash page needle")
+	interval := fs.Duration("interval", cfg.Interval, "poll interval")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
 
 	cfg.SourceKind, cfg.ClaimDir, cfg.ReceiptDir = *source, *claimDir, *receiptDir
 	cfg.StatePath, cfg.DisableFile = *statePath, *disableFile
@@ -40,16 +49,14 @@ func main() {
 	}
 	ctx := context.Background()
 	for {
-		receipts, err := agent.RunOnce(ctx)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "deploy-agent: %v\n", err)
+		if _, err := agent.RunOnce(ctx); err != nil {
+			fmt.Fprintf(stderr, "deploy-agent: %v\n", err)
 			if cfg.Once {
-				os.Exit(1)
+				return 1
 			}
 		}
-		_ = receipts
 		if cfg.Once {
-			return
+			return 0
 		}
 		time.Sleep(cfg.Interval)
 	}
