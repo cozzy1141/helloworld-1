@@ -551,7 +551,13 @@ func (a *Agent) resolveComponents(ctx context.Context, t ClaimTicket,
 	specs := map[string]ComponentSpec{}
 	for _, comp := range supported {
 		spec := a.specFor(t, comp)
-		topDefault := comp == "dash" || len(supported) == 1
+		// Top-level digest may default a component only when it
+		// is dash, the sole component, or it deploys the very
+		// same image as the ticket (legacy no-specs ticket where
+		// dash+relay share one image). A component with its own
+		// different image must carry/resolve its own digest.
+		topDefault := comp == "dash" || len(supported) == 1 ||
+			imageRepo(spec.Image) == imageRepo(t.Image)
 		if spec.PreviousDigest == "" && topDefault {
 			spec.PreviousDigest = t.PreviousDigest
 		}
@@ -577,7 +583,7 @@ func (a *Agent) resolveComponents(ctx context.Context, t ClaimTicket,
 			} else {
 				return specs, fmt.Errorf(
 					"component %s: missing digest and image %q has no tag to resolve "+
-						"(top-level digest is dash-only default, never borrowed)",
+						"(top-level digest never borrowed across images)",
 					comp, spec.Image)
 			}
 		}

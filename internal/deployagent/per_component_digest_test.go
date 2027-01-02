@@ -356,3 +356,25 @@ func TestPerComponentRollbackKeepsState(t *testing.T) {
 		t.Fatalf("detail=%v", detail)
 	}
 }
+
+// S5 regression: legacy no-specs ticket dash+relay sharing the
+// ticket image still deploys both at the ticket digest (same
+// image, so the digest belongs to both); only a component with
+// its own different image must not borrow it.
+func TestLegacySharedImageTicketStillDeploys(t *testing.T) {
+	r := &perCompRunner{exists: map[string]bool{"bridge-dash": true, "bridge-relay": true}}
+	a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{ticket("dash", "relay")}}, r, okFetch)
+	seedMultiState(t, a, map[string]string{"dash": digestPrev, "relay": digestPrev})
+	receipts, err := a.RunOnce(context.Background())
+	if err != nil || receipts[0].Status != "deployed" {
+		t.Fatalf("receipts=%+v err=%v calls=\n%s", receipts, err, r.joined())
+	}
+	detail := receiptDetail(t, receipts[0])
+	if detail["dash"]["digest"] != digestNew || detail["relay"]["digest"] != digestNew {
+		t.Fatalf("detail=%v", detail)
+	}
+	st := readState(t, a)
+	if st.Components["relay"].Digest != digestNew {
+		t.Fatalf("state=%+v", st.Components)
+	}
+}
