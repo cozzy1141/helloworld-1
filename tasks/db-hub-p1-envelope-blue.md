@@ -22,3 +22,5 @@ rgb: red run 53282248115 verdict=红 9 failures; green run 53282865248 verdict=�
 - 抽小 helper 去重 (fingerprint 校验/计数), 保持公开 API 与行为不变。
 禁改测试/scenarios/tasks。运行 python3 -m unittest discover -s scripts/db_hub -v 须 9/9 OK,
 回复贴结果+改后 sha256。真行关键词: envelope_cursor_harvest
+
+重触发注: 上轮 blue session 53283865270 cancelled (pending槽被后续push替换), 本次重触发蓝段, 任务不变。
