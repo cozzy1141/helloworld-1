@@ -49,3 +49,4 @@ S6 behavior ui/infra/deploy必填 Then写截图可指认物 PASS须snapshot/Play
 - bdd-trace: S1×2 S2×2 S3×1 S4×2 S5×1 S6×1 S7×2 S8×2 测名逐条登记结果（测名见绿 transcript 名单）。
 - envelope: phase=blue、change_kind=deploy、then_hash 如上、test_types 集成/验收/回归 rc、coverage.scenarios S1-S8 全、diff_pct 实测不估算、true_row_keywords=["pipeline_gate_event"]；rgb 三 run 递增（red 53275619309 / green 53283945614 / blue 本 run）。
 - 蓝不宣称 done：合并+部署+生产持久面 pipeline_gate_event 真行 L2+L3+独立验收另行判定。
+<!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
