@@ -593,7 +593,7 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	}
 
 	// codeg 连接数失配时必须显式 mismatch（供 UI 红标），而不是静默吞掉。
-	codegAPI.conns = codegAPI.conns[:1]
+	codegAPI.conns = nil // 有会话无连接承载 = 真 mismatch（双正差值仅诊断）
 	cfgMismatch := cfg
 	cfgMismatch.TranscriptsDir = filepath.Join(dir, "empty-transcripts")
 	if err := os.MkdirAll(cfgMismatch.TranscriptsDir, 0o755); err != nil {
