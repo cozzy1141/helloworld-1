@@ -1133,3 +1133,558 @@ class TestS8Presentation(DataApiRedBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMutationKillExact(DataApiRedBase):
+    """S5 regression: exact-value assertions killing int/bool/default mutants."""
+
+    def test_constants_and_defaults_exact(self):
+        self.assertEqual(SCHEMA_VERSION, "2027-01-02")
+        self.assertEqual(APPEND_OK_EVENT, "data_append_ok")
+        self.assertEqual(BACKPRESSURE_ERROR, "data_backpressure_429")
+        self.assertEqual(DATA_API_OPS, EXPECTED_OPS)
+        self.assertEqual(ZSTD_THRESHOLD_BYTES, 8192)
+        self.assertEqual(RETENTION_SWEEP_DAYS, 90)
+        self.assertEqual(hidden_files_retention_days(), 90)
+        self.assertEqual(retention_config(),
+                         {"sweep_days": 90, "layers": ["hot", "sweep_cold", "delete"],
+                          "hidden_files_sync": True})
+        api = DataApi()
+        self.assertEqual(api.metrics(), {
+            "append_total": 0, "append_latency_ms": 0,
+            "backpressure_429_total": 0, "queue_depth": 0,
+            "sqlite_full_total": 0, "restore_total": 0,
+            "data_bytes_in": 0, "data_bytes_out": 0})
+        self.assertEqual(api.op_counts(), {op: 0 for op in EXPECTED_OPS})
+        self.assertEqual(api.logs(), [])
+        self.assertEqual(api.last_append_meta(), {})
+        self.assertEqual(api.writers(), [])
+        self.assertEqual(api.snapshot(), {
+            "keeper_tasks": [], "envelopes": [], "handles": [],
+            "blobs": [], "evidence_events": []})
+        self.assertEqual(api.table_rows("nope"), [])
+        self.assertEqual(api.blob_ref_count("missing"), 0)
+
+    def test_compress_exact(self):
+        self.assertEqual(compress_payload("abc"),
+                         {"codec": "identity", "data": b"abc", "stored_bytes": 3})
+        self.assertEqual(compress_payload(b""),
+                         {"codec": "identity", "data": b"", "stored_bytes": 0})
+        edge = compress_payload(b"x" * 8191)
+        self.assertEqual((edge["codec"], edge["stored_bytes"]), ("identity", 8191))
+        big = compress_payload(b"x" * 8192)
+        self.assertEqual(big["codec"], "zstd")
+        self.assertEqual(big["stored_bytes"], len(big["data"]))
+        self.assertLess(big["stored_bytes"], 8192)
+
+    def test_overlimit_exact(self):
+        self.assertEqual(overlimit(70, 1_000_000_000, 2_000_000_000, 500), {
+            "df_pct": False, "blobcas_bytes": False, "db_bytes": False,
+            "envelope_daily_new": False, "triggered": False,
+            "values": {"df_pct": 70, "blobcas_bytes": 1_000_000_000,
+                       "db_bytes": 2_000_000_000, "envelope_daily_new": 500}})
+        for args, key in [((71, 0, 0, 0), "df_pct"),
+                          ((0, 1_000_000_001, 0, 0), "blobcas_bytes"),
+                          ((0, 0, 2_000_000_001, 0), "db_bytes"),
+                          ((0, 0, 0, 501), "envelope_daily_new")]:
+            r = overlimit(*args)
+            self.assertTrue(r[key], args)
+            self.assertTrue(r["triggered"], args)
+            self.assertEqual(sum(1 for k in
+                                 ("df_pct", "blobcas_bytes", "db_bytes",
+                                  "envelope_daily_new") if r[k]), 1)
+
+    def test_grant_decision_matrix_exact(self):
+        for caller, ops in EXPECTED_MATRIX.items():
+            for op, want in ops.items():
+                grant = {"token": "cbd_x", "caller": caller, "ops": list(EXPECTED_OPS)}
+                self.assertEqual(grant_decision(caller, op, grant), want, (caller, op))
+        base = {"token": "cbd_x", "caller": "keeper", "ops": ["append"]}
+        self.assertEqual(grant_decision("keeper", "append", base), "allow")
+        self.assertEqual(grant_decision("keeper", "query", base), "deny")
+        self.assertEqual(grant_decision("keeper", "append", None), "deny")
+        self.assertEqual(grant_decision("keeper", "append", "x"), "deny")
+        self.assertEqual(grant_decision("keeper", "append", {}), "deny")
+        self.assertEqual(grant_decision("keeper", "append",
+                                        {"caller": "keeper", "ops": ["append"]}), "deny")
+        self.assertEqual(grant_decision("keeper", "append",
+                                        {"token": "nope", "caller": "keeper",
+                                         "ops": ["append"]}), "deny")
+        self.assertEqual(grant_decision("keeper", "append",
+                                        {"token": 123, "caller": "keeper",
+                                         "ops": ["append"]}), "deny")
+        self.assertEqual(grant_decision("other", "append",
+                                        {"token": "cbd_x", "caller": "keeper",
+                                         "ops": ["append"]}), "deny")
+        self.assertEqual(grant_decision("unknown", "append",
+                                        {"token": "cbd_x", "caller": "unknown",
+                                         "ops": ["append"]}), "deny")
+        self.assertEqual(grant_decision("keeper", "append",
+                                        {"token": "cbd_x", "caller": "keeper",
+                                         "ops": None}), "deny")
+
+    def test_keeper_line_exact(self):
+        self.assertEqual(keeper_line(None, None, None),
+                         "keeper DB 存储=0/0 流量=0/0 预算")
+        self.assertEqual(keeper_line({}, {}, {}),
+                         "keeper DB 存储=0/0 流量=0/0 预算")
+        self.assertEqual(
+            keeper_line({"storage_bytes": 5, "traffic_bytes": 6},
+                        {"storage_bytes": 5, "traffic_bytes": 6}, None),
+            "keeper DB 存储=5/5 流量=6/6 预算")
+        self.assertEqual(
+            keeper_line({"storage_bytes": 6}, {"storage_bytes": 5}, None),
+            "keeper DB 存储=6/5 流量=0/0 预算 超预算")
+        self.assertEqual(
+            keeper_line({"traffic_bytes": 6}, {"traffic_bytes": 5}, None),
+            "keeper DB 存储=0/0 流量=6/5 预算 超预算")
+        self.assertEqual(
+            keeper_line({}, {}, {"triggered": True}),
+            "keeper DB 存储=0/0 流量=0/0 预算 超预算")
+        self.assertEqual(
+            keeper_line({}, {}, {"triggered": False}),
+            "keeper DB 存储=0/0 流量=0/0 预算")
+
+    def test_presentation_exact(self):
+        self.assertEqual(presentation_state(),
+                         {"tone": "neutral", "text": "DB 中性空态"})
+        self.assertEqual(presentation_state(empty=True),
+                         {"tone": "neutral", "text": "暂无数据 中性空态"})
+        self.assertEqual(presentation_state(empty_batch=True),
+                         {"tone": "neutral", "text": "空批 暂无数据 中性空态"})
+        self.assertEqual(presentation_state(empty=True, empty_batch=True),
+                         {"tone": "neutral", "text": "空批 暂无数据 中性空态"})
+        self.assertEqual(presentation_state(fault="boom", fault_count=3),
+                         {"tone": "error", "text": "DB 故障 boom 次数=3"})
+        self.assertEqual(presentation_state(fault="boom"),
+                         {"tone": "error", "text": "DB 故障 boom 次数=0"})
+        ol = overlimit(71, 2, 3, 501)
+        self.assertEqual(presentation_state(overlimit_state=ol),
+                         {"tone": "overlimit",
+                          "text": "DB 超限 df=71 blobcas=2 db=3 日增=501"})
+        self.assertEqual(presentation_state(overlimit_state={"triggered": True}),
+                         {"tone": "overlimit",
+                          "text": "DB 超限 df=None blobcas=None db=None 日增=None"})
+        # fault wins over overlimit and empty
+        self.assertEqual(
+            presentation_state(empty=True, fault="x", fault_count=1,
+                               overlimit_state=ol)["tone"], "error")
+        self.assertEqual(
+            presentation_state(empty=True, overlimit_state=ol)["tone"], "overlimit")
+
+    def test_writer_lifecycle_and_retention_exact(self):
+        want = {
+            "registered_by": "启动登记: keeper/dispatcher 启动时注册 writer",
+            "removed_by": "keeper 停用并移除 writer",
+            "after_removal": "移除后呈现中性空态，历史审计保留",
+            "recovery": "重新登记 + cbd_ 续期后按 cursor 继续 append"}
+        self.assertEqual(writer_lifecycle(), want)
+        self.assertEqual(writer_lifecycle("enable"), want)
+        self.assertEqual(retention_layer(False), "hot")
+        self.assertEqual(retention_layer(False, 999), "hot")
+        self.assertEqual(retention_layer(True, 0), "hot")
+        self.assertEqual(retention_layer(True, 89), "hot")
+        self.assertEqual(retention_layer(True, 90), "sweep_cold")
+        self.assertEqual(retention_layer(True, 91), "sweep_cold")
+        self.assertEqual(retention_layer(True, 0, expired=True), "delete")
+        self.assertEqual(retention_layer(False, 0, expired=True), "delete")
+
+    def test_reconcile_exact(self):
+        self.assertEqual(reconcile_dual_read([], []),
+                         {"equal": True, "divergent": []})
+        self.assertEqual(reconcile_dual_read(None, None),
+                         {"equal": True, "divergent": []})
+        rows = [{"id": "a", "v": 1}, {"task_id": "b", "v": 2}, {"row_id": "c", "v": 3}]
+        self.assertEqual(reconcile_dual_read(rows, list(rows)),
+                         {"equal": True, "divergent": []})
+        r = reconcile_dual_read([{"id": "a", "v": 1}], [{"id": "a", "v": 2},
+                                                        {"id": "d", "v": 4}])
+        self.assertEqual(r, {"equal": False, "divergent": [
+            {"task_id": "a", "legacy": {"id": "a", "v": 1},
+             "api": {"id": "a", "v": 2}},
+            {"task_id": "d", "legacy": None, "api": {"id": "d", "v": 4}}]})
+        r2 = reconcile_dual_read([{"id": "a"}], [])
+        self.assertEqual(r2["divergent"],
+                         [{"task_id": "a", "legacy": {"id": "a"}, "api": None}])
+
+    def test_mint_and_renew_exact(self):
+        api = DataApi()
+        g = api.mint_grant()
+        self.assertEqual(g["kind"], "KindData")
+        self.assertEqual(g["caller"], "keeper")
+        self.assertEqual(g["ops"], list(EXPECTED_OPS))
+        self.assertIsNone(g["row_scope"])
+        self.assertIsNone(g["max_rows"])
+        self.assertIsNone(g["max_bytes"])
+        self.assertTrue(g["token"].startswith("cbd_"))
+        g2 = api.mint_grant(caller="dispatcher", ops=["append"], row_scope="r1",
+                            max_rows=2, max_bytes=10, token="cbd_fixed", extra_flag=7)
+        self.assertEqual(g2, {"kind": "KindData", "caller": "dispatcher",
+                              "ops": ["append"], "row_scope": "r1", "max_rows": 2,
+                              "max_bytes": 10, "token": "cbd_fixed", "extra_flag": 7})
+        g3 = api.renew_grant(g2)
+        self.assertNotEqual(g3["token"], "cbd_fixed")
+        self.assertTrue(g3["token"].startswith("cbd_"))
+        self.assertEqual({k: v for k, v in g3.items() if k != "token"},
+                         {k: v for k, v in g2.items() if k != "token"})
+
+    def test_writer_state_archive_restore_exact(self):
+        api = DataApi()
+        self.assertEqual(api.writer_state("w1"), {
+            "writer": "w1", "registered": False,
+            "presentation": "neutral_empty", "history_retained": True})
+        api.register_writer("w1")
+        api.register_writer("w1")
+        api.register_writer("w2")
+        self.assertEqual(api.writers(), ["w1", "w2"])
+        self.assertEqual(api.writer_state("w1"), {
+            "writer": "w1", "registered": True,
+            "presentation": "active", "history_retained": True})
+        api.disable_writer("w1")
+        self.assertEqual(api.writers(), ["w2"])
+        api.disable_writer("nope")
+        self.assertEqual(api.writers(), ["w2"])
+        self.assertFalse(api.archive_to_cold("missing"))
+        self.assertIsNone(api.restore_cold("missing"))
+        self.assertEqual(api.metrics()["restore_total"], 0)
+        g = api.mint_grant()
+        api.request(g, _env("append", key="a1"), batch=_batch("x", 2))
+        self.assertTrue(api.archive_to_cold("x-0"))
+        self.assertEqual([r["id"] for r in api.table_rows("keeper_tasks")], ["x-1"])
+        restored = api.restore_cold("x-0")
+        self.assertEqual(restored["id"], "x-0")
+        self.assertEqual(api.metrics()["restore_total"], 1)
+        self.assertIsNone(api.restore_cold("x-0"))
+        self.assertEqual(api.metrics()["restore_total"], 1)
+
+    def test_direct_read_exact(self):
+        api = DataApi()
+        resp = api.direct_read(api.mint_grant())
+        self.assertEqual(resp, {"http": 403, "status": "rejected",
+                                "error": "direct_read_denied", "applied": 0,
+                                "cursor": 0})
+        self.assertEqual(api.logs(), [{"op": "direct_read", "http": 403,
+                                       "status": "rejected",
+                                       "error": "direct_read_denied"}])
+
+    def test_error_responses_exact(self):
+        api = DataApi()
+        g = api.mint_grant()
+        malformed = {"http": 400, "status": "rejected",
+                     "error": "malformed_envelope", "applied": 0, "cursor": 0}
+        self.assertEqual(api.request(g, None), malformed)
+        self.assertEqual(api.request(g, "x"), malformed)
+        bad = _env("append", key="k1"); bad["schema_version"] = "old"
+        self.assertEqual(api.request(g, bad, batch=[]), malformed)
+        bad = _env("bogus", key="k2")
+        self.assertEqual(api.request(g, bad), malformed)
+        bad = _env("append", key="k3"); bad["idempotency_key"] = ""
+        self.assertEqual(api.request(g, bad, batch=[]), malformed)
+        bad = _env("append", key="k4"); bad["row_id"] = ""
+        self.assertEqual(api.request(g, bad, batch=[]), malformed)
+        self.assertEqual(api.request(g, _env("append", key="k5"), batch="no"),
+                         malformed)
+        self.assertEqual(api.request(g, _env("adjudicate", key="k6"),
+                                     payload="no"), malformed)
+        self.assertEqual(api.request(g, _env("claim", key="k7")), malformed)
+        self.assertEqual(api.request(g, _env("heartbeat", key="k8")), malformed)
+        forbidden = {"http": 403, "status": "rejected", "error": "forbidden",
+                     "applied": 0, "cursor": 0}
+        sess = api.mint_grant(caller="session")
+        self.assertEqual(api.request(sess, _env("append", key="k9"), batch=[]),
+                         forbidden)
+        scoped = api.mint_grant(row_scope="other")
+        self.assertEqual(api.request(scoped, _env("append", key="k10"), batch=[]),
+                         forbidden)
+        scoped2 = api.mint_grant(row_scope=ROW_ID)
+        row = _batch("s", 1)[0]; row["row_id"] = "elsewhere"
+        self.assertEqual(api.request(scoped2, _env("append", key="k11"),
+                                     batch=[row]), forbidden)
+        # op counts: only valid ops counted, each exactly once above
+        self.assertEqual(api.op_counts(), {"append": 7, "query": 0, "cursor": 0,
+                                           "adjudicate": 1, "claim": 1,
+                                           "heartbeat": 1})
+
+    def test_six_ops_exact_and_idempotency(self):
+        api = DataApi()
+        g = api.mint_grant()
+        r = api.request(g, _env("append", key="a1"), batch=_batch("r", 2))
+        self.assertEqual(r, {"http": 200, "status": "ok", "cursor": 1, "applied": 2})
+        dup = api.request(g, _env("append", key="a1"), batch=_batch("r", 2))
+        self.assertEqual(dup, {"http": 200, "status": "duplicate",
+                               "cursor": 1, "applied": 0})
+        self.assertEqual(api.metrics()["append_total"], 1)
+        conflict = api.request(g, _env("append", key="a1"), batch=_batch("r", 1))
+        self.assertEqual(conflict, {"http": 409, "status": "rejected",
+                                    "error": "idempotency_conflict",
+                                    "applied": 0, "cursor": 1})
+        q = api.request(g, _env("query", key="q1"))
+        self.assertEqual(q["http"], 200)
+        self.assertEqual(q["cursor"], 1)
+        self.assertEqual(q["applied"], 0)
+        ids = [row.get("id") for row in q["rows"]]
+        self.assertEqual(ids, ["r-0", "r-1", None])  # + evidence row
+        ev = q["rows"][-1]
+        self.assertEqual(ev, {"event": "data_append_ok", "row_id": ROW_ID,
+                              "cursor": 1, "applied": 2, "_rev": 0})
+        q2 = api.request(g, _env("query", key="q2"), cursor=1)
+        self.assertEqual(q2["rows"], [])
+        self.assertEqual(q2["cursor"], 1)
+        adj = api.request(g, _env("adjudicate", key="j1"), payload={"deny": True})
+        self.assertEqual(adj, {"http": 200, "status": "ok", "cursor": 1,
+                               "applied": 0, "decision": "deny"})
+        adj2 = api.request(g, _env("adjudicate", key="j2"), payload={"deny": 1})
+        self.assertEqual(adj2["decision"], "allow")
+        adj3 = api.request(g, _env("adjudicate", key="j3"), payload={})
+        self.assertEqual(adj3["decision"], "allow")
+        c1 = api.request(g, _env("claim", key="c1"), worker="w9")
+        self.assertEqual(c1, {"http": 200, "status": "ok", "cursor": 1,
+                              "applied": 0, "lease_id": "lease-w9-1",
+                              "lease": "lease-w9-1", "worker": "w9"})
+        c2 = api.request(g, _env("claim", key="c2"), worker="w9")
+        self.assertEqual(c2["lease_id"], "lease-w9-2")
+        hb = api.request(g, _env("heartbeat", key="h1"), lease_id="lease-w9-1")
+        self.assertEqual(hb, {"http": 200, "status": "ok", "cursor": 1,
+                              "applied": 0, "lease_id": "lease-w9-1"})
+        self.assertEqual(api.op_counts(), {"append": 3, "query": 2, "cursor": 0,
+                                           "adjudicate": 3, "claim": 2,
+                                           "heartbeat": 1})
+        m = api.metrics()
+        self.assertGreater(m["data_bytes_in"], 0)
+        self.assertGreater(m["data_bytes_out"], 0)
+        self.assertEqual(m["backpressure_429_total"], 0)
+        self.assertEqual(m["sqlite_full_total"], 0)
+        logs = api.logs()
+        self.assertEqual([e["op"] for e in logs],
+                         ["append", "append", "append", "query", "query",
+                          "adjudicate", "adjudicate", "adjudicate",
+                          "claim", "claim", "heartbeat"])
+        self.assertEqual(logs[2], {"op": "append", "http": 409,
+                                   "status": "rejected",
+                                   "error": "idempotency_conflict"})
+        self.assertEqual(logs[0]["error"], "")
+
+    def test_cursor_op_exact(self):
+        slept = []
+        api = DataApi(sleeper=slept.append)
+        g = api.mint_grant()
+        r = api.request(g, _env("cursor", key="cu1"), cursor=0, wait_s=25)
+        self.assertEqual(r, {"http": 200, "status": "ok", "cursor": 0,
+                             "applied": 0, "rows": []})
+        self.assertEqual(slept, [25])
+        r = api.request(g, _env("cursor", key="cu2"), cursor=5)
+        self.assertEqual(r["cursor"], 5)
+        self.assertEqual(r["rows"], [])
+        self.assertEqual(slept, [25])
+        api.request(g, _env("append", key="a1"), batch=_batch("r", 1))
+        r = api.request(g, _env("cursor", key="cu3"), cursor=0)
+        self.assertEqual(r["cursor"], 1)
+        self.assertEqual([row["id"] for row in r["rows"]], ["r-0"])
+        self.assertEqual(r["rows"][0]["_rev"], 1)
+        r = api.request(g, _env("cursor", key="cu4"), cursor=1, wait_s=25)
+        self.assertEqual(r["cursor"], 2)
+        self.assertEqual([row["id"] for row in r["rows"]], ["r-0"])
+        self.assertEqual(slept, [25])
+
+    def test_append_meta_blob_and_tables_exact(self):
+        api = DataApi()
+        g = api.mint_grant()
+        batch = [{"table": "blobs", "id": "b1", "row_id": ROW_ID,
+                  "content": "hello"},
+                 {"id": "t1", "row_id": ROW_ID, "payload": "p"}]
+        r = api.request(g, _env("append", key="a1"), batch=batch)
+        self.assertEqual(r["applied"], 2)
+        sha = hashlib.sha256(b"hello").hexdigest()
+        self.assertEqual(api.blob_ref_count(sha), 1)
+        blobs = api.table_rows("blobs")
+        self.assertEqual(blobs, [{"table": "blobs", "sha256": sha, "ref_count": 1,
+                                  "size": 5, "content": "hello", "_rev": 1}])
+        tasks = api.table_rows("keeper_tasks")
+        self.assertEqual(tasks[0]["id"], "t1")
+        self.assertEqual(tasks[0]["_rev"], 1)
+        meta = api.last_append_meta()
+        canon = json.dumps(batch, sort_keys=True, separators=(",", ":"),
+                           ensure_ascii=False).encode("utf-8")
+        self.assertEqual(meta, {"codec": "identity", "total_bytes": len(canon),
+                                "stored_bytes": len(canon)})
+        api.request(g, _env("append", key="a2"),
+                    batch=[{"table": "blobs", "id": "b2", "row_id": ROW_ID,
+                            "content": b"hello"}])
+        self.assertEqual(api.blob_ref_count(sha), 2)
+        self.assertEqual(len(api.table_rows("blobs")), 1)
+        self.assertEqual(api.table_rows("blobs")[0]["_rev"], 2)
+        # bytes content stored verbatim in meta accounting
+        self.assertEqual(api.metrics()["append_total"], 2)
+
+    def test_backpressure_and_faults_exact(self):
+        api = DataApi()
+        g = api.mint_grant(max_rows=1)
+        r = api.request(g, _env("append", key="a1"), batch=_batch("r", 2))
+        self.assertEqual(r, {"http": 429, "status": "rejected",
+                             "error": "data_backpressure_429", "applied": 0,
+                             "cursor": 0, "retry_after": 1})
+        self.assertEqual(api.metrics()["backpressure_429_total"], 1)
+        self.assertEqual(api.table_rows("evidence_events"),
+                         [{"event": "data_backpressure_429", "_rev": 0}])
+        self.assertEqual(api.table_rows("keeper_tasks"), [])
+        g2 = api.mint_grant(max_bytes=1)
+        r = api.request(g2, _env("append", key="a2"), batch=_batch("r", 1))
+        self.assertEqual(r["http"], 429)
+        self.assertEqual(api.metrics()["backpressure_429_total"], 2)
+        # exact-limit passes
+        batch = _batch("r", 1)
+        g3 = api.mint_grant(max_rows=1, max_bytes=_canonical_batch_bytes(batch))
+        r = api.request(g3, _env("append", key="a3"), batch=batch)
+        self.assertEqual(r, {"http": 200, "status": "ok", "cursor": 1, "applied": 1})
+        for fault, http, err in [
+                ("audit_failure", 500, "audit_write_failed"),
+                ("disk_full", 507, "SQLITE_FULL"),
+                ("long_transaction", 503, "fault_long_transaction"),
+                ("broker_kill", 503, "fault_broker_kill"),
+                ("wal_growth", 503, "fault_wal_growth")]:
+            api2 = DataApi()
+            gg = api2.mint_grant()
+            api2.inject_fault(fault)
+            r = api2.request(gg, _env("append", key="f1"), batch=_batch("r", 1))
+            self.assertEqual(r, {"http": http, "status": "rejected",
+                                 "error": err, "applied": 0, "cursor": 0}, fault)
+            self.assertEqual(api2.table_rows("keeper_tasks"), [])
+            self.assertEqual(api2.metrics()["append_total"], 0)
+            api2.clear_fault()
+            r = api2.request(gg, _env("append", key="f2"), batch=_batch("r", 1))
+            self.assertEqual(r["http"], 200, fault)
+        api3 = DataApi()
+        api3.inject_fault("disk_full")
+        api3.request(api3.mint_grant(), _env("append", key="d1"),
+                     batch=_batch("r", 1))
+        self.assertEqual(api3.metrics()["sqlite_full_total"], 1)
+        api4 = DataApi()
+        api4.inject_fault("backpressure")
+        r = api4.request(api4.mint_grant(), _env("append", key="d2"),
+                         batch=_batch("r", 1))
+        self.assertEqual(r["http"], 429)
+        self.assertEqual(api4.metrics()["backpressure_429_total"], 1)
+
+    def test_dash_card_exact(self):
+        api = DataApi()
+        card = dash_db_card(api)
+        self.assertEqual(card["tone"], "ok")
+        self.assertEqual(card["badges"], ["429", "预算"])
+        self.assertIn("append=0", card["text"])
+        self.assertIn("429=0", card["text"])
+        self.assertIn("bytes_in=0", card["text"])
+        self.assertIn("bytes_out=0", card["text"])
+        self.assertIn("/10000000 预算", card["text"])
+        self.assertEqual(card["html"],
+                         f"<div class=\"db-hub-card\">{card['text']}</div>")
+        over = dash_db_card(api, budget_bytes=-1)
+        self.assertEqual(over["tone"], "overlimit")
+        self.assertEqual(over["badges"], ["429", "超预算"])
+        self.assertTrue(over["text"].endswith("超预算"))
+        g = api.mint_grant()
+        api.request(g, _env("append", key="a1"), batch=_batch("r", 1))
+        card2 = dash_db_card(api, budget_bytes=10_000_000)
+        self.assertIn("append=1", card2["text"])
+        self.assertEqual(card2["tone"], "ok")
+        # used >= bytes_in once append_total > 0
+        self.assertGreaterEqual(
+            int(card2["text"].split("存储占用=")[1].split("/")[0]),
+            api.metrics()["data_bytes_in"])
+
+    def test_query_cursor_defaults_and_rev_filter(self):
+        api = DataApi()
+        g = api.mint_grant()
+        api.request(g, _env("append", key="a1"), batch=_batch("a", 1))
+        api.request(g, _env("append", key="a2"), batch=_batch("b", 1))
+        q = api.request(g, _env("query", key="q1"), cursor=1)
+        self.assertEqual([r["id"] for r in q["rows"]], ["b-0"])
+        self.assertEqual(q["cursor"], 2)
+        q0 = api.request(g, _env("query", key="q2"), cursor=0)
+        self.assertEqual([r.get("id") for r in q0["rows"]],
+                         ["a-0", "b-0", None, None])
+        self.assertEqual(q0["cursor"], 2)
+        qn = api.request(g, _env("query", key="q3"), cursor=None)
+        self.assertEqual(qn["cursor"], 2)
+        self.assertEqual(len(qn["rows"]), 4)
+
+    def test_dash_fake_api_defaults_and_nonascii_used(self):
+        class Fake:
+            def metrics(self):
+                return {}
+            def op_counts(self):
+                return {}
+            def table_rows(self, name):
+                return [{"id": "中文行"}] if name == "keeper_tasks" else []
+        used = len(json.dumps({"id": "中文行"}, ensure_ascii=False,
+                              default=str).encode("utf-8"))
+        card = dash_db_card(Fake(), budget_bytes=used)
+        self.assertEqual(card["tone"], "ok")
+        self.assertIn("append=0", card["text"])
+        self.assertIn("heartbeat=0", card["text"])
+        self.assertIn("429=0 bytes_in=0 bytes_out=0", card["text"])
+        self.assertIn(f"存储占用={used}/{used}", card["text"])
+        self.assertEqual(dash_db_card(Fake(), budget_bytes=used - 1)["tone"],
+                         "overlimit")
+
+    def test_blob_ref_defaults_and_content_table_gate(self):
+        api = DataApi()
+        g = api.mint_grant()
+        api.request(g, _env("append", key="a1"), batch=[
+            {"table": "blobs", "id": "b0", "row_id": ROW_ID, "sha256": "deadbeef"},
+            {"table": "keeper_tasks", "id": "t0", "row_id": ROW_ID,
+             "content": "keep-me"}])
+        self.assertEqual(api.blob_ref_count("deadbeef"), 0)
+        self.assertEqual([r["id"] for r in api.table_rows("keeper_tasks")], ["t0"])
+        self.assertEqual(api.table_rows("keeper_tasks")[0]["content"], "keep-me")
+        sha = hashlib.sha256(b"hello").hexdigest()
+        api.request(g, _env("append", key="a2"), batch=[
+            {"table": "blobs", "id": "b1", "row_id": ROW_ID, "sha256": sha}])
+        api.request(g, _env("append", key="a3"), batch=[
+            {"table": "blobs", "id": "b2", "row_id": ROW_ID, "content": "hello"}])
+        self.assertEqual(api.blob_ref_count(sha), 2)
+
+    def test_append_exception_500_rollback(self):
+        api = DataApi()
+        g = api.mint_grant()
+        r = api.request(g, _env("append", key="a1"), batch=["not-a-row"])
+        self.assertEqual(r, {"http": 500, "status": "rejected",
+                             "error": "append_failed", "applied": 0, "cursor": 0})
+        self.assertEqual(api.snapshot()["keeper_tasks"], [])
+        self.assertEqual(api.metrics()["append_total"], 0)
+
+    def test_query_cursor_edges_exact(self):
+        api = DataApi()
+        g = api.mint_grant()
+        q = api.request(g, _env("query", key="q0"), cursor=1)
+        self.assertEqual((q["cursor"], q["rows"]), (0, []))
+        c = api.request(g, _env("cursor", key="c0"))
+        self.assertEqual(c, {"http": 200, "status": "ok", "cursor": 0,
+                             "applied": 0, "rows": []})
+        api.request(g, _env("append", key="a1"), batch=_batch("a", 1))
+        api.request(g, _env("append", key="a2"), batch=_batch("b", 1))
+        q = api.request(g, _env("query", key="q1"), cursor=5)
+        self.assertEqual((q["cursor"], q["rows"]), (2, []))
+        api.archive_to_cold("b-0")
+        c = api.request(g, _env("cursor", key="c1"), cursor=1)
+        self.assertEqual(c, {"http": 200, "status": "ok", "cursor": 1,
+                             "applied": 0, "rows": []})
+        c = api.request(g, _env("cursor", key="c2"), cursor=0)
+        self.assertEqual(c["applied"], 0)
+        self.assertEqual(c["cursor"], 2)
+
+    def test_nonascii_byte_metrics_exact(self):
+        api = DataApi()
+        g = api.mint_grant()
+        env = _env("append", key="a1")
+        batch = [{"table": "keeper_tasks", "id": "中文", "row_id": ROW_ID,
+                  "payload": "中文载荷"}]
+        resp = api.request(g, env, batch=batch)
+        want_in = len(json.dumps({"env": env, "extra": {"batch": batch}},
+                                 sort_keys=True, separators=(",", ":"),
+                                 ensure_ascii=False,
+                                 default=str).encode("utf-8"))
+        want_out = len(json.dumps(resp, ensure_ascii=False,
+                                  default=str).encode("utf-8"))
+        self.assertEqual(api.metrics()["data_bytes_in"], want_in)
+        self.assertEqual(api.metrics()["data_bytes_out"], want_out)
+        self.assertEqual(retention_layer(True), "hot")
