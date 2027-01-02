@@ -530,11 +530,14 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	}
 	ov := snap.Overview
 	checkOverviewSums(t, ov)
-	if ov.Sessions != 3 {
-		t.Fatalf("概览 live 会话总数应为 3: %+v", ov)
+	// registry 三源对账仍含历史 kaggle 归属（上方），但 overview 无
+	// kaggle 池、总览只计 colab+local。
+	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
+	if ov.Sessions != 2 {
+		t.Fatalf("概览 live 会话总数应为 2（colab+local）: %+v", ov)
 	}
 	for pool, want := range map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolKaggle: 1, OverviewPoolLocal: 1,
+		OverviewPoolColab: 1, OverviewPoolLocal: 1,
 	} {
 		if got := overviewPoolByName(t, ov, pool).Sessions; got != want {
 			t.Fatalf("池 %s 会话=%d 期望 %d", pool, got, want)
@@ -719,12 +722,17 @@ func TestRefreshRegistryPoolAttributionFromConfiguredBackends(t *testing.T) {
 	if snap.Overview == nil {
 		t.Fatal("Refresh 应生成 overview")
 	}
+	// registry 归属仍含历史 kaggle（上方），overview 无 kaggle 池。
+	requireNoOverviewPool(t, snap.Overview, OverviewPoolKaggle)
 	for pool, want := range map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolKaggle: 1, OverviewPoolLocal: 1,
+		OverviewPoolColab: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
 	} {
 		if p := overviewPoolByName(t, snap.Overview, pool); p.Sessions != want {
 			t.Fatalf("overview 池 %s sessions=%d 期望 %d", pool, p.Sessions, want)
 		}
+	}
+	if snap.Overview.Sessions != 2 {
+		t.Fatalf("overview sessions=%d 期望 2（colab+local）", snap.Overview.Sessions)
 	}
 }
 
