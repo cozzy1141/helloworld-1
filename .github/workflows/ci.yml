@@ -1,0 +1,16 @@
+name: daemon-ci
+on:
+  push:
+    branches: ["feat/**"]
+  pull_request:
+    branches: [feature-account-node-daemon]
+permissions:
+  contents: read
+jobs:
+  cargo-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked || cargo test
