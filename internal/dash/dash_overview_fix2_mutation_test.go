@@ -295,3 +295,29 @@ func TestFix2ReconcileStaleNoDataSummaryMutation(t *testing.T) {
 		t.Fatalf("stale summary label: %q", rc.Summary)
 	}
 }
+
+func TestFix2NumericDegradedBoundaryMutation(t *testing.T) {
+	now := int64(1_800_000_000)
+	relay := &RelayState{Observed: true, Reported: true, Updated: now, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
+	three := int64(3)
+	codeg := &CodegConnections{Status: DataSourceStatusOK, Known: true, Count: &three, UpdatedAt: now}
+	// Left 0 / right positive: degraded counts toward summary (not excluded).
+	reg := &SessionRegistry{Known: true, Live: 0, LiveByPool: map[string]int64{OverviewPoolColab: 0}, UpdatedAt: now}
+	rc := buildSessionReconciliation(reg, "", relay, codeg, now)
+	if !rc.Degraded || rc.OK || rc.Mismatch {
+		t.Fatalf("left-zero numeric delta must degrade summary: %+v", rc)
+	}
+	// Both positive: diagnostic only, summary stays ok.
+	reg.Live = 1
+	rc = buildSessionReconciliation(reg, "", relay, codeg, now)
+	if rc.Degraded || !rc.OK || rc.Mismatch {
+		t.Fatalf("both-positive numeric delta diagnostic only: %+v", rc)
+	}
+	// Left positive / right zero: mismatch.
+	zero := int64(0)
+	codeg.Count = &zero
+	rc = buildSessionReconciliation(reg, "", relay, codeg, now)
+	if !rc.Mismatch || rc.OK {
+		t.Fatalf("right-zero numeric must mismatch: %+v", rc)
+	}
+}
