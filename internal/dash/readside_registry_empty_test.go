@@ -45,10 +45,8 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 	// 来自 components 表，且不带真实会话数字段。
 	statusDir := filepath.Join(dir, "provider-status")
 	now := time.Now().Unix()
-	for _, pool := range []string{OverviewPoolColab, "kaggle"} {
-		writeProviderStatus(t, statusDir, pool+".json", fmt.Sprintf(
-			`{"provider":%q,"kind":"leased","updated_at":%d,"backends":[],"events":[]}`, pool, now))
-	}
+	writeProviderStatus(t, statusDir, "colab.json", fmt.Sprintf(
+		`{"provider":"colab","kind":"leased","updated_at":%d,"backends":[],"events":[]}`, now))
 
 	t.Setenv(bridgedb.ReadEnv, "components")
 	cfg := Config{
@@ -84,10 +82,10 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 	if payload.Overview == nil {
 		t.Fatal("/api/state missing overview")
 	}
-	if len(payload.Backends) != 2 {
-		t.Fatalf("expected 2 component cards, got %+v", payload.Backends)
+	if len(payload.Backends) != 1 {
+		t.Fatalf("expected 1 component card (removed source card filtered), got %+v", payload.Backends)
 	}
-	for _, pool := range []string{OverviewPoolColab, "kaggle"} {
+	for _, pool := range []string{OverviewPoolColab} {
 		p := overviewPoolByName(t, payload.Overview, pool)
 		if p.Online != 1 {
 			t.Fatalf("pool %s online=%d want 1", pool, p.Online)

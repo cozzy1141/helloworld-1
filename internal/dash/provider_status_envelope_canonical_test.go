@@ -13,12 +13,12 @@ import (
 // 为 ok，但必须同时输出规范的 provider_status.<pool> 明细条目，不能只有
 // provider_status.kaggle。缺失池仍按 no_data 输出（见 provider_status_envelope_test.go）。
 func TestProviderStatusEnvelopeCanonicalPoolEntryWhenMatchedViaBackend(t *testing.T) {
-	c, _ := providerStatusEnvelopeFixture(t, false, true)
+	c, _ := providerStatusEnvelopeFixture(t, false, false)
 	now := time.Now().Unix()
-	// 只有 kaggle.json，但其中的 backend 名归属 colab：pool 匹配逻辑会
+	// 只有 acme.json，但其中的 backend 名归属 colab：pool 匹配逻辑会
 	// 认为 colab 已被观测到，聚合因此不是 no_data。
-	writeProviderStatus(t, filepath.Join(c.cfg.ProviderStatusDir), "kaggle.json", fmt.Sprintf(
-		`{"provider":"kaggle","kind":"leased","updated_at":%d,"backends":[`+
+	writeProviderStatus(t, filepath.Join(c.cfg.ProviderStatusDir), "acme.json", fmt.Sprintf(
+		`{"provider":"acme","kind":"leased","updated_at":%d,"backends":[`+
 			`{"name":"colab-a","state":"healthy","health_ok":true,`+
 			`"sessions":{"active":2,"max":4}}],"events":[]}`, now-60))
 

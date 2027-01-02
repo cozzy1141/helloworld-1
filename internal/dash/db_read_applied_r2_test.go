@@ -68,8 +68,8 @@ func TestShadowSessionPoolAttribution(t *testing.T) {
 	if got, ok := shadowSessionPool("device-1", pools); !ok || got != OverviewPoolDevice {
 		t.Fatalf("configured device = (%q,%v)", got, ok)
 	}
-	if got, ok := shadowSessionPool("kaggle-x", pools); !ok || got != "kaggle" {
-		t.Fatalf("name fallback kaggle = (%q,%v)", got, ok)
+	if got, ok := shadowSessionPool(removedProviderKey+"-x", pools); ok || got != "" {
+		t.Fatalf("removed source name must be unattributed = (%q,%v)", got, ok)
 	}
 	if got, ok := shadowSessionPool("ghost", pools); ok || got != "" {
 		t.Fatalf("unknown backend = (%q,%v), want unattributed", got, ok)

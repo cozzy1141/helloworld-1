@@ -171,7 +171,7 @@ func TestOverviewAllFailedPoolIncompleteNotSilentZero(t *testing.T) {
 	}
 	ov := aggregateOverview(cards)
 	checkOverviewSums(t, ov)
-	p := overviewPoolByName(t, ov, "kaggle")
+	p := overviewPoolByName(t, ov, OverviewPoolDevice)
 	if p.Online != 0 || p.Sessions != 0 || p.MaxSessions != 0 || !p.Incomplete || p.Failed != 1 {
 		t.Fatalf("整池探活失败必须标不完整而不是可信的 0: %+v", p)
 	}

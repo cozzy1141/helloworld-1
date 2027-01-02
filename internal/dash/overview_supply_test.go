@@ -153,8 +153,8 @@ func TestOverviewSupplyMissingPoolIsNoDataNotZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Remove kaggle from latest watermark epoch: missing must be no_data, not 0.
-	if _, err := db.Exec(`DELETE FROM pool_watermark WHERE pool='kaggle'`); err != nil {
+	// Remove colab from latest watermark epoch: missing must be no_data, not 0.
+	if _, err := db.Exec(`DELETE FROM pool_watermark WHERE pool='colab'`); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
@@ -178,18 +178,21 @@ func TestOverviewSupplyMissingPoolIsNoDataNotZero(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range decoded.Pools {
-		if p["pool"] != "kaggle" {
+		if p["pool"] == removedProviderKey {
+			t.Fatalf("removed pool must not appear: %v", p)
+		}
+		if p["pool"] != OverviewPoolColab {
 			continue
 		}
 		if p["supply_status"] != "no_data" {
-			t.Fatalf("missing kaggle supply_status=%v want no_data", p["supply_status"])
+			t.Fatalf("missing colab supply_status=%v want no_data", p["supply_status"])
 		}
 		if _, zero := p["relay_agents"]; zero {
-			t.Fatalf("missing kaggle must omit relay_agents, not report 0: %v", p)
+			t.Fatalf("missing colab must omit relay_agents, not report 0: %v", p)
 		}
 		return
 	}
-	t.Fatal("kaggle pool missing")
+	t.Fatal("colab pool missing")
 }
 
 func TestOverviewSupplyStaleAndMissingDB(t *testing.T) {
@@ -216,7 +219,7 @@ func TestOverviewSupplyStaleAndMissingDB(t *testing.T) {
 	}
 	for _, p := range decoded.Pools {
 		pool, _ := p["pool"].(string)
-		if pool != OverviewPoolColab && pool != "kaggle" && pool != OverviewPoolLocal {
+		if pool != OverviewPoolColab && pool != OverviewPoolLocal {
 			continue
 		}
 		if p["supply_status"] != "no_data" {

@@ -294,8 +294,8 @@ func TestNormalizeDataSourceModesExhaustive(t *testing.T) {
 		{Source: "provider_status.kaggle", Expected: true, Status: DataSourceStatusNoData},
 		{Source: "session_transcripts", Expected: true, Status: DataSourceStatusNoData},
 	}
-	if got := normalizeDataSourceModes(in, nil); !reflect.DeepEqual(got, in) {
-		t.Fatalf("nil modes 信封原样: %+v", got)
+	if got := normalizeDataSourceModes(in, nil); len(got) != 1 || got[0].Source != "session_transcripts" {
+		t.Fatalf("nil modes: removed dropped, rest unchanged: %+v", got)
 	}
 	if got := normalizeDataSourceModes(nil, DefaultPoolModes()); len(got) != 0 {
 		t.Fatalf("空信封清单应仍空: %+v", got)

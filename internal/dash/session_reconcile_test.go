@@ -350,7 +350,7 @@ func TestSessionReconcileMultiPoolFixtureByPoolSurvivesCloneAndAPI(t *testing.T)
 	}
 	pools := map[string]string{
 		"colab-a":  OverviewPoolColab,
-		"kaggle-a": "kaggle",
+		"kaggle-a": OverviewPoolDevice,
 		"local-a":  OverviewPoolLocal,
 	}
 	reg := buildSessionRegistry(events, now, nil, pools)
@@ -378,8 +378,8 @@ func TestSessionReconcileMultiPoolFixtureByPoolSurvivesCloneAndAPI(t *testing.T)
 		t.Fatalf("多池 registry 源计数应为 4: %+v", regSrc)
 	}
 	wantPools := map[string]int64{
-		OverviewPoolColab: 2, "kaggle": 1,
-		OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+		OverviewPoolColab: 2,
+		OverviewPoolLocal: 1, OverviewPoolDevice: 1,
 	}
 	for pool, want := range wantPools {
 		if got, ok := regSrc.ByPool[pool]; !ok || got != want {
