@@ -1,12 +1,14 @@
 package dash
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"strings"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 )
 
@@ -28,6 +30,9 @@ const (
 	// DataSourceStatusStale 表示已观测到数据源，但其 updated_at 超过新鲜窗口：
 	// 数值是最后已知值，不得当作当前可信值，前端显示 Stale 而不是可信数字。
 	DataSourceStatusStale = "stale"
+	// DataSourceStatusDegraded: observed and serving via fallback
+	// (provider_fallback badge: neutral/yellow, not an error).
+	DataSourceStatusDegraded = "degraded"
 )
 
 // DataSourceEnvelope 是单个数据源的聚合信封。
@@ -752,7 +757,51 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(newDataSourceEnvelope("lane_queue", "Lane 队列", "lanequeue SQLite 兼容视图", out.LaneQueueOn, observed, updated, now, err, detail))
 	}
 
+	// 11. provider fallback 徽标: channelhealth Decide 持久事件只读呈现。
+	// 未注入=no_data 中性空态(禁 Error 红字); fallback=degraded 带生效名;
+	// 全挂=error 红; 过期=stale UNKNOWN 不报旧 effective 为当前值。
+	appendEnv(providerFallbackEnvelope(c.cfg.BridgeDBPath, now))
+
 	return normalizeDataSourceModes(envs, c.cfg.PoolModes)
+}
+
+// providerFallbackEnvelope renders the model-provider fallback badge from the
+// persisted Decide event (bridgedb.ReadProviderFallbackLatest, 5m freshness).
+func providerFallbackEnvelope(dbPath string, now int64) DataSourceEnvelope {
+	const scope = "bridge.db channel_probe_ticks provider_fallback 持久事件（Decide normal）"
+	st, err := bridgedb.ReadProviderFallbackLatest(context.Background(), dbPath,
+		now*1000, bridgedb.DefaultChannelProbeMaxAgeMS)
+	if err != nil {
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, false, 0, now, err, "provider fallback 持久面读取失败")
+	}
+	updated := st.GeneratedAtMS / 1000
+	switch st.Status {
+	case bridgedb.ProviderFallbackStatusOK:
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now, nil,
+			fmt.Sprintf("生效 provider=%s（主 provider）", st.Effective))
+	case bridgedb.ProviderFallbackStatusDegraded:
+		env := newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now, nil,
+			fmt.Sprintf("fallback 生效 provider=%s（主 %s 不可用）", st.Effective, st.Primary))
+		env.Status = DataSourceStatusDegraded
+		return env
+	case bridgedb.ProviderFallbackStatusAllDown:
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now,
+			fmt.Errorf("provider 全挂（主 %s，provider_all_down=1）", st.Primary),
+			"provider 全挂，等待恢复或换绑定")
+	case bridgedb.ProviderFallbackStatusStale:
+		env := newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now, nil,
+			"provider 探针过期 UNKNOWN（新鲜窗 5m），不报旧 effective")
+		env.Status = DataSourceStatusStale
+		return env
+	default: // no_data: 预期无数据，中性空态
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, false, 0, now, nil, "provider 探针未注入")
+	}
 }
 
 func laneQueueLen(v *lanequeue.View) int {

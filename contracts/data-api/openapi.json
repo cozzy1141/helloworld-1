@@ -1,0 +1,138 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "db-hub data-api",
+    "version": "2027-01-02",
+    "description": "DB hub data-api single source of truth: six ops over /v1/data with typed errors."
+  },
+  "paths": {
+    "/v1/data/append": {
+      "post": {
+        "operationId": "dataAppend",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Envelope"}}}},
+        "responses": {
+          "200": {"description": "accepted", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Response"}}}},
+          "400": {"description": "malformed envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "forbidden op or scope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "idempotency conflict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "backpressure", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "507": {"description": "sqlite full", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/v1/data/query": {
+      "post": {
+        "operationId": "dataQuery",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Envelope"}}}},
+        "responses": {
+          "200": {"description": "rows", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Response"}}}},
+          "400": {"description": "malformed envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "forbidden op or scope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "idempotency conflict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "backpressure", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "507": {"description": "sqlite full", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/v1/data/cursor": {
+      "post": {
+        "operationId": "dataCursor",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Envelope"}}}},
+        "responses": {
+          "200": {"description": "rows", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Response"}}}},
+          "400": {"description": "malformed envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "forbidden op or scope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "idempotency conflict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "backpressure", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "507": {"description": "sqlite full", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/v1/data/adjudicate": {
+      "post": {
+        "operationId": "dataAdjudicate",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Envelope"}}}},
+        "responses": {
+          "200": {"description": "decision", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Response"}}}},
+          "400": {"description": "malformed envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "forbidden op or scope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "idempotency conflict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "backpressure", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "507": {"description": "sqlite full", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/v1/data/claim": {
+      "post": {
+        "operationId": "dataClaim",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Envelope"}}}},
+        "responses": {
+          "200": {"description": "lease", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Response"}}}},
+          "400": {"description": "malformed envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "forbidden op or scope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "idempotency conflict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "backpressure", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "507": {"description": "sqlite full", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    },
+    "/v1/data/heartbeat": {
+      "post": {
+        "operationId": "dataHeartbeat",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Envelope"}}}},
+        "responses": {
+          "200": {"description": "renewed", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Response"}}}},
+          "400": {"description": "malformed envelope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "403": {"description": "forbidden op or scope", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "409": {"description": "idempotency conflict", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "429": {"description": "backpressure", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "507": {"description": "sqlite full", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Envelope": {
+        "type": "object",
+        "required": ["schema_version", "op", "idempotency_key", "row_id"],
+        "properties": {
+          "schema_version": {"type": "string"},
+          "op": {"type": "string", "enum": ["append", "query", "cursor", "adjudicate", "claim", "heartbeat"]},
+          "idempotency_key": {"type": "string"},
+          "row_id": {"type": "string"},
+          "batch": {"type": "array", "items": {"type": "object"}},
+          "cursor": {"type": "integer"},
+          "payload": {"type": "object"},
+          "worker": {"type": "string"},
+          "lease_id": {"type": "string"},
+          "wait_s": {"type": "integer"}
+        }
+      },
+      "Response": {
+        "type": "object",
+        "required": ["cursor", "applied"],
+        "properties": {
+          "http": {"type": "integer"},
+          "status": {"type": "string"},
+          "cursor": {"type": "integer"},
+          "applied": {"type": "integer"},
+          "rows": {"type": "array", "items": {"type": "object"}},
+          "decision": {"type": "string"},
+          "lease_id": {"type": "string"}
+        }
+      },
+      "Error": {
+        "type": "object",
+        "required": ["error"],
+        "properties": {
+          "http": {"type": "integer"},
+          "status": {"type": "string"},
+          "error": {"type": "string"},
+          "retry_after": {"type": "integer"},
+          "applied": {"type": "integer"}
+        }
+      }
+    }
+  }
+}

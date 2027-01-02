@@ -30,19 +30,19 @@
   "schema": 1,
   "services": {
     "a2a-server": {
-      "container_hash": "2983af46bf3b8b10aa054e2756dd13feba0149e8d425d3f7fb13803ce1e92064",
+      "container_hash": "87f5317050f616fecc0c7123fd1b92ad1f5f515f7324aff17211c54af526ba0d",
       "container_name": "bridge-a2a-server",
       "default_enabled": true,
       "definition": {
         "cap_drop": [
           "ALL"
         ],
-        "command": "-addr 127.0.0.1:18993 -backend claude -runtime-kind control -runtime-id control-1 -cwd /home/bridge/.local/state/bridge/a2a/work -task-store-dir /home/bridge/.local/state/bridge/a2a/taskstore -file-store-dir /home/bridge/.local/state/bridge/a2a/filestore -bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token -acp-command /opt/bridge/acp-bun/claude-agent-acp -acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env\n",
+        "command": "-addr 127.0.0.1:18993 -backend pi -runtime-kind control -runtime-id control-1 -cwd /home/bridge/.local/state/bridge/a2a/work -task-store-dir /home/bridge/.local/state/bridge/a2a/taskstore -file-store-dir /home/bridge/.local/state/bridge/a2a/filestore -bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token -acp-command /opt/bridge/pi-acp-pkg/dist/index.js -acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env\n",
         "entrypoint": [
           "/usr/local/bin/entrypoint-a2a-server.sh"
         ],
         "environment": {
-          "CLAUDE_CODE_EXECUTABLE": "/opt/bridge/acp-bun/claude",
+          "BRIDGE_AGENT_HOME": "/home/bridge/.local/state/bridge/agents",
           "HOME": "/home/bridge/.local/state/bridge/a2a/home"
         },
         "healthcheck": {
@@ -80,15 +80,12 @@
         "user": "1000:1000",
         "volumes": [
           "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
-          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
-          "/lib64:/lib64:ro",
-          "/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
-          "/etc/ld.so.cache:/etc/ld.so.cache:ro"
+          "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
         ]
       },
       "env_files": [],
       "environment_keys": [
-        "CLAUDE_CODE_EXECUTABLE",
+        "BRIDGE_AGENT_HOME",
         "HOME"
       ],
       "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
@@ -96,10 +93,7 @@
       "service": "a2a-server",
       "volumes": [
         "/home/collin/.config/bridge:/home/bridge/.config/bridge:ro",
-        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw",
-        "/lib64:/lib64:ro",
-        "/lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro",
-        "/etc/ld.so.cache:/etc/ld.so.cache:ro"
+        "/home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw"
       ]
     },
     "cred-broker": {
