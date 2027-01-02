@@ -92,6 +92,11 @@ func (m PoolModes) Mode(key string) SourceMode {
 
 func (m PoolModes) active(key string) bool { return m.Mode(key) == SourceModeActive }
 
+// isRemovedKaggleSource 判断信封是否属已移除的 kaggle 源（恒删）。
+func isRemovedKaggleSource(source string) bool {
+	return source == "provider_status.kaggle" || source == "three_pool.kaggle"
+}
+
 // normalizeDataSourceModes 把 mode 叠到信封清单：
 //   - kaggle disabled：provider_status.kaggle 信封整条移除（无残留）；
 //   - 非 active 源：expected=false，呈现 status=mode（冷备/停用），
@@ -103,7 +108,7 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 	if modes == nil {
 		out := make([]DataSourceEnvelope, 0, len(envs))
 		for _, e := range envs {
-			if e.Source != "provider_status.kaggle" && e.Source != "three_pool.kaggle" {
+			if !isRemovedKaggleSource(e.Source) {
 				out = append(out, e)
 			}
 		}
@@ -117,7 +122,7 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 			// 转录路径缺失：预期无数据标停用（挂载接线见 compose/spec）。
 			mode = SourceModeDisabled
 		}
-		if e.Source == "provider_status.kaggle" || e.Source == "three_pool.kaggle" {
+		if isRemovedKaggleSource(e.Source) {
 			continue // 已移除信封整条删，与配置无关
 		}
 		if e.Source == "provider_status" && !modes.active(OverviewPoolColab) {
