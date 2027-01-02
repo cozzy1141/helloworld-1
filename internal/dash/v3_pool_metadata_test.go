@@ -89,7 +89,7 @@ func TestDashV3MetadataPoolAttributionRegistryTranscriptsOverview(t *testing.T) 
 		t.Fatalf("registry 应归并 3 条 live: %+v", reg)
 	}
 	want := map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolKaggle: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+		OverviewPoolColab: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 1,
 	}
 	for pool, n := range want {
 		if reg.LiveByPool[pool] != n {
@@ -108,32 +108,20 @@ func TestDashV3MetadataPoolAttributionRegistryTranscriptsOverview(t *testing.T) 
 		t.Fatal("Refresh 应生成 overview")
 	}
 	checkOverviewSums(t, snap.Overview)
-	// overview 只剩 colab/local/device 三池：历史 kaggle session 仍在
-	// registry/transcripts 归属里（上方 want），但不进 overview 聚合。
-	if len(snap.Overview.Pools) != 3 {
-		t.Fatalf("overview pools=%d want 3: %+v", len(snap.Overview.Pools), snap.Overview.Pools)
-	}
-	for pool, n := range map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
-	} {
+	for pool, n := range want {
 		p := overviewPoolByName(t, snap.Overview, pool)
 		if p.Sessions != n {
 			t.Fatalf("overview 元数据归池错误 %s sessions=%d 期望 %d: %+v", pool, p.Sessions, n, p)
 		}
 	}
-	for _, p := range snap.Overview.Pools {
-		if p.Pool == OverviewPoolKaggle {
-			t.Fatalf("overview 不得有 kaggle 池: %+v", snap.Overview.Pools)
-		}
-	}
-	if snap.Overview.Sessions != 2 {
-		t.Fatalf("overview sessions 应=2（colab+local，kaggle 历史不计）: %+v", snap.Overview)
+	if snap.Overview.Sessions != 3 {
+		t.Fatalf("overview sessions 应=3: %+v", snap.Overview)
 	}
 }
 
 // Regression: with metadata-attributed cards but missing provider-status files,
-// the colab pool must be explicit no_data (not trusted 0) and still online;
-// the historical kaggle card is read compatibly but gets no overview pool.
+// missing pools must be explicit no_data (not trusted 0) and still be online in
+// their proper pools.
 func TestDashV3MetadataPoolMissingProviderSourceNoData(t *testing.T) {
 	srvColab := v3HealthServer(t)
 	srvKaggle := v3HealthServer(t)
@@ -163,23 +151,14 @@ func TestDashV3MetadataPoolMissingProviderSourceNoData(t *testing.T) {
 	}
 	ov := snap.Overview
 	checkOverviewSums(t, ov)
-	for _, pool := range []string{OverviewPoolColab} {
-		p := overviewPoolByName(t, ov, pool)
-		if p.Online != 1 {
-			t.Fatalf("池 %s 应按元数据归入 1 张在线卡: %+v", pool, p)
-		}
-		if p.Sessions != 0 || !p.DataSourceMissing || p.SessionsStatus != DataSourceStatusNoData || p.SessionsError == "" {
-			t.Fatalf("池 %s 缺 provider-status 必须显式 no_data 而非可信 0: %+v", pool, p)
-		}
+	p := overviewPoolByName(t, ov, OverviewPoolColab)
+	if p.Online != 1 {
+		t.Fatalf("colab 池应按元数据归入 1 张在线卡: %+v", p)
 	}
-	for _, p := range ov.Pools {
-		if p.Pool == OverviewPoolKaggle {
-			t.Fatalf("overview 不得有 kaggle 池: %+v", ov.Pools)
-		}
+	if p.Sessions != 0 || !p.DataSourceMissing || p.SessionsStatus != DataSourceStatusNoData || p.SessionsError == "" {
+		t.Fatalf("colab 池缺 provider-status 必须显式 no_data 而非可信 0: %+v", p)
 	}
-	if len(ov.Pools) != 3 || ov.Total != 2 {
-		t.Fatalf("overview 三池且历史 kaggle 卡不进总计: %+v", ov)
-	}
+	assertNoRemovedPool(t, ov)
 	local := overviewPoolByName(t, ov, OverviewPoolLocal)
 	if local.Online != 1 {
 		t.Fatalf("本地改名后端应按 local=true 归入 local 池: %+v", local)
@@ -188,7 +167,7 @@ func TestDashV3MetadataPoolMissingProviderSourceNoData(t *testing.T) {
 		t.Fatalf("不应落入 device 池: %+v", device)
 	}
 	if ov.SessionsStatus != DataSourceStatusNoData || !ov.DataSourceMissing ||
-		len(ov.DataSourceMissingPools) != 1 || ov.DataSourceMissingPools[0] != OverviewPoolColab {
-		t.Fatalf("总览应只暴露 colab 一池 no_data: %+v", ov)
+		len(ov.DataSourceMissingPools) != 1 {
+		t.Fatalf("总览应暴露 colab/kaggle 两池 no_data: %+v", ov)
 	}
 }

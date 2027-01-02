@@ -1,0 +1,12 @@
+{
+  "broker_checks_grant_only": true,
+  "business_gate_ops": ["adjudicate"],
+  "callers": ["keeper", "dispatcher", "dash_readonly", "session"],
+  "ops": ["append", "query", "cursor", "adjudicate", "claim", "heartbeat"],
+  "cells": {
+    "keeper": {"append": "allow", "query": "allow", "cursor": "allow", "adjudicate": "allow", "claim": "allow", "heartbeat": "allow"},
+    "dispatcher": {"append": "allow", "query": "allow", "cursor": "allow", "adjudicate": "deny", "claim": "allow", "heartbeat": "allow"},
+    "dash_readonly": {"append": "deny", "query": "allow", "cursor": "allow", "adjudicate": "deny", "claim": "deny", "heartbeat": "deny"},
+    "session": {"append": "deny", "query": "deny", "cursor": "deny", "adjudicate": "deny", "claim": "deny", "heartbeat": "deny"}
+  }
+}

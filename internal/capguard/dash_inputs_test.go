@@ -174,7 +174,6 @@ func TestRegistryLoadGateDefaultsZero(t *testing.T) {
 	for name, got := range map[string]float64{
 		"sched.DefaultPolicy.Remote.MaxLoadPerCPU":    sp.Remote.MaxLoadPerCPU,
 		"sched.DefaultPolicy.Colab.MaxLoadPerCPU":     sp.Colab.MaxLoadPerCPU,
-		"sched.DefaultPolicy.Kaggle.MaxLoadPerCPU":    sp.Kaggle.MaxLoadPerCPU,
 		"sched.DefaultPolicy.ModelScope.MaxLoadPerCPU": sp.ModelScope.MaxLoadPerCPU,
 	} {
 		if got != 0 {

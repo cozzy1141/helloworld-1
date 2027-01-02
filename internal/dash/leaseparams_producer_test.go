@@ -13,13 +13,13 @@ import (
 
 // 消费端联调：真实形状租约文件 + sessionlog → 生产者写文件 →
 // collectThreePool 真实读回。活租约行 busy/S(H)/RUL 非空；
-// 未实测 provider（kaggle）samples<5 时值为 nil（页面显示样本不足）。
+// 未实测 provider（modelscope）samples<5 时值为 nil（页面显示样本不足）。
 func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(1700003600, 0) // 2023-11-15ish 固定时钟
 	policy := filepath.Join(dir, "sched.json")
 	colabLease := filepath.Join(dir, "colab-lease.json")
-	kaggleLease := filepath.Join(dir, "kaggle-lease.json")
+	msLease := filepath.Join(dir, "modelscope-lease.json")
 	eventsPath := filepath.Join(dir, "sessions.jsonl")
 	paramsPath := filepath.Join(dir, "lease-params.json")
 
@@ -30,8 +30,8 @@ func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 			`{"backend":"colab-b","account":"a2","id":"lb","status":"active","started":1700003500,"expires_at":1701000000},` +
 			`{"backend":"colab-old","account":"a3","id":"lo","status":"stopped","started":1700000000,"expires_at":1701000000}` +
 			`]}`,
-		kaggleLease: `{"updated":1700003600,"leases":[` +
-			`{"backend":"kaggle-a","account":"k1","id":"lk","status":"active","started":1700001800,"expires_at":1701000000}` +
+		msLease: `{"updated":1700003600,"leases":[` +
+			`{"backend":"ms-a","account":"k1","id":"lk","status":"active","started":1700001800,"expires_at":1701000000}` +
 			`]}`,
 	}
 	for path, body := range files {
@@ -40,7 +40,7 @@ func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 		}
 	}
 	// sessionlog：colab-a 有一个仍在运行的会话（START 后无 END，近期活动）；
-	// kaggle-a 无会话。colab-b 已结束（有 END）→ 非 busy。
+	// ms-a 无会话。colab-b 已结束（有 END）→ 非 busy。
 	evs := []sessionlog.Event{
 		{TS: now.Unix() - 60, ID: "s1", Kind: sessionlog.KindStart, Backend: "colab-a"},
 		{TS: now.Unix() - 5, ID: "s1", Kind: sessionlog.KindHeartbeat, Backend: "colab-a"},
@@ -63,8 +63,7 @@ func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 
 	cfg := Config{
 		ColabLeasePath:        colabLease,
-		KaggleLeasePath:       kaggleLease,
-		ModelScopeCNLeasePath: filepath.Join(dir, "missing-ms-cn.json"),
+		ModelScopeCNLeasePath: msLease,
 		ModelScopeAILeasePath: filepath.Join(dir, "missing-ms-ai.json"),
 		LeaseParamsPath:       paramsPath,
 		SessionEventsPath:     eventsPath,
@@ -113,12 +112,12 @@ func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 	if byBackend["colab-old"].SH30m != nil || byBackend["colab-old"].Busy != nil {
 		t.Fatalf("stopped lease must not get producer params: %+v", byBackend["colab-old"])
 	}
-	// kaggle 未实测：samples=0 → dash 隐藏值（样本不足语义在数据层为 nil）。
-	k := byBackend["kaggle-a"]
+	// modelscope 未实测：samples=0 → dash 隐藏值（样本不足语义在数据层为 nil）。
+	k := byBackend["ms-a"]
 	if k.SH30m != nil || k.RULSeconds != nil {
-		t.Fatalf("kaggle-a samples<5 must hide values, got %+v", k)
+		t.Fatalf("ms-a samples<5 must hide values, got %+v", k)
 	}
 	if k.Busy == nil || *k.Busy {
-		t.Fatalf("kaggle-a busy = %v, want false (known, no sessions)", k.Busy)
+		t.Fatalf("ms-a busy = %v, want false (known, no sessions)", k.Busy)
 	}
 }

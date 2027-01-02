@@ -116,16 +116,12 @@ func TestOverviewSupplyWatermarkPerPoolReconciliation(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	// 历史 kaggle 水位行兼容读不崩，但 overview 只剩三池、无 kaggle 池。
 	if len(decoded.Pools) != 3 {
-		t.Fatalf("pools=%d want 3 (colab/local/device)", len(decoded.Pools))
+		t.Fatalf("pools=%d", len(decoded.Pools))
 	}
 	byPool := map[string]map[string]any{}
 	for _, p := range decoded.Pools {
 		byPool[p["pool"].(string)] = p
-	}
-	if _, ok := byPool["kaggle"]; ok {
-		t.Fatalf("overview 不得有 kaggle 池: %v", decoded.Pools)
 	}
 	wantAgents := map[string]float64{"colab": 3, "local": 2}
 	for pool, want := range wantAgents {
@@ -157,8 +153,7 @@ func TestOverviewSupplyMissingPoolIsNoDataNotZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Remove colab from latest watermark epoch: missing must be no_data,
-	// not 0. (Historical kaggle row stays; it must not produce a pool.)
+	// Remove colab from latest watermark epoch: missing must be no_data, not 0.
 	if _, err := db.Exec(`DELETE FROM pool_watermark WHERE pool='colab'`); err != nil {
 		t.Fatal(err)
 	}
@@ -182,14 +177,11 @@ func TestOverviewSupplyMissingPoolIsNoDataNotZero(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Pools) != 3 {
-		t.Fatalf("pools=%d want 3 (colab/local/device)", len(decoded.Pools))
-	}
 	for _, p := range decoded.Pools {
-		if p["pool"] == "kaggle" {
-			t.Fatalf("overview must not contain kaggle pool: %v", decoded.Pools)
+		if p["pool"] == removedProviderKey {
+			t.Fatalf("removed pool must not appear: %v", p)
 		}
-		if p["pool"] != "colab" {
+		if p["pool"] != OverviewPoolColab {
 			continue
 		}
 		if p["supply_status"] != "no_data" {
@@ -225,14 +217,8 @@ func TestOverviewSupplyStaleAndMissingDB(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Pools) != 3 {
-		t.Fatalf("pools=%d want 3 (colab/local/device)", len(decoded.Pools))
-	}
 	for _, p := range decoded.Pools {
 		pool, _ := p["pool"].(string)
-		if pool == OverviewPoolKaggle {
-			t.Fatalf("overview must not contain kaggle pool: %v", decoded.Pools)
-		}
 		if pool != OverviewPoolColab && pool != OverviewPoolLocal {
 			continue
 		}

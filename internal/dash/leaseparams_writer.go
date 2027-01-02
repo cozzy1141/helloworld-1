@@ -32,8 +32,6 @@ func leaseParamProvider(sourceKey string) string {
 	switch strings.ToLower(strings.TrimSpace(sourceKey)) {
 	case "colab":
 		return "colab"
-	case "kaggle":
-		return "kaggle"
 	case "modelscope-cn", "modelscope-ai", "modelscope":
 		return "modelscope"
 	default:

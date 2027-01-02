@@ -38,18 +38,18 @@ func TestKaggleRemovalBatch2OverviewNoPool(t *testing.T) {
 
 func TestKaggleRemovalBatch2ConfigCannotRevive(t *testing.T) {
 	for _, cfg := range []string{"kaggle:active", "kaggle=cold_standby", "off", "none", ""} {
-		if got := ParsePoolModes(cfg).Mode(OverviewPoolKaggle); got != SourceModeDisabled {
+		if got := ParsePoolModes(cfg).Mode(removedProviderKey); got != SourceModeDisabled {
 			t.Fatalf("cfg %q kaggle mode=%s want disabled (不复活)", cfg, got)
 		}
 	}
-	if got := (PoolModes{OverviewPoolKaggle: SourceModeActive}).Mode("provider_status.kaggle"); got != SourceModeDisabled {
+	if got := (PoolModes{removedProviderKey: SourceModeActive}).Mode("provider_status.kaggle"); got != SourceModeDisabled {
 		t.Fatalf("provider_status.kaggle mode=%s want disabled", got)
 	}
 	envs := normalizeDataSourceModes([]DataSourceEnvelope{
 		{Source: "provider_status.kaggle", Expected: true, Status: DataSourceStatusNoData},
 		{Source: "three_pool.kaggle", Expected: true, Status: DataSourceStatusError},
 		{Source: "provider_status.colab", Expected: true, Status: DataSourceStatusOK},
-	}, PoolModes{OverviewPoolKaggle: SourceModeActive})
+	}, PoolModes{removedProviderKey: SourceModeActive})
 	for _, e := range envs {
 		if strings.Contains(e.Source, "kaggle") {
 			t.Fatalf("kaggle 信封残留: %+v", envs)
@@ -61,7 +61,7 @@ func TestKaggleRemovalBatch2ConfigCannotRevive(t *testing.T) {
 }
 
 func TestKaggleRemovalBatch2ShadowPools(t *testing.T) {
-	if isShadowPool(OverviewPoolKaggle) {
+	if isShadowPool(removedProviderKey) {
 		t.Fatal("kaggle 不得是 shadow 池")
 	}
 	if pool, ok := shadowSessionPool("kaggle-1", map[string]string{}); ok {

@@ -143,7 +143,6 @@ func TestProbeUnknownPoolsMutation(t *testing.T) {
 		{Pool: "local", Total: 2, Online: 2, Sessions: 8, SessionsStatus: DataSourceStatusError},
 	}}
 	r := unknownPoolsReport("", legacy, 1000, "db path empty")
-	// shadow 只剩 colab/local 两池：legacy 历史 kaggle 池不进报告。
 	if r.Error != "db path empty" || len(r.Pools) != 2 {
 		t.Fatalf("%+v", r)
 	}
@@ -166,7 +165,7 @@ func TestProbeUnknownPoolsMutation(t *testing.T) {
 		*colab["sessions"].Legacy != 3 || *colab["live_sessions"].Legacy != 2 {
 		t.Fatalf("colab legacy values %+v", colab)
 	}
-	// error sessions => legacy nil, not fabricated (local is pools[1] now)
+	// error sessions => legacy nil, not fabricated
 	if r.Pools[1].Metrics["sessions"].Legacy != nil {
 		t.Fatalf("sessions must be nil")
 	}
@@ -226,7 +225,7 @@ func TestProbeMakeMetricMutation(t *testing.T) {
 }
 
 func TestProbeHelpersMutation(t *testing.T) {
-	if !isShadowPool("colab") || isShadowPool("kaggle") || !isShadowPool("local") || isShadowPool("device") || isShadowPool("other") || isShadowPool("") || isShadowPool("COLAB") {
+	if !isShadowPool("colab") || isShadowPool(removedProviderKey) || !isShadowPool("local") || isShadowPool("other") || isShadowPool("") || isShadowPool("COLAB") {
 		t.Fatal("isShadowPool")
 	}
 	if copyInt64Ptr(nil) != nil {

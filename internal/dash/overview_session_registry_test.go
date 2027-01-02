@@ -130,8 +130,7 @@ func TestOverviewSessionCountExcludesStaleSIDsFromSessionLog(t *testing.T) {
 	if ov.Sessions != 3 || ov.Sessions != reg.Live {
 		t.Fatalf("总 live 会话应为 3（colab 2 + local 1）: ov=%+v reg=%+v", ov, reg)
 	}
-	// 被 RETRY 淘汰的历史 kaggle SID 本就不计入，且 overview 无 kaggle 池。
-	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
+	assertNoRemovedPool(t, ov)
 	local := overviewPoolByName(t, ov, OverviewPoolLocal)
 	if local.Sessions != 1 {
 		t.Fatalf("无 backend 的本地 shim 会话应归 local 池: %+v", local)
@@ -147,18 +146,15 @@ func TestOverviewPerPoolAggregationUsesLiveRegistry(t *testing.T) {
 	}
 	reg := &SessionRegistry{
 		Known: true,
-		Live:  10,
+		Live:  8,
 		LiveByPool: map[string]int64{
 			OverviewPoolColab:  1,
-			OverviewPoolKaggle: 2,
 			OverviewPoolLocal:  3,
 			OverviewPoolDevice: 4,
 		},
 	}
 	ov := aggregateOverviewWith(cards, overviewSources{Registry: reg})
 	checkOverviewSums(t, ov)
-	// registry 历史 kaggle 实活 2 不进 overview（无 kaggle 池）。
-	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
 	for pool, want := range map[string]int64{
 		OverviewPoolColab: 1, OverviewPoolLocal: 3, OverviewPoolDevice: 4,
 	} {
@@ -167,10 +163,7 @@ func TestOverviewPerPoolAggregationUsesLiveRegistry(t *testing.T) {
 		}
 	}
 	if ov.Sessions != 8 {
-		t.Fatalf("总 live 会话=%d 期望 8（colab1+local3+device4）", ov.Sessions)
-	}
-	if ov.Total != 3 {
-		t.Fatalf("历史 kaggle 卡不得进总计: %+v", ov)
+		t.Fatalf("总 live 会话=%d 期望 8", ov.Sessions)
 	}
 }
 
@@ -210,8 +203,7 @@ func TestOverviewMarksColabDataSourceMissing(t *testing.T) {
 	if !ov.DataSourceMissing || len(ov.DataSourceMissingPools) != 1 || ov.DataSourceMissingPools[0] != OverviewPoolColab {
 		t.Fatalf("总览应暴露缺源池: %+v", ov)
 	}
-	// 只有历史 kaggle.json 时 colab 仍缺源（上方已断言），且无 kaggle 池。
-	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
+	assertNoRemovedPool(t, ov)
 	raw, err := json.Marshal(ov)
 	if err != nil {
 		t.Fatal(err)
@@ -240,7 +232,7 @@ func TestOverviewTranscriptOnlyRegistryKeepsCardSessions(t *testing.T) {
 	tr := &SessionTranscripts{
 		Known: true, Status: DataSourceStatusOK, Live: 1,
 		LiveByPool: map[string]int64{
-			OverviewPoolColab: 0, OverviewPoolKaggle: 0, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+			OverviewPoolColab: 0, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
 		},
 		LiveIDs:   []string{sid},
 		poolIDs:   map[string]string{strings.ToLower(sid): OverviewPoolLocal},
@@ -251,19 +243,17 @@ func TestOverviewTranscriptOnlyRegistryKeepsCardSessions(t *testing.T) {
 		t.Fatalf("转录已知时应得到 known registry: %+v", reg)
 	}
 	cards := []Backend{
-		{Name: "colab-a", RuntimeKind: "colab", URL: "http://127.0.0.1:19018", OK: true, Sessions: 5, MaxSessions: 10},
-		// 历史 kaggle 卡兼容读不崩，但不产生池、不进聚合。
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19019", OK: true, Sessions: 7, MaxSessions: 10},
+		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: true, Sessions: 5, MaxSessions: 10},
 	}
 	ov := aggregateOverviewWith(cards, overviewSources{Registry: reg})
 	checkOverviewSums(t, ov)
-	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
-	colab := overviewPoolByName(t, ov, OverviewPoolColab)
-	if colab.Sessions != 5 {
-		t.Fatalf("事件源不可读时不得用仅转录口径把 Colab 卡片 5 覆盖成 %d: %+v", colab.Sessions, colab)
+	// 已移除源旧卡归 device：转录口径不得把卡片 5 覆盖成 0。
+	dev := overviewPoolByName(t, ov, OverviewPoolDevice)
+	if dev.Sessions != 5 {
+		t.Fatalf("事件源不可读时不得用仅转录口径把卡片 5 覆盖成 %d: %+v", dev.Sessions, dev)
 	}
-	if colab.LiveSessions == nil || *colab.LiveSessions != 0 {
-		t.Fatalf("实活对账字段仍应保留 registry 真值 0: %+v", colab)
+	if dev.LiveSessions == nil || *dev.LiveSessions != 0 {
+		t.Fatalf("实活对账字段仍应保留 registry 真值 0: %+v", dev)
 	}
 	local := overviewPoolByName(t, ov, OverviewPoolLocal)
 	if local.Sessions != 1 {

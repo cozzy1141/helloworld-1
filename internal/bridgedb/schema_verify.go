@@ -160,6 +160,16 @@ var requiredSchemaTables = []schemaTableRequirement{
 		Name:        "ibx_shadow_usage",
 		Columns:     []string{"candidate_id", "observed_at_ms", "sessions", "max_sessions", "cpu_cores", "mem_total_mb", "mem_avail_mb", "load1", "lease_remaining_s", "decision", "applied"},
 	},
+	{
+		MigrationID: "20270102084553_evidence_events",
+		Name:        "evidence_events",
+		Columns:     []string{"row_id", "keyword", "value", "component", "revision", "ts"},
+	},
+	{
+		MigrationID: "20270102084553_evidence_events",
+		Name:        "flag_audit",
+		Columns:     []string{"row_id", "keyword", "flag_name", "old_value", "new_value", "component", "revision", "ts"},
+	},
 }
 
 var requiredSchemaIndexes = []schemaIndexRequirement{
@@ -206,6 +216,8 @@ var requiredSchemaIndexes = []schemaIndexRequirement{
 	{MigrationID: "20261222185341_temp_key_pool", Name: "idx_temp_key_pool_updated"},
 	{MigrationID: "20261223170324_ibx_sched_shadow", Name: "idx_ibx_shadow_candidates_state"},
 	{MigrationID: "20261223170324_ibx_sched_shadow", Name: "idx_ibx_shadow_usage_candidate"},
+	{MigrationID: "20270102084553_evidence_events", Name: "idx_evidence_events_keyword_ts"},
+	{MigrationID: "20270102084553_evidence_events", Name: "idx_flag_audit_flag_ts"},
 }
 
 type schemaQueryer interface {

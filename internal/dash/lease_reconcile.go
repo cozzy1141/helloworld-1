@@ -56,7 +56,6 @@ const (
 // depend on map iteration.
 var leaseReconcilePools = []string{
 	sched.LeaseKindColab,
-	sched.LeaseKindKaggle,
 	sched.LeaseKindModelScope,
 }
 
@@ -64,8 +63,6 @@ func leasePoolKind(key string) string {
 	switch strings.TrimSpace(key) {
 	case "colab":
 		return sched.LeaseKindColab
-	case "kaggle":
-		return sched.LeaseKindKaggle
 	case "modelscope-cn", "modelscope-ai":
 		return sched.LeaseKindModelScope
 	default:
@@ -111,7 +108,7 @@ func reconcileLeasePools(tp *ThreePoolState, db *unifiedDashSources, nowArg ...i
 			kind = sched.LeaseKindColab
 		}
 		switch kind {
-		case sched.LeaseKindColab, sched.LeaseKindKaggle, sched.LeaseKindModelScope:
+		case sched.LeaseKindColab, sched.LeaseKindModelScope:
 			dbRows[kind]++
 			if sched.LeaseLivenessKnown(l) {
 				dbLiveKnown[kind] = true

@@ -27,7 +27,7 @@ import (
 )
 
 // relayBackendPortMin/Max 是当前 relay 后端端口段（colab_proxy 19000、
-// plain 19001、colab 19002-19005、kaggle/onboard 19021 起等）。端口段只是
+// plain 19001、colab 19002-19005、onboard 19021 起等）。端口段只是
 // 状态文件缺失时的兜底识别；relay-status 里 reported 的 addr 永远是第一优先。
 const (
 	relayBackendPortMin = 19000

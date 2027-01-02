@@ -13,7 +13,7 @@ func TestNoDefaultSelfImposedSchedCaps(t *testing.T) {
 		p.Local.PressureFullLimit != 0 || p.Remote.MemReserveMB != 0 ||
 		p.Remote.MaxLoadPerCPU != 0 || p.Colab.ReserveSlots != 0 ||
 		p.Colab.MaxLoadPerCPU != 0 || p.Colab.MaxMemUsedPct != 0 ||
-		p.Kaggle.ReserveSlots != 0 || p.ModelScope.ReserveSlots != 0 ||
+		p.ModelScope.ReserveSlots != 0 ||
 		p.Affinity.TTLHours != 0 || p.Affinity.MaxEntries != 0 || p.Affinity.WaitS != 0 {
 		t.Fatalf("默认策略不应自设门槛/配额: %+v", p)
 	}

@@ -628,6 +628,10 @@ func statusTextForReconcile(status string) string {
 		return "Error"
 	case DataSourceStatusStale:
 		return "Stale"
+	case string(SourceModeDisabled):
+		return "停用"
+	case string(SourceModeColdStandby):
+		return "冷备"
 	default:
 		return "No Data"
 	}
@@ -655,19 +659,38 @@ func buildCheck(key string, left, right ReconcileSource, kind string) ReconcileC
 	l, r := *left.Count, *right.Count
 	switch kind {
 	case "numeric":
+		// 计数相等是诊断不是身份一致：双正差值只 degraded 提示；
+		// 仅左>0 且右=0（有会话无连接承载）才 mismatch 红。
 		delta := l - r
 		c.Delta = ptrInt64(delta)
-		if delta != 0 {
+		switch {
+		case l > 0 && r == 0:
 			c.Status = "mismatch"
 			c.Message = fmt.Sprintf("%s=%d ≠ %s=%d（差 %+d）", left.Label, l, right.Label, r, delta)
-		} else {
+		case delta != 0:
+			c.Status = "degraded"
+			c.Message = fmt.Sprintf("%s=%d / %s=%d 差 %+d（口径不同，仅诊断）", left.Label, l, right.Label, r, delta)
+		default:
 			c.Status = "ok"
 			c.Message = fmt.Sprintf("%s=%d = %s=%d", left.Label, l, right.Label, r)
 		}
-	default: // presence：不同口径不能混加，只对账“是否存在”
-		if (l > 0) != (r > 0) {
+	default:
+		// presence 单向（fix2）：relay 是执行端注册数（容量），
+		// registry/codeg 是会话/连接数（占用）。空闲常驻
+		// （占用 0、注册 >0）是正常预期态不失配；真失配只有
+		// 占用 >0 且注册 =0。kind 定向：presence_left=左占用
+		// 需右注册，presence_right=右占用需左注册。
+		c.Kind = "presence"
+		occupied, registered := l, r
+		if kind == "presence_right" {
+			occupied, registered = r, l
+		}
+		if occupied > 0 && registered == 0 {
 			c.Status = "mismatch"
-			c.Message = fmt.Sprintf("%s=%d 与 %s=%d 存在性失配（口径不同，禁混加）", left.Label, l, right.Label, r)
+			c.Message = fmt.Sprintf("%s=%d 与 %s=%d 存在性失配（有占用无执行端注册）", left.Label, l, right.Label, r)
+		} else if occupied == 0 && registered > 0 {
+			c.Status = "ok"
+			c.Message = fmt.Sprintf("%s=%d / %s=%d 执行端空闲（口径不同，仅对账）", left.Label, l, right.Label, r)
 		} else {
 			c.Status = "ok"
 			c.Message = fmt.Sprintf("%s=%d / %s=%d 存在性一致（口径不同，仅对账）", left.Label, l, right.Label, r)
@@ -757,6 +780,9 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 		registry.Count = ptrInt64(reg.Live)
 		registry.ByPool = make(map[string]int64, len(reg.LiveByPool))
 		for k, v := range reg.LiveByPool {
+			if isRemovedProviderKey(k) {
+				continue // 历史池归属不呈现
+			}
 			registry.ByPool[k] = v
 		}
 		registry.UpdatedAt = reg.UpdatedAt
@@ -840,11 +866,18 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 	regSrc := reconcileSourceByKey(rc.Sources, "session_registry")
 	relSrc := reconcileSourceByKey(rc.Sources, "relay_agents")
 	cgSrc := reconcileSourceByKey(rc.Sources, "codeg_connections")
-	rc.Checks = append(rc.Checks,
-		buildCheck("registry_vs_codeg", regSrc, cgSrc, "numeric"),
-		buildCheck("registry_vs_relay", regSrc, relSrc, "presence"),
-		buildCheck("relay_vs_codeg", relSrc, cgSrc, "presence"),
-	)
+	if cgSrc.Status == string(SourceModeDisabled) {
+		// codeg 停用未接线：不参与对账，不降级不红（S7/S8）。
+		rc.Checks = append(rc.Checks,
+			buildCheck("registry_vs_relay", regSrc, relSrc, "presence_left"),
+		)
+	} else {
+		rc.Checks = append(rc.Checks,
+			buildCheck("registry_vs_codeg", regSrc, cgSrc, "numeric"),
+			buildCheck("registry_vs_relay", regSrc, relSrc, "presence_left"),
+			buildCheck("relay_vs_codeg", relSrc, cgSrc, "presence_right"),
+		)
+	}
 
 	mismatchN, degradedN := 0, 0
 	for _, c := range rc.Checks {
@@ -852,11 +885,19 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 			mismatchN++
 		}
 		if c.Status == "degraded" {
+			// numeric 双正差值是纯诊断，不进降级汇总/红字。
+			// degraded 的 numeric 只剩左>0右>0（右=0 已 mismatch、左=0 计数）。
+			if c.Kind == "numeric" && c.LeftN != nil && *c.LeftN > 0 {
+				continue
+			}
 			degradedN++
 		}
 	}
 	rc.Mismatch = mismatchN > 0
 	for _, s := range rc.Sources {
+		if s.Status == string(SourceModeDisabled) {
+			continue // 停用源预期无数据，不降级
+		}
 		if s.Status != DataSourceStatusOK || s.Stale {
 			rc.Degraded = true
 		}
@@ -867,7 +908,9 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 	rc.OK = !rc.Mismatch && !rc.Degraded
 	missing := []string{}
 	for _, s := range rc.Sources {
-		if s.Status == DataSourceStatusError {
+		if s.Status == string(SourceModeDisabled) {
+			continue
+		} else if s.Status == DataSourceStatusError {
 			missing = append(missing, s.Label+" Error")
 		} else if s.Status == DataSourceStatusStale || s.Stale {
 			missing = append(missing, s.Label+" 过期")

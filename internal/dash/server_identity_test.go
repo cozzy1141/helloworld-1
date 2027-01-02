@@ -89,46 +89,46 @@ func (f *serverFixture) refresh(t *testing.T) (Snapshot, map[string]Backend) {
 	return snap, cardsByName(snap)
 }
 
-// TestServerCardsDedupeSameURL 复现事故：kaggle 与 kaggle-balsercamps-2 都
-// 指向 19020、kaggle-probe 与 kaggle-balsercamps 都指向 19018，5 台真实
+// TestServerCardsDedupeSameURL 复现事故：modelscope 与 modelscope-balsercamps-2 都
+// 指向 19020、modelscope-probe 与 modelscope-balsercamps 都指向 19018，5 台真实
 // 执行端被画成 7 张卡。要求：同一 URL 一张卡，名字取执行端自报名，
 // 别名只展示、不单独出卡。
 func TestServerCardsDedupeSameURL(t *testing.T) {
 	f := newServerFixture(t)
-	main := newIdentityHealthServer(t, "kaggle", "kaggle", "rt-main", "kaggle-host")
-	probe := newIdentityHealthServer(t, "kaggle-probe", "kaggle", "rt-probe", "kaggle-probe-host")
+	main := newIdentityHealthServer(t, "modelscope", "modelscope", "rt-main", "modelscope-host")
+	probe := newIdentityHealthServer(t, "modelscope-probe", "modelscope", "rt-probe", "modelscope-probe-host")
 
-	writePolicy(t, f.polDir, "kaggle", `{"name":"kaggle","kind":"kaggle","provider":"kaggle","listen":{"backend":19020}}`)
-	writePolicy(t, f.polDir, "kaggle-balsercamps-2", `{"name":"kaggle-balsercamps-2","kind":"kaggle","provider":"kaggle","listen":{"backend":19020}}`)
-	writePolicy(t, f.polDir, "kaggle-probe", `{"name":"kaggle-probe","kind":"kaggle","provider":"kaggle","listen":{"backend":19018}}`)
-	writePolicy(t, f.polDir, "kaggle-balsercamps", `{"name":"kaggle-balsercamps","kind":"kaggle","provider":"kaggle","listen":{"backend":19018}}`)
-	f.addGroup(t, "18882", "kaggle", "kaggle-balsercamps-2", "kaggle-probe", "kaggle-balsercamps")
-	f.backends = fmt.Sprintf(`{"name":"kaggle","url":%q},`+
-		`{"name":"kaggle-balsercamps-2","url":%q},`+
-		`{"name":"kaggle-probe","url":%q},`+
-		`{"name":"kaggle-balsercamps","url":%q}`,
+	writePolicy(t, f.polDir, "modelscope", `{"name":"modelscope","kind":"modelscope","provider":"modelscope","listen":{"backend":19020}}`)
+	writePolicy(t, f.polDir, "modelscope-balsercamps-2", `{"name":"modelscope-balsercamps-2","kind":"modelscope","provider":"modelscope","listen":{"backend":19020}}`)
+	writePolicy(t, f.polDir, "modelscope-probe", `{"name":"modelscope-probe","kind":"modelscope","provider":"modelscope","listen":{"backend":19018}}`)
+	writePolicy(t, f.polDir, "modelscope-balsercamps", `{"name":"modelscope-balsercamps","kind":"modelscope","provider":"modelscope","listen":{"backend":19018}}`)
+	f.addGroup(t, "18882", "modelscope", "modelscope-balsercamps-2", "modelscope-probe", "modelscope-balsercamps")
+	f.backends = fmt.Sprintf(`{"name":"modelscope","url":%q},`+
+		`{"name":"modelscope-balsercamps-2","url":%q},`+
+		`{"name":"modelscope-probe","url":%q},`+
+		`{"name":"modelscope-balsercamps","url":%q}`,
 		main.URL, main.URL, probe.URL, probe.URL)
 
 	snap, by := f.refresh(t)
 	if len(snap.Backends) != 2 {
 		t.Fatalf("两个 URL 应只出 2 张卡，得到 %d：%+v", len(snap.Backends), snap.Backends)
 	}
-	card, ok := by["kaggle"]
+	card, ok := by["modelscope"]
 	if !ok {
-		t.Fatalf("主卡应取自报名 kaggle：%+v", by)
+		t.Fatalf("主卡应取自报名 modelscope：%+v", by)
 	}
-	if strings.Join(card.Aliases, ",") != "kaggle-balsercamps-2" {
+	if strings.Join(card.Aliases, ",") != "modelscope-balsercamps-2" {
 		t.Fatalf("别名应只剩同 URL 的另一个名字：%+v", card.Aliases)
 	}
-	if _, ok := by["kaggle-balsercamps-2"]; ok {
+	if _, ok := by["modelscope-balsercamps-2"]; ok {
 		t.Fatal("别名不应单独出卡（否则 5 台真实执行端会显示成 7 张）")
 	}
-	if card.RuntimeKind != "kaggle" || card.Host != "kaggle-host" || card.RuntimeID != "rt-main" {
+	if card.RuntimeKind != "modelscope" || card.Host != "modelscope-host" || card.RuntimeID != "rt-main" {
 		t.Fatalf("主卡身份/类型回填不对：%+v", card)
 	}
-	probeCard := by["kaggle-probe"]
-	if strings.Join(probeCard.Aliases, ",") != "kaggle-balsercamps" {
-		t.Fatalf("kaggle-probe 的别名不对：%+v", probeCard.Aliases)
+	probeCard := by["modelscope-probe"]
+	if strings.Join(probeCard.Aliases, ",") != "modelscope-balsercamps" {
+		t.Fatalf("modelscope-probe 的别名不对：%+v", probeCard.Aliases)
 	}
 	if probeCard.IdentityMismatch {
 		t.Fatal("自报名在组内时不算身份不匹配")
@@ -136,11 +136,11 @@ func TestServerCardsDedupeSameURL(t *testing.T) {
 }
 
 // TestServerCardIdentityMismatchNotOnline 复现幽灵在线：prized 的策略与端口
-// 都被删了，19021 被 kaggle-balsercamps-3 复用。若仍以 prioritized 旧名出卡，
+// 都被删了，19021 被 modelscope-balsercamps-3 复用。若仍以 prioritized 旧名出卡，
 // 绝不能显示在线。
 func TestServerCardIdentityMismatchNotOnline(t *testing.T) {
 	f := newServerFixture(t)
-	other := newIdentityHealthServer(t, "kaggle-balsercamps-3", "kaggle", "rt-3", "host-3")
+	other := newIdentityHealthServer(t, "modelscope-balsercamps-3", "modelscope", "rt-3", "host-3")
 
 	// 策略还在（名字 prized），但端口已被别人占用。
 	writePolicy(t, f.polDir, "prized", `{"name":"prized","kind":"resident","roots":["/work"]}`)
@@ -155,7 +155,7 @@ func TestServerCardIdentityMismatchNotOnline(t *testing.T) {
 	if !card.IdentityMismatch {
 		t.Fatalf("自报名 %q 与卡片名不一致应标身份不匹配：%+v", card.HealthName, card)
 	}
-	if card.HealthName != "kaggle-balsercamps-3" {
+	if card.HealthName != "modelscope-balsercamps-3" {
 		t.Fatalf("必须给出真实自报名：%+v", card.HealthName)
 	}
 	if card.Online || card.OK || card.ProbeOK {
@@ -164,7 +164,7 @@ func TestServerCardIdentityMismatchNotOnline(t *testing.T) {
 	if !card.Degraded {
 		t.Fatal("身份不匹配必须降级显示")
 	}
-	if !strings.Contains(card.StateText, "kaggle-balsercamps-3") {
+	if !strings.Contains(card.StateText, "modelscope-balsercamps-3") {
 		t.Fatalf("状态文案应写明真实名字：%q", card.StateText)
 	}
 	if card.State != "identity_mismatch" {
@@ -177,7 +177,7 @@ func TestServerCardIdentityMismatchNotOnline(t *testing.T) {
 func TestServerCardKindBackfill(t *testing.T) {
 	t.Run("health 上报优先", func(t *testing.T) {
 		f := newServerFixture(t)
-		srv := newIdentityHealthServer(t, "box", "kaggle", "rt-9", "host-9")
+		srv := newIdentityHealthServer(t, "box", "modelscope", "rt-9", "host-9")
 		// 策略没写 kind：完全靠执行端上报。
 		writePolicy(t, f.polDir, "box", `{"name":"box","listen":{"backend":19020}}`)
 		f.addGroup(t, "18882", "box")
@@ -185,7 +185,7 @@ func TestServerCardKindBackfill(t *testing.T) {
 
 		_, by := f.refresh(t)
 		card := by["box"]
-		if card.RuntimeKind != "kaggle" {
+		if card.RuntimeKind != "modelscope" {
 			t.Fatalf("kind 应取 health.runtime_kind：%+v", card.RuntimeKind)
 		}
 		if card.Host != "host-9" || card.RuntimeID != "rt-9" {
@@ -202,14 +202,14 @@ func TestServerCardKindBackfill(t *testing.T) {
 		f := newServerFixture(t)
 		// 老版本执行端：不报 runtime_kind / runtime_id。
 		srv := newHealthServer(t, 0.2, 0, 4)
-		writePolicy(t, f.polDir, "k3", `{"name":"k3","kind":"kaggle","provider":"kaggle","region":"jp","listen":{"backend":19021}}`)
+		writePolicy(t, f.polDir, "k3", `{"name":"k3","kind":"modelscope","provider":"modelscope","region":"jp","listen":{"backend":19021}}`)
 		f.addGroup(t, "18882", "k3")
 		f.backends = fmt.Sprintf(`{"name":"k3","url":%q}`, srv.URL)
 
 		_, by := f.refresh(t)
 		card := by["k3"]
-		if card.RuntimeKind != "kaggle" {
-			t.Fatalf("kind 应回填策略的 kaggle（而不是 unknown）：%+v", card.RuntimeKind)
+		if card.RuntimeKind != "modelscope" {
+			t.Fatalf("kind 应回填策略的 modelscope（而不是 unknown）：%+v", card.RuntimeKind)
 		}
 		if card.Region != "jp" {
 			t.Fatalf("region 应取策略：%+v", card.Region)
@@ -328,11 +328,11 @@ func TestRegistryPruneAudited(t *testing.T) {
 func TestRemovedExecutorNoGhostCard(t *testing.T) {
 	f := newServerFixture(t)
 	f.cfg.LegacyStateWriter = true
-	// 19021 已被 kaggle-balsercamps-3 复用。
-	other := newIdentityHealthServer(t, "kaggle-balsercamps-3", "kaggle", "rt-3", "host-3")
-	writePolicy(t, f.polDir, "kaggle-balsercamps-3", `{"name":"kaggle-balsercamps-3","kind":"kaggle","listen":{"backend":19021}}`)
-	f.addGroup(t, "18882", "kaggle-balsercamps-3")
-	f.backends = fmt.Sprintf(`{"name":"kaggle-balsercamps-3","url":%q}`, other.URL)
+	// 19021 已被 modelscope-balsercamps-3 复用。
+	other := newIdentityHealthServer(t, "modelscope-balsercamps-3", "modelscope", "rt-3", "host-3")
+	writePolicy(t, f.polDir, "modelscope-balsercamps-3", `{"name":"modelscope-balsercamps-3","kind":"modelscope","listen":{"backend":19021}}`)
+	f.addGroup(t, "18882", "modelscope-balsercamps-3")
+	f.backends = fmt.Sprintf(`{"name":"modelscope-balsercamps-3","url":%q}`, other.URL)
 	writeFile(t, f.cfg.ExecutorsPath, `{"version":1,"executors":{
 		"prized":{"kind":"resident","backend_url":"`+other.URL+`","policy_path":"`+
 		filepath.Join(f.polDir, "prized.json")+`"}}}`)
@@ -341,7 +341,7 @@ func TestRemovedExecutorNoGhostCard(t *testing.T) {
 	if _, ok := by["prized"]; ok {
 		t.Fatalf("prized 已下架，不应再出卡（这正是幽灵卡的形状）：%+v", by["prized"])
 	}
-	if card, ok := by["kaggle-balsercamps-3"]; !ok || !card.OK || card.IdentityMismatch {
+	if card, ok := by["modelscope-balsercamps-3"]; !ok || !card.OK || card.IdentityMismatch {
 		t.Fatalf("复用该端口的真实执行端应正常在线：%+v", by)
 	}
 	if snap.Registry == nil || len(snap.Registry.Pruned) != 1 || snap.Registry.Pruned[0].Name != "prized" {

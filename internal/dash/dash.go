@@ -188,9 +188,9 @@ type Backend struct {
 
 	// —— 运行时身份（DASH-IDENTITY）——
 	// RuntimeKind 是展示用的运行时类型：执行端上报的 runtime_kind 优先，
-	// 其次策略/backends.json 的配置 kind（kaggle/colab/modelscope/resident）。
+	// 其次策略/backends.json 的配置 kind（colab/modelscope/resident）。
 	// 它和 Kind 不是一回事：Kind 是卡片类别（server/colab/空），决定前端
-	// 渲染方式；RuntimeKind 只决定徽标文案——server 卡也要显示 "kaggle"。
+	// 渲染方式；RuntimeKind 只决定徽标文案。
 	RuntimeKind string `json:"runtime_kind,omitempty"`
 	// RuntimeID/Host 是执行端 /v1/health 自报的实例 id 与主机名。
 	RuntimeID string `json:"runtime_id,omitempty"`
@@ -416,6 +416,9 @@ type Config struct {
 	LaneQueuePath string
 	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// DeployStateFile 是 deploy-agent state.json 路径（概览部署徽标）；
+	// 空则读 BRIDGE_DEPLOY_STATE_FILE，再空用 deploy-agent 默认路径。
+	DeployStateFile string
 	// DashDBReadEnable is the approved dash DB-read cutover flag (CLI flag
 	// default false; env BRIDGE_DASH_DB_READ_ENABLE; rollback wins via
 	// BRIDGE_DASH_DB_READ_DISABLED). Applied additionally requires the
@@ -451,7 +454,6 @@ type Config struct {
 	LeasesPath      string
 	// Colab 生命周期文件。空表示用 bridge 的标准路径（BRIDGE_COLAB_* 可覆盖）。
 	ColabLeasePath        string
-	KaggleLeasePath       string
 	ModelScopeCNLeasePath string
 	ModelScopeAILeasePath string
 	LeaseParamsPath       string
@@ -539,6 +541,12 @@ type Config struct {
 	// DashPassword 是 dash 登录密码（env BRIDGE_DASH_PASSWORD 注入）。
 	// 空=保持现状不设门；设置后全部页面/API 需登录，仅 /healthz 豁免。
 	DashPassword string
+	// EvidenceRecorder/EvidenceLister inject the evidence-events write/read
+	// path (tests); nil uses BridgeDBSocket stateowner endpoint, else the
+	// shared bridgedb writer at EvidenceDBPath. See evidence.go.
+	EvidenceRecorder func(ctx context.Context, ev bridgedb.EvidenceEvent) (bool, error)
+	EvidenceLister   func(ctx context.Context, limit int) ([]bridgedb.EvidenceEvent, error)
+	EvidenceDBPath   string
 	// CredsStorePath 是旧版直连密钥库目录（含 keys.json）。仅在未配置
 	// CredsBrokerSocket 的逃生期保留；与 CredsKeyFile 同时给出才启用。
 	CredsStorePath string
@@ -657,6 +665,10 @@ type Collector struct {
 	telemetryDBOnce sync.Once
 	telemetryDB     *bridgedb.Store
 
+	// evidenceDB 是证据行共享写句柄（惰性打开；见 evidence.go）。
+	evidenceDBOnce sync.Once
+	evidenceDB     *bridgedb.Store
+
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate
 	// probeAudit 是逐目标探活对账账本（probe_audit.go）。
@@ -755,6 +767,7 @@ func New(rt *router.Router, cfg Config) *Collector {
 		}
 		c.ring[name] = h
 	})
+	c.recordStartupEvidence()
 	return c
 }
 
@@ -903,7 +916,6 @@ func (c *Collector) Snapshot() Snapshot {
 		Registry:                  c.snap.SessionRegistry,
 		Providers:                 c.snap.Providers,
 		CheckColabProviderSource:  c.cfg.PoolModes == nil || c.cfg.PoolModes.active(OverviewPoolColab),
-		CheckKaggleProviderSource: c.cfg.PoolModes == nil || c.cfg.PoolModes.active(OverviewPoolKaggle),
 		PoolModes:                 c.cfg.PoolModes,
 		DataSources:               c.snap.DataSources,
 		Reconcile:                 c.snap.SessionReconcile,
@@ -911,6 +923,7 @@ func (c *Collector) Snapshot() Snapshot {
 		Supply:                    supplySnap,
 		SupplyErr:                 supplyErr,
 	})
+	out.Overview.DeployBadge = deployBadgeForConfig(c.cfg.DeployStateFile)
 	// Shadow DB read compare: computed from the same overview snapshot. It is
 	// observe-only unless the explicit cutover switch and the continuous
 	// ledger-evidence gate pass, and only then does a persisted marker allow
@@ -1020,7 +1033,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	byName := make(map[string]router.Row, len(rows))
 	// legacyProbed 只收“本轮真的打过 /v1/health”的旧后端名：动态卡片
 	// （server/租约）指向同一 URL 时复用它，避免同一轮对同一后端探两次
-	//（问题清单 #48：kaggle 每后端约 23 次/分 = 两处探活叠加）。
+	//（问题清单 #48：leased 每后端约 23 次/分 = 两处探活叠加）。
 	legacyProbed := make(map[string]client.Health, len(rows))
 	for _, r := range rows {
 		byName[r.Backend.Name] = r
@@ -1208,6 +1221,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		// when explicitly enabled; never fall back to hidden legacy cards.
 		out.Backends = append([]Backend{}, dbSources.backends...)
 	}
+	out.Backends = filterRemovedProviderCards(out.Backends)
 	out.Providers = providerStatuses
 	if schedState != nil {
 		schedState.ColabPool = summarizeColabPool(colabCards)
@@ -1365,7 +1379,17 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		liveReg.AgeS = dataSourceAge(out.TS, liveReg.UpdatedAt)
 	}
 	out.SessionRegistry = liveReg
-	out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, out.TS)
+	if c.cfg.PoolModes != nil && c.cfg.PoolModes.Mode("codeg_connections") != SourceModeActive {
+		// codeg 未接线停用（默认）：不采集、不报 No Data，灰字停用。
+		// 恢复 = mode 改 active + 注入 token/宿主地址重部署。
+		out.CodegConnections = &CodegConnections{
+			Status: string(SourceModeDisabled),
+			Scope:  codegConnectionScope,
+			Detail: "停用·未接线（mode=disabled；恢复需接线后改 active）",
+		}
+	} else {
+		out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, out.TS)
+	}
 	out.SessionReconcile = buildSessionReconciliation(eventReg, registryReadError, relayState, out.CodegConnections, out.TS)
 
 	// trace 级任务历史：bridge exec / acp-remote 每 10s 内写入 start/end。
@@ -1626,6 +1650,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleLoginFlow(w, r)
 		case strings.Contains(p, "/api/actions/"):
 			c.handleActions(w, r)
+		case strings.HasSuffix(p, "/api/evidence-events"):
+			c.handleEvidenceEvents(w, r)
 		case strings.HasSuffix(p, "/api/creds/events"):
 			c.handleCredsEvents(w, r)
 		case strings.HasSuffix(p, "/api/creds/audit"):
@@ -1837,8 +1863,12 @@ func (c *Collector) requireAdmin(w http.ResponseWriter, r *http.Request, action,
 	return true
 }
 
-// audit 记一条审计。
+// audit 记一条审计。Actions 审计点同点双写证据行（evidence-events-table），
+// 证据写不依赖 AdminStore 是否配置。
 func (c *Collector) audit(r *http.Request, action, target string, ok bool, reason string) {
+	if strings.HasPrefix(action, "actions.") {
+		c.recordActionsEvidence(action, target, ok, reason)
+	}
 	if c.cfg.AdminStore == nil {
 		return
 	}

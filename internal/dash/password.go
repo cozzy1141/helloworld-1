@@ -179,11 +179,15 @@ func (c *Collector) handleDashLogin(w http.ResponseWriter, r *http.Request, pass
 	want := sha256.Sum256([]byte(password))
 	if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
 		limiter.fail(ip, now)
+		c.recordEvidence("dash-login-fail:"+strconv.FormatInt(now.UnixMilli(), 10),
+			"dash_login_fail", "fail remote="+ip, nil)
 		serveDashLoginPage(w, "密码不正确")
 		return
 	}
 	limiter.ok(ip)
 	log.Printf("dash_login_ok")
+	c.recordEvidence("dash-login:"+strconv.FormatInt(now.UnixMilli(), 10),
+		"dash_login_ok", "ok remote="+ip, nil)
 	http.SetCookie(w, &http.Cookie{
 		Name:     dashSessionCookie,
 		Value:    dashSessionToken(password, now.Add(dashSessionTTL)),

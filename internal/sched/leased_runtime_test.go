@@ -168,29 +168,31 @@ func TestLeasedPoolTieBreak(t *testing.T) {
 	}
 }
 
-// sched 段按 kind 隔离：kaggle 的临期门限只管 kaggle，不影响 colab。
+// sched 段按 kind 隔离：modelscope 的临期门限只管 modelscope，不影响 colab。
 func TestSchedSectionsGatePerKind(t *testing.T) {
 	p := testPolicy()
-	p.Kaggle.MinRemainingS = 3600
+	p.ModelScope.MinRemainingS = 3600
 	m, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
 
-	k := kaggleCand("kaggle-a", 0, 30*time.Minute)
-	if adm := m.ColabAdmission(k, time.Now()); adm.Admitted || !strings.Contains(adm.Reason, "kaggle lease expiring") {
-		t.Fatalf("kaggle 段门限应拒绝临期: %+v", adm)
+	k := kaggleCand("ms-a", 0, 30*time.Minute)
+	k.Kind = LeaseKindModelScope
+	k.RuntimeKind = LeaseKindModelScope
+	if adm := m.ColabAdmission(k, time.Now()); adm.Admitted || !strings.Contains(adm.Reason, "modelscope lease expiring") {
+		t.Fatalf("modelscope 段门限应拒绝临期: %+v", adm)
 	}
 	col := colabCandidate("colab", 30*time.Minute)
 	if adm := m.ColabAdmission(col, time.Now()); !adm.Admitted {
-		t.Fatalf("colab 段不应被 kaggle 门限影响: %+v", adm)
+		t.Fatalf("colab 段不应被 modelscope 门限影响: %+v", adm)
 	}
 
-	// 关掉 kaggle 段只停 kaggle。
-	p.Kaggle.Enabled = boolPtr(false)
+	// 关掉 modelscope 段只停 modelscope。
+	p.ModelScope.Enabled = boolPtr(false)
 	m2, _ := newTestManager(t, p, testUsage(800, 400, 0, 0))
-	if adm := m2.ColabAdmission(k, time.Now()); adm.Admitted || !strings.Contains(adm.Reason, "kaggle disabled") {
-		t.Fatalf("kaggle disabled 应拒绝: %+v", adm)
+	if adm := m2.ColabAdmission(k, time.Now()); adm.Admitted || !strings.Contains(adm.Reason, "modelscope disabled") {
+		t.Fatalf("modelscope disabled 应拒绝: %+v", adm)
 	}
 	if adm := m2.ColabAdmission(col, time.Now()); !adm.Admitted {
-		t.Fatalf("colab 不受 kaggle disabled 影响: %+v", adm)
+		t.Fatalf("colab 不受 modelscope disabled 影响: %+v", adm)
 	}
 }
 

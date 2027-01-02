@@ -516,17 +516,19 @@ func dashDBReadResidualAllowlist() map[string]bool {
 	return out
 }
 
-// Evidence pool caliber (2026-12-29): Kaggle is removed and never counts;
-// Colab ensure is off (cold standby) so its UNKNOWN stays visible but does
-// not block applied; a Colab diff still blocks. Local stays strict.
+// Evidence pool caliber: Colab ensure is off (cold standby) so its
+// UNKNOWN stays visible but does not block applied; a Colab diff still
+// blocks. Local stays strict. Historical removed-pool residuals are
+// tolerated (migration compat, never counts).
 var dbReadEvidencePools = []string{OverviewPoolColab, OverviewPoolLocal}
 
 // evidenceResidualTolerated is the single pool-caliber predicate shared by
 // frame and ledger judging.
 func evidenceResidualTolerated(r DBReadShadowResidual) bool {
-	switch r.Pool {
-	case OverviewPoolKaggle:
+	if isRemovedProviderKey(r.Pool) {
 		return true
+	}
+	switch r.Pool {
 	case OverviewPoolColab:
 		return r.Status == DBReadShadowStatusUnknown
 	}

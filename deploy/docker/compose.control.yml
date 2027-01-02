@@ -78,8 +78,8 @@ x-control-image: &control-image
   logging: *default-logging
 
 # slim 镜像（2027-01-02 image-slim P2）：除 a2a-server 外 12 个 service 用
-# control-slim（无 acp-bun/Node，压缩约小 80%）；a2a-server 唯一吃
-# acp-bun，留在上面的 full anchor。agent create 的一次性 reconcile 容器
+# control-slim（无 Node，压缩约小 80%）；a2a-server 默认 pi-acp 需 node，
+# 留在上面的 full anchor。agent create 的一次性 reconcile 容器
 # 同样必须用 full（要 node/npm，见 deploy/cron/bridge-agent-reconcile.cron）。
 x-control-slim-image: &control-slim-image
   image: "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}"
@@ -138,50 +138,31 @@ services:
       retries: 3
       start_period: 5s
 
-  # A2A v1.0 服务端：控制面 runtime（backend=claude, runtime=control-1）。
-  # 每个 (backend, runtime) 一个端点，这里先起 control-1 一个。
-  #
-  # a2a-server 现在强制要求两样东西（缺任一个进程直接退出，Docker 会崩溃循环）：
-  #   1. bearer 凭据：-bearer-token-file 指 state volume 里的 0600 文件，token 值
-  #      不进 argv/ps、不进本文件；文件缺失时 entrypoint 直接给出生成命令。
-  #   2. 真实 ACP adapter：-acp-command 指向镜像内 /opt/bridge/acp-bun/claude-agent-acp
-  #      （Dockerfile control 阶段从 executor 阶段复制同一份 claude-agent-acp 发布包，
-  #      sha256 在构建时已校验）。二进制是 bun 编译、glibc 动态链接（interpreter
-  #      /lib64/ld-linux-x86-64.so.2），Alpine/musl 镜像自身跑不起来，所以像 mcp-relay
-  #      跑 glibc 版 codeg-mcp 那样挂宿主 /lib64 与 /lib/x86_64-linux-gnu。
-  #      -acp-env-file 放 adapter 凭据（ANTHROPIC_*），由宿主 0600 文件提供；
-  #      缺失时 entrypoint 建空文件并告警，service 仍能 healthy（turn 会失败）。
-  #   签名 key 走 state volume 里的 0600 文件（-file-store-signing-key-file）：key
-  #   值不进 argv/ps，也不写进本文件；不可读时退回临时随机 key（重启失效）。
-  # 端口 18993：与其它 service 的 8765/8767/18990/18995 等不冲突。
+  # A2A v1.0 服务端：控制面 runtime（backend=pi, runtime=control-1）。
+  # 默认 pi-acp（base 层烘入，node shebang）；claude 改 executor.yaml
+  # manifest 可选装卷。bearer token 文件缺失时 entrypoint 给生成命令；
+  # acp.env 放 adapter 凭据（pi provider），宿主 0600，缺失建空文件告警。
   a2a-server:
     <<: *control-image
     container_name: bridge-a2a-server
     environment:
-      # read_only rootfs：claude/adapter 要写 HOME 下的配置，指到 state volume 的
-      # 可写子目录（entrypoint 负责 mkdir -p；用户级 HOME 只有本 service 用）。
       HOME: /home/bridge/.local/state/bridge/a2a/home
-      # 用发布包里自带的 claude CLI（与 -acp-command 同一份，版本固定）。
-      CLAUDE_CODE_EXECUTABLE: /opt/bridge/acp-bun/claude
+      BRIDGE_AGENT_HOME: /home/bridge/.local/state/bridge/agents
     volumes:
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
-      # glibc 运行时（bun 编译的 claude-agent-acp / claude）：与 mcp-relay 同一做法。
-      - /lib64:/lib64:ro
-      - /lib/x86_64-linux-gnu:/lib/x86_64-linux-gnu:ro
-      - /etc/ld.so.cache:/etc/ld.so.cache:ro
     tmpfs:
       - /tmp
     mem_limit: "${BRIDGE_A2A_MEM_LIMIT:-0}"
     stop_grace_period: 15s
     entrypoint: ["/usr/local/bin/entrypoint-a2a-server.sh"]
     command: >
-      -addr 127.0.0.1:18993 -backend claude -runtime-kind control -runtime-id control-1
+      -addr 127.0.0.1:18993 -backend pi -runtime-kind control -runtime-id control-1
       -cwd /home/bridge/.local/state/bridge/a2a/work
       -task-store-dir /home/bridge/.local/state/bridge/a2a/taskstore
       -file-store-dir /home/bridge/.local/state/bridge/a2a/filestore
       -bearer-token-file /home/bridge/.local/state/bridge/a2a/bearer-token
-      -acp-command /opt/bridge/acp-bun/claude-agent-acp
+      -acp-command /opt/bridge/pi-acp-pkg/dist/index.js
       -acp-env-file /home/bridge/.local/state/bridge/a2a/acp.env
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18993/healthz"]
@@ -220,8 +201,8 @@ services:
       # 只改容器内路径，须仍指向挂载点，否则计数回 No Data；设成不存在路径
       # 可临时停扫。
       CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
-      # 数据源运行模式单一配置：kaggle 已移除、colab 冷备(脚本运行)、device 停用。
-      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}"
+      # 数据源运行模式单一配置：colab 冷备(脚本运行)、device/codeg 停用、modelscope 未启用。
+      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-colab:cold_standby,device:disabled,codeg_connections:disabled,modelscope-cn:disabled,modelscope-ai:disabled}"
       # Dash DB-read cutover is default OFF (ENABLE=1 is a deployment claim).
       # Applied additionally requires continuous shadow-ledger evidence
       # (>=30 frames / >=30min), so the ledger path must be wired even while
@@ -280,8 +261,8 @@ services:
       BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
       # 与 dash 同一份快照采集（含转录会话计数），接线须与 dash 一致。
       CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
-      # 数据源运行模式单一配置：kaggle 已移除、colab 冷备(脚本运行)、device 停用。
-      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}"
+      # 数据源运行模式单一配置：colab 冷备(脚本运行)、device/codeg 停用、modelscope 未启用。
+      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-colab:cold_standby,device:disabled,codeg_connections:disabled,modelscope-cn:disabled,modelscope-ai:disabled}"
       # Single-writer marker (RCA 2026-12-28): dash-tasks runs the same
       # `bridge dash` binary on the shared state volume. Without these it
       # resolved default_off + the shared marker path and overwrote the

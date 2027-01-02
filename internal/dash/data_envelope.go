@@ -1,12 +1,14 @@
 package dash
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"strings"
 
+	"github.com/stickland1101/bridge/internal/bridgedb"
 	"github.com/stickland1101/bridge/internal/lanequeue"
 )
 
@@ -28,6 +30,9 @@ const (
 	// DataSourceStatusStale 表示已观测到数据源，但其 updated_at 超过新鲜窗口：
 	// 数值是最后已知值，不得当作当前可信值，前端显示 Stale 而不是可信数字。
 	DataSourceStatusStale = "stale"
+	// DataSourceStatusDegraded: observed and serving via fallback
+	// (provider_fallback badge: neutral/yellow, not an error).
+	DataSourceStatusDegraded = "degraded"
 )
 
 // DataSourceEnvelope 是单个数据源的聚合信封。
@@ -216,10 +221,11 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 	}
 
 	// 2. provider-status discovery 聚合源。
-	// 期望池固定为 colab（kaggle 已移除）（与概览 providerSourceChecked 同口径）：
-	// 任一期望池缺失时聚合信封必须降级为 no_data，并为缺失池输出显式
-	// provider_status.<pool> 条目；池过期时聚合与条目显式 stale；不能因为
-	// 另一个池新鲜就报 ok。年龄取最旧期望池，未知时间戳不伪造 now。
+	// 期望池为 colab（与概览 providerSourceChecked 同口径）：
+	// 期望池缺失时聚合信封必须降级为 no_data，并输出显式
+	// provider_status.<pool> 条目；池过期时聚合与条目显式 stale。
+	// 年龄取最旧期望池，未知时间戳不伪造 now。已移除源的旧
+	// provider 文件不产生信封（normalize 同口径过滤）。
 	{
 		requiredPools := []string{}
 		for _, pool := range []string{OverviewPoolColab} {
@@ -300,7 +306,7 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		aggEnv := newDataSourceEnvelope(
 			"provider_status", "provider 状态发现",
-			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab 齐全且新鲜才算 ok，任一缺失=No Data、过期=Stale，不按 0",
+			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab 齐全且新鲜才算 ok，缺失=No Data、过期=Stale，不按 0",
 			true, observed, updated, now, nil, detail,
 		)
 		switch {
@@ -312,14 +318,14 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(aggEnv)
 		canonicalEmitted := make(map[string]bool, len(requiredPools))
 		for _, st := range providers {
+			if isRemovedProviderKey(st.Provider) {
+				continue
+			}
 			updated := st.UpdatedAt
 			if updated <= 0 {
 				updated = fileUpdatedAt(st.Path)
 			}
 			key := strings.ToLower(st.Provider)
-			if key == OverviewPoolKaggle {
-				continue // 已移除 provider 不出信封
-			}
 			if key == OverviewPoolColab {
 				canonicalEmitted[key] = true
 			}
@@ -339,8 +345,9 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			}
 			appendEnv(env)
 		}
-		// 期望池固定输出规范条目：即使池是通过其它 provider 文件的 backend
-		// 归属命中（聚合 ok），也不能没有 provider_status.colab。缺失池维持 no_data。
+		// 期望池固定输出规范条目：即使池是通过其它 provider 文件的
+		// backend 归属命中（聚合 ok），也要有 provider_status.colab。
+		// 缺失池维持 no_data。
 		for _, pool := range requiredPools {
 			if canonicalEmitted[pool] {
 				continue
@@ -549,7 +556,7 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		appendEnv(newDataSourceEnvelope(
 			"sched_adapters", "调度进程/adapter 扫描", scope,
-			true, adaptersObserved, now, now, adaptersErrObj, adaptersDetail,
+			expected, adaptersObserved, now, now, adaptersErrObj, adaptersDetail,
 		))
 	}
 
@@ -669,7 +676,8 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 				appendEnv(newDataSourceEnvelope(
 					"three_pool."+src.Key, label,
 					"three_pool SupplySource（租约/状态文件只读观测）",
-					true, obs, upd, now, srcErr,
+					c.cfg.PoolModes == nil || c.cfg.PoolModes.active("three_pool."+src.Key),
+					obs, upd, now, srcErr,
 					fmt.Sprintf("state=%s total=%d serviceable=%d path=%s",
 						src.State, src.Total, src.Serviceable, src.Path),
 				))
@@ -749,7 +757,51 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		appendEnv(newDataSourceEnvelope("lane_queue", "Lane 队列", "lanequeue SQLite 兼容视图", out.LaneQueueOn, observed, updated, now, err, detail))
 	}
 
+	// 11. provider fallback 徽标: channelhealth Decide 持久事件只读呈现。
+	// 未注入=no_data 中性空态(禁 Error 红字); fallback=degraded 带生效名;
+	// 全挂=error 红; 过期=stale UNKNOWN 不报旧 effective 为当前值。
+	appendEnv(providerFallbackEnvelope(c.cfg.BridgeDBPath, now))
+
 	return normalizeDataSourceModes(envs, c.cfg.PoolModes)
+}
+
+// providerFallbackEnvelope renders the model-provider fallback badge from the
+// persisted Decide event (bridgedb.ReadProviderFallbackLatest, 5m freshness).
+func providerFallbackEnvelope(dbPath string, now int64) DataSourceEnvelope {
+	const scope = "bridge.db channel_probe_ticks provider_fallback 持久事件（Decide normal）"
+	st, err := bridgedb.ReadProviderFallbackLatest(context.Background(), dbPath,
+		now*1000, bridgedb.DefaultChannelProbeMaxAgeMS)
+	if err != nil {
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, false, 0, now, err, "provider fallback 持久面读取失败")
+	}
+	updated := st.GeneratedAtMS / 1000
+	switch st.Status {
+	case bridgedb.ProviderFallbackStatusOK:
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now, nil,
+			fmt.Sprintf("生效 provider=%s（主 provider）", st.Effective))
+	case bridgedb.ProviderFallbackStatusDegraded:
+		env := newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now, nil,
+			fmt.Sprintf("fallback 生效 provider=%s（主 %s 不可用）", st.Effective, st.Primary))
+		env.Status = DataSourceStatusDegraded
+		return env
+	case bridgedb.ProviderFallbackStatusAllDown:
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now,
+			fmt.Errorf("provider 全挂（主 %s，provider_all_down=1）", st.Primary),
+			"provider 全挂，等待恢复或换绑定")
+	case bridgedb.ProviderFallbackStatusStale:
+		env := newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, true, updated, now, nil,
+			"provider 探针过期 UNKNOWN（新鲜窗 5m），不报旧 effective")
+		env.Status = DataSourceStatusStale
+		return env
+	default: // no_data: 预期无数据，中性空态
+		return newDataSourceEnvelope("provider_fallback", "生效 provider", scope,
+			true, false, 0, now, nil, "provider 探针未注入")
+	}
 }
 
 func laneQueueLen(v *lanequeue.View) int {

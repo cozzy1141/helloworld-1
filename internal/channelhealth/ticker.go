@@ -1,9 +1,11 @@
 package channelhealth
 
 // Probe ticker: one ProbeAll pass persisted as one channel_probe_ticks row
-// plus per-channel channel_probe_results rows. Persistence is shadow-only:
-// it records breaker observations and never dispatches work, rewrites the
-// STABLE_MODEL binding or changes the lane queue.
+// plus per-channel channel_probe_results rows. After each pass the ticker is
+// the production caller of Decide(normal): the decision is persisted as a
+// provider-fallback event in the tick summary for dash/keeper. It never
+// dispatches work itself, rewrites the STABLE_MODEL binding or changes the
+// lane queue.
 
 import (
 	"context"
@@ -40,6 +42,20 @@ func RunProbeTick(ctx context.Context, cfg *Config, statePath string, store *bri
 	rep, probeErr := ProbeAll(cfg, statePath, opts.Probe)
 	finished := opts.Probe.now()
 
+	// Production Decide caller: persist effective provider / all-down /
+	// recovered as a durable event on this tick (dash badge + keeper read it).
+	var pfState *bridgedb.ProviderFallbackState
+	if cfg != nil {
+		st, _ := LoadState(statePath)
+		dec := Decide(cfg, st, TaskNormal, finished, opts.Probe.lookup())
+		var prev *bridgedb.ProviderFallbackState
+		if p, found, err := store.LatestProviderFallback(ctx); err == nil && found {
+			prev = &p
+		}
+		pf := ProviderFallbackFromDecision(dec, prev)
+		pfState = &pf
+	}
+
 	tickID := strings.TrimSpace(opts.TickID)
 	if tickID == "" {
 		tickID = fmt.Sprintf("probe-%d", started.UTC().UnixNano())
@@ -51,7 +67,7 @@ func RunProbeTick(ctx context.Context, cfg *Config, statePath string, store *bri
 		IntervalMS:   opts.Interval.Milliseconds(),
 		Mode:         "shadow",
 		StatePath:    statePath,
-		SummaryJSON:  bridgedb.MarshalChannelProbeSummaryJSON(rep.Warnings, rep.Errors),
+		SummaryJSON:  bridgedb.MarshalChannelProbeSummaryJSONWithFallback(rep.Warnings, rep.Errors, pfState),
 		Results:      make([]bridgedb.ChannelProbeResult, 0, len(rep.Results)),
 	}
 	for _, r := range rep.Results {

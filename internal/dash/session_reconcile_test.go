@@ -98,7 +98,7 @@ func TestScanTranscriptSessionsRulesDedupeAndPools(t *testing.T) {
 
 	poolByID := map[string]string{
 		colabID:  OverviewPoolColab,
-		kaggleID: OverviewPoolKaggle,
+		kaggleID: "kaggle",
 	}
 	tr := scanTranscriptSessions(root, now, time.Hour, poolByID)
 	if !tr.Known || tr.Status != DataSourceStatusOK {
@@ -107,7 +107,7 @@ func TestScanTranscriptSessionsRulesDedupeAndPools(t *testing.T) {
 	if tr.Live != 3 {
 		t.Fatalf("live 应=3（colab/kaggle/local 各 1），got %d: %+v", tr.Live, tr)
 	}
-	if tr.LiveByPool[OverviewPoolColab] != 1 || tr.LiveByPool[OverviewPoolKaggle] != 1 ||
+	if tr.LiveByPool[OverviewPoolColab] != 1 || tr.LiveByPool["kaggle"] != 1 ||
 		tr.LiveByPool[OverviewPoolLocal] != 1 {
 		t.Fatalf("按池拆分不对: %+v", tr.LiveByPool)
 	}
@@ -151,7 +151,7 @@ func TestMergeTranscriptsWithRegistryDedupesAndKeepsStaleExcluded(t *testing.T) 
 	}
 	tr := &SessionTranscripts{
 		Known: true, Status: DataSourceStatusOK, Live: 2, LiveByPool: map[string]int64{
-			OverviewPoolColab: 0, OverviewPoolKaggle: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+			OverviewPoolColab: 0, "kaggle": 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
 		},
 		LiveIDs: []string{colabID, localExtra},
 		poolIDs: map[string]string{
@@ -168,7 +168,7 @@ func TestMergeTranscriptsWithRegistryDedupesAndKeepsStaleExcluded(t *testing.T) 
 		t.Fatalf("去重账本不对: %+v", merged)
 	}
 	if merged.LiveByPool[OverviewPoolColab] != 1 || merged.LiveByPool[OverviewPoolLocal] != 1 ||
-		merged.LiveByPool[OverviewPoolKaggle] != 0 {
+		merged.LiveByPool["kaggle"] != 0 {
 		t.Fatalf("合并后按池拆分不对（stale kaggle 不得计入）: %+v", merged.LiveByPool)
 	}
 	if merged.Stale != 1 {
@@ -214,7 +214,7 @@ func TestSessionReconciliationThreeSources(t *testing.T) {
 	ptr := func(v int64) *int64 { return &v }
 	reg := &SessionRegistry{
 		Known: true, Live: 2, EventLive: 2, LiveByPool: map[string]int64{
-			OverviewPoolColab: 1, OverviewPoolKaggle: 1, OverviewPoolLocal: 0, OverviewPoolDevice: 0,
+			OverviewPoolColab: 1, "kaggle": 1, OverviewPoolLocal: 0, OverviewPoolDevice: 0,
 		},
 		UpdatedAt: now.Unix() - 2, AgeS: ptr(2),
 	}
@@ -296,7 +296,7 @@ func TestCloneSessionReconciliationKeepsByPool(t *testing.T) {
 			{
 				Key: "session_registry", Status: DataSourceStatusOK, Count: &count,
 				ByPool: map[string]int64{
-					OverviewPoolColab: 1, OverviewPoolKaggle: 1,
+					OverviewPoolColab: 1, "kaggle": 1,
 					OverviewPoolLocal: 1, OverviewPoolDevice: 0,
 				},
 			},
@@ -308,7 +308,7 @@ func TestCloneSessionReconciliationKeepsByPool(t *testing.T) {
 		t.Fatalf("克隆结果不完整: %+v", out)
 	}
 	got := out.Sources[0].ByPool
-	if got[OverviewPoolColab] != 1 || got[OverviewPoolKaggle] != 1 ||
+	if got[OverviewPoolColab] != 1 || got["kaggle"] != 1 ||
 		got[OverviewPoolLocal] != 1 || got[OverviewPoolDevice] != 0 || len(got) != 4 {
 		t.Fatalf("深拷贝后 by_pool 丢失或错位: %+v", got)
 	}
@@ -350,7 +350,7 @@ func TestSessionReconcileMultiPoolFixtureByPoolSurvivesCloneAndAPI(t *testing.T)
 	}
 	pools := map[string]string{
 		"colab-a":  OverviewPoolColab,
-		"kaggle-a": OverviewPoolKaggle,
+		"kaggle-a": OverviewPoolDevice,
 		"local-a":  OverviewPoolLocal,
 	}
 	reg := buildSessionRegistry(events, now, nil, pools)
@@ -378,8 +378,8 @@ func TestSessionReconcileMultiPoolFixtureByPoolSurvivesCloneAndAPI(t *testing.T)
 		t.Fatalf("多池 registry 源计数应为 4: %+v", regSrc)
 	}
 	wantPools := map[string]int64{
-		OverviewPoolColab: 2, OverviewPoolKaggle: 1,
-		OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+		OverviewPoolColab: 2,
+		OverviewPoolLocal: 1, OverviewPoolDevice: 1,
 	}
 	for pool, want := range wantPools {
 		if got, ok := regSrc.ByPool[pool]; !ok || got != want {
@@ -400,7 +400,7 @@ func TestSessionReconcileMultiPoolFixtureByPoolSurvivesCloneAndAPI(t *testing.T)
 	if relaySrc.Status != DataSourceStatusOK || relaySrc.Count == nil || *relaySrc.Count != 4 {
 		t.Fatalf("多池 relay 源计数应为 4: %+v", relaySrc)
 	}
-	if relaySrc.ByPool[OverviewPoolColab] != 2 || relaySrc.ByPool[OverviewPoolKaggle] != 1 || relaySrc.ByPool[OverviewPoolLocal] != 1 {
+	if relaySrc.ByPool[OverviewPoolColab] != 2 || relaySrc.ByPool[removedProviderKey] != 0 || relaySrc.ByPool[OverviewPoolLocal] != 1 {
 		t.Fatalf("多池 relay 源 by_pool 丢失: %+v", relaySrc.ByPool)
 	}
 	raw, err := json.Marshal(cloned)
@@ -417,7 +417,7 @@ func TestSessionReconcileMultiPoolFixtureByPoolSurvivesCloneAndAPI(t *testing.T)
 	}
 	first, _ := srcs[0].(map[string]any)
 	bp, _ := first["by_pool"].(map[string]any)
-	if bp[OverviewPoolColab] != float64(2) || bp[OverviewPoolKaggle] != float64(1) || bp[OverviewPoolLocal] != float64(1) {
+	if bp[OverviewPoolColab] != float64(2) || bp[removedProviderKey] != nil || bp[OverviewPoolLocal] != float64(1) {
 		t.Fatalf("JSON 序列化后 by_pool 丢失: %s", raw)
 	}
 	missing := cloneSessionReconciliation(buildSessionReconciliation(nil, "", nil, nil, nowUnix))
@@ -505,7 +505,7 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 		t.Fatalf("事件+转录去重并集应为 3（事件 2 + 新增 1，重叠 2）: %+v", snap.SessionRegistry)
 	}
 	if snap.SessionRegistry.LiveByPool[OverviewPoolColab] != 1 ||
-		snap.SessionRegistry.LiveByPool[OverviewPoolKaggle] != 1 ||
+		snap.SessionRegistry.LiveByPool[OverviewPoolDevice] != 1 ||
 		snap.SessionRegistry.LiveByPool[OverviewPoolLocal] != 1 {
 		t.Fatalf("按池拆分 colab/kaggle/local 应各 1（stale 被转录复活属于错误）: %+v", snap.SessionRegistry.LiveByPool)
 	}
@@ -515,11 +515,12 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	if snap.CodegConnections == nil || !snap.CodegConnections.Known || snap.CodegConnections.Count == nil || *snap.CodegConnections.Count != 3 {
 		t.Fatalf("codeg 连接按 UUID 去重后应 3: %+v", snap.CodegConnections)
 	}
-	if snap.SessionReconcile == nil || snap.SessionReconcile.OK ||
-		!snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
-		t.Fatalf("transcript-enriched overview agrees with Codeg but independent event count does not: %+v", snap.SessionReconcile)
+	// fix2: numeric 双正差值（事件 2 vs codeg 3）是诊断不红。
+	if snap.SessionReconcile == nil || !snap.SessionReconcile.OK ||
+		snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
+		t.Fatalf("numeric both-positive delta must be diagnostic only: %+v", snap.SessionReconcile)
 	}
-	if got := snap.SessionReconcile.Sources[0].ByPool; got[OverviewPoolColab] != 1 || got[OverviewPoolKaggle] != 1 {
+	if got := snap.SessionReconcile.Sources[0].ByPool; got[OverviewPoolColab] != 1 || got[OverviewPoolDevice] != 1 {
 		t.Fatalf("快照深拷贝后 by_pool 应保留事件源多池拆分: %+v", got)
 	}
 	if d := snap.SessionReconcile.Checks[0].Delta; d == nil || *d != -1 {
@@ -530,14 +531,11 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	}
 	ov := snap.Overview
 	checkOverviewSums(t, ov)
-	// registry 三源对账仍含历史 kaggle 归属（上方），但 overview 无
-	// kaggle 池、总览只计 colab+local。
-	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
-	if ov.Sessions != 2 {
-		t.Fatalf("概览 live 会话总数应为 2（colab+local）: %+v", ov)
+	if ov.Sessions != 3 {
+		t.Fatalf("概览 live 会话总数应为 3: %+v", ov)
 	}
 	for pool, want := range map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolLocal: 1,
+		OverviewPoolColab: 1, OverviewPoolDevice: 1, OverviewPoolLocal: 1,
 	} {
 		if got := overviewPoolByName(t, ov, pool).Sessions; got != want {
 			t.Fatalf("池 %s 会话=%d 期望 %d", pool, got, want)
@@ -585,7 +583,7 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	}
 	first, _ := srcs[0].(map[string]any)
 	bp, _ := first["by_pool"].(map[string]any)
-	if bp[OverviewPoolColab] != float64(1) || bp[OverviewPoolKaggle] != float64(1) {
+	if bp[OverviewPoolColab] != float64(1) || bp[removedProviderKey] != nil {
 		t.Fatalf("/api/state session_reconcile.sources[0].by_pool 丢失: %v", first)
 	}
 	page := httptest.NewRecorder()
@@ -595,7 +593,7 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	}
 
 	// codeg 连接数失配时必须显式 mismatch（供 UI 红标），而不是静默吞掉。
-	codegAPI.conns = codegAPI.conns[:1]
+	codegAPI.conns = nil // 有会话无连接承载 = 真 mismatch（双正差值仅诊断）
 	cfgMismatch := cfg
 	cfgMismatch.TranscriptsDir = filepath.Join(dir, "empty-transcripts")
 	if err := os.MkdirAll(cfgMismatch.TranscriptsDir, 0o755); err != nil {
@@ -639,8 +637,8 @@ func TestBackendPoolAttributionUsesMetadataNotNamePrefix(t *testing.T) {
 	if reg.Live != 3 {
 		t.Fatalf("应归并 3 条 live: %+v", reg)
 	}
-	if reg.LiveByPool[OverviewPoolColab] != 1 || reg.LiveByPool[OverviewPoolKaggle] != 1 ||
-		reg.LiveByPool[OverviewPoolLocal] != 1 || reg.LiveByPool[OverviewPoolDevice] != 0 {
+	if reg.LiveByPool[OverviewPoolColab] != 1 || reg.LiveByPool[OverviewPoolDevice] != 1 ||
+		reg.LiveByPool[OverviewPoolLocal] != 1 {
 		t.Fatalf("按元数据归池错位: %+v", reg.LiveByPool)
 	}
 	if got := poolOfBackend("GPU-X", pools); got != OverviewPoolColab {
@@ -716,23 +714,18 @@ func TestRefreshRegistryPoolAttributionFromConfiguredBackends(t *testing.T) {
 		t.Fatalf("registry 应归并 3 条 live: %+v", snap.SessionRegistry)
 	}
 	if got := snap.SessionRegistry.LiveByPool; got[OverviewPoolColab] != 1 ||
-		got[OverviewPoolKaggle] != 1 || got[OverviewPoolLocal] != 1 || got[OverviewPoolDevice] != 0 {
+		got[OverviewPoolDevice] != 1 || got[OverviewPoolLocal] != 1 {
 		t.Fatalf("配置 backend 名不含前缀时必须按 kind/provider/local 归池: %+v", got)
 	}
 	if snap.Overview == nil {
 		t.Fatal("Refresh 应生成 overview")
 	}
-	// registry 归属仍含历史 kaggle（上方），overview 无 kaggle 池。
-	requireNoOverviewPool(t, snap.Overview, OverviewPoolKaggle)
 	for pool, want := range map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+		OverviewPoolColab: 1, OverviewPoolDevice: 1, OverviewPoolLocal: 1,
 	} {
 		if p := overviewPoolByName(t, snap.Overview, pool); p.Sessions != want {
 			t.Fatalf("overview 池 %s sessions=%d 期望 %d", pool, p.Sessions, want)
 		}
-	}
-	if snap.Overview.Sessions != 2 {
-		t.Fatalf("overview sessions=%d 期望 2（colab+local）", snap.Overview.Sessions)
 	}
 }
 

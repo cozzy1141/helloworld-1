@@ -172,6 +172,7 @@ func TestDeployHappyDash(t *testing.T) {
 		"docker rename bridge-dash bridge-dash-bak",
 		"docker run -d --name bridge-dash --restart unless-stopped " +
 			"--env-file /home/collin/.config/bridge/dash.env " +
+			"--env-file /home/collin/.config/bridge/account-node.env " +
 			"ghcr.io/cozzy1141/helloworld-bridge-control@" + digestNew,
 	} {
 		if !strings.Contains(j, want) {

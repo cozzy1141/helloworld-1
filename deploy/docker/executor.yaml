@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "comment": "JSON-compatible YAML. Default pi only; claude/opencode are opt-in manifest installs into BRIDGE_AGENT_HOME volume, never baked. See docs/image-pi-only-distributor.md",
+  "items": [
+    {"name": "pi-acp", "kind": "agent", "enabled": true,
+     "source": {"type": "baked"},
+     "provides": ["pi-acp-pkg/dist/index.js"],
+     "command": "/opt/bridge/pi-acp-pkg/dist/index.js"},
+    {"name": "claude-agent-acp", "kind": "agent", "enabled": false,
+     "source": {"type": "tarball",
+       "url": "https://github.com/agentclientprotocol/claude-agent-acp/releases/download/v0.109.1/claude-agent-acp-linux-x64.tar.gz",
+       "sha256": "e6928844daee05acadb941e2601fe6dcef11b63e0b2db6a4a60268b176b6ac70"},
+     "provides": ["claude-agent-acp", "claude"],
+     "command": "claude-agent-acp"},
+    {"name": "opencode", "kind": "agent", "enabled": false,
+     "source": {"type": "tarball",
+       "url": "https://github.com/anomalyco/opencode/releases/download/v2.3.0/opencode-linux-x64.tar.gz",
+       "sha256": "fc0f81522aceeabac47693d88389efa2bc517ce74c2c38fd6967819fcc6e4d3b"},
+     "provides": ["opencode"],
+     "command": "opencode"}
+  ]
+}

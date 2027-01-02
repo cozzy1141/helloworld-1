@@ -56,13 +56,25 @@ type dashCollectWiring struct {
 	BackendsPath      string
 	LeasesPath        string
 	ColabLeasePath    string
-	KaggleLeasePath   string
 	ModelScopeCNLease string
 	ModelScopeLease   string
 	ModelScopeAILease string
 	SessionsPath      string
 	RelayStatusPath   string
 	ProviderStatusDir string
+}
+
+// evidenceDBDefault is the dash evidence-events writer path: explicit env
+// wins; otherwise the unified DB when a DB domain is enabled for dash.
+// Empty keeps evidence writes off (socket/recorder paths unaffected).
+func evidenceDBDefault() string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_EVIDENCE_DB")); v != "" {
+		return v
+	}
+	if bridgedb.EnabledFor("dash") || bridgedb.EnabledFor("evidence") {
+		return bridgedb.DefaultPath()
+	}
+	return ""
 }
 
 func dashCollectOptions(w dashCollectWiring) dashcollect.Options {
@@ -77,7 +89,6 @@ func dashCollectOptions(w dashCollectWiring) dashcollect.Options {
 		BackendsPath:          w.BackendsPath,
 		LeasesPath:            w.LeasesPath,
 		ColabLeasePath:        w.ColabLeasePath,
-		KaggleLeasePath:       w.KaggleLeasePath,
 		ModelScopeLeasePath:   modelScopeCNLeasePath(w.ModelScopeCNLease, w.ModelScopeLease),
 		ModelScopeAILeasePath: w.ModelScopeAILease,
 		SessionsPath:          w.SessionsPath,
@@ -113,7 +124,6 @@ func cmdDash(args []string) {
 	schedFile := fs.String("sched", sched.DefaultPath(), "调度策略文件（空表示关闭调度视图）")
 	leasesFile := fs.String("leases", sched.DefaultLeasesPath(), "调度租约文件")
 	colabLease := fs.String("colab-lease", sched.DefaultColabLeasePath(), "Colab 生命周期租约文件（admin 发布）")
-	kaggleLease := fs.String("kaggle-lease", sched.DefaultKaggleLeasePath(), "Kaggle 生命周期租约文件（只读）")
 	modelScopeLease := fs.String("modelscope-lease", sched.DefaultModelScopeLeasePath(), "ModelScope 生命周期租约文件（只读）")
 	modelScopeCNLease := fs.String("modelscope-cn-lease", "", "ModelScope 国内租约文件（只读；空=沿用 -modelscope-lease）")
 	modelScopeAILease := fs.String("modelscope-ai-lease", "", "ModelScope 国际租约文件（只读；空表示无观测）")
@@ -132,6 +142,7 @@ func cmdDash(args []string) {
 	backpressureDB := fs.String("backpressure-db", bridgedb.WriteConfiguredPath("backpressure"), "heavy-queue 背压样本统一 DB 写入路径（空=回退 bridge-db，两者皆空关闭；queue 状态文件始终权威，写失败不影响采集）")
 	laneLedgerFile := fs.String("lane-ledger-db", "", "lane 账本统一 DB 路径（/api/lane-ledger*；空=>bridge-db 或默认统一 DB）")
 	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "relay 状态单写者 Unix socket（空则读 legacy JSON）")
+	evidenceDB := fs.String("evidence-db", evidenceDBDefault(), "证据行统一 DB 写入路径（空=关闭直写，socket 配置时走 stateowner 端点；env BRIDGE_EVIDENCE_DB）")
 	collectInterval := fs.Duration("collect-interval", envDuration("BRIDGE_DASH_COLLECT_INTERVAL", 0), "dash 进程内 collect-dash 间隔（默认 0=关闭；生产调度走 deploy-ensure 外部命令，不得同时启用；仅手动诊断用；env BRIDGE_DASH_COLLECT_INTERVAL）")
 	collectTimeout := fs.Duration("collect-timeout", envDuration("BRIDGE_DASH_COLLECT_TIMEOUT", 50*time.Second), "dash 进程内 collect-dash 单轮超时（仅 -collect-interval>0 时生效；默认 50s；env BRIDGE_DASH_COLLECT_TIMEOUT）")
 	legacySQLiteReads := fs.Bool("legacy-sqlite-reads", false, "兼容读取 live SQLite；即便 mode=ro 也可能触碰 WAL/SHM，不满足纯读验收")
@@ -164,7 +175,7 @@ func cmdDash(args []string) {
 	snapDisk := fs.String("snapshot-disk", "", "keeper 快照磁盘路径（空=默认 /）")
 	snapMeminfo := fs.String("snapshot-meminfo", "", "keeper 快照 meminfo 路径（空=默认 /proc/meminfo）")
 	snapStateDir := fs.String("snapshot-state-dir", "", "keeper 快照锁文件状态目录（空=BRIDGE_STATE_DIR 或 ~/.local/state/bridge）")
-	poolModes := fs.String("pool-modes", os.Getenv("BRIDGE_DASH_POOL_MODES"), "数据源运行模式单一配置 kaggle:disabled,colab:cold_standby,device:disabled（空=默认，off=全 active；env BRIDGE_DASH_POOL_MODES）")
+	poolModes := fs.String("pool-modes", os.Getenv("BRIDGE_DASH_POOL_MODES"), "数据源运行模式单一配置 colab:cold_standby,device:disabled,codeg_connections:disabled（空=默认，off=全 active；env BRIDGE_DASH_POOL_MODES）")
 	snapTranscripts := fs.String("snapshot-transcripts", "", "keeper 快照转录目录（空=CODEG_ACP_TRANSCRIPTS 或 ~/.local/share/codeg/acp-transcripts）")
 	snapInbox := fs.String("snapshot-inbox", "", "keeper 快照 lane inbox 目录（空=<state-dir>/lane-inbox）")
 	deviceStatePath := fs.String("device-state", envOr("BRIDGE_DEVICE_STATE", filepath.Join(bridgeConfigDir(), "devices.json")), "设备隐藏状态文件（0600；空表示不持久化隐藏）")
@@ -293,7 +304,6 @@ func cmdDash(args []string) {
 		SchedPolicyPath:         *schedFile,
 		LeasesPath:              *leasesFile,
 		ColabLeasePath:          *colabLease,
-		KaggleLeasePath:         *kaggleLease,
 		ModelScopeCNLeasePath:   modelScopeCNLeasePath(*modelScopeCNLease, *modelScopeLease),
 		ModelScopeAILeasePath:   *modelScopeAILease,
 		LeaseParamsPath:         *leaseParams,
@@ -330,6 +340,7 @@ func cmdDash(args []string) {
 		LoginFlowDaemonURL:      *loginFlowDaemonURL,
 		LoginFlowDaemonToken:    os.Getenv("ACCOUNT_NODE_TOKEN"),
 		DashPassword:            os.Getenv(dash.DashPasswordEnv),
+		EvidenceDBPath:          *evidenceDB,
 		CredsStorePath:          *credsStore,
 		CredsKeyFile:            *credsKey,
 		CredsAuditPath:          *credsAudit,
@@ -378,7 +389,6 @@ func cmdDash(args []string) {
 			BackendsPath:      cfgPath,
 			LeasesPath:        *leasesFile,
 			ColabLeasePath:    *colabLease,
-			KaggleLeasePath:   *kaggleLease,
 			ModelScopeCNLease: *modelScopeCNLease,
 			ModelScopeLease:   *modelScopeLease,
 			ModelScopeAILease: *modelScopeAILease,

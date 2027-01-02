@@ -133,7 +133,10 @@ func TestReceiptAndStateExactFields(t *testing.T) {
 		st.UpdatedAt != "2026-01-01T00:00:00Z" {
 		t.Fatalf("state=%+v", st)
 	}
-	if len(*logs) != 1 || !strings.Contains((*logs)[0], "pipeline_deploy_ok") {
+	// fake inspect output is unparseable: param-copy fallback is logged
+	// (named, not silent) before the deploy_ok status line.
+	if len(*logs) != 2 || !strings.Contains((*logs)[0], "inspect bridge-dash unparseable") ||
+		!strings.Contains((*logs)[1], "pipeline_deploy_ok") {
 		t.Fatalf("logs=%v", *logs)
 	}
 	data, err := os.ReadFile(filepath.Join(a.ReceiptDir, "receipt-ticket-1.json"))

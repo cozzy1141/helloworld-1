@@ -27,11 +27,10 @@ import (
 // max_sessions 来自调度策略 max_local_cli 或租约/providers 上报。
 // /v1/health.resumable_sessions 含冻结/排队但仍保留的会话，不占当前槽位，
 // 不用作概览的“会话占用”分母/分子。
-const overviewSessionScope = "live session 口径：sessions.jsonl 按 SID/连接态归并 + 磁盘转录增长（mtime 新鲜且尾部非 turn_end/仅 usage_update，按 UUID 去重）并集，排除 DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID；按池 Colab/本地拆分；exec active/max_jobs 单列，不与会话混算"
+const overviewSessionScope = "live session 口径：sessions.jsonl 按 SID/连接态归并 + 磁盘转录增长（mtime 新鲜且尾部非 turn_end/仅 usage_update，按 UUID 去重）并集，排除 DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID；按池 Colab/本地/设备拆分；exec active/max_jobs 单列，不与会话混算"
 
 const (
 	OverviewPoolColab  = "colab"
-	OverviewPoolKaggle = "kaggle"
 	OverviewPoolLocal  = "local"
 	OverviewPoolDevice = "device"
 )
@@ -51,8 +50,8 @@ var overviewPoolLabels = map[string]string{
 // OverviewPool 是单个供给池的概览拆分。所有数值只统计该池内在线、
 // 可见、经 URL 去重后的卡片；Offline 只用于解释缺口的来源。
 type OverviewPool struct {
-	Pool  string `json:"pool"`
-	Label string `json:"label"`
+	Pool               string `json:"pool"`
+	Label              string `json:"label"`
 	// Mode 是运行模式 active|cold_standby|disabled（单一配置，见 pool_mode.go）。
 	Mode               string `json:"mode,omitempty"`
 	Online             int    `json:"online"`
@@ -135,6 +134,10 @@ type OverviewSummary struct {
 	SupplyObservedAt *int64             `json:"supply_observed_at_ms,omitempty"`
 	SupplyError      string             `json:"supply_error,omitempty"`
 	SupplyAlerts     []supplyread.Alert `json:"supply_alerts,omitempty"`
+
+	// DeployBadge 是部署徽标（deploy-agent state.json + 最近回执）：
+	// digest 短码 + canary + 回执 status；无记录中性空态禁 Error (S6/S8)。
+	DeployBadge *DeployBadge `json:"deploy_badge,omitempty"`
 }
 
 // aggregateOverview 从 Snapshot 的最终卡片列表计算概览。
@@ -160,9 +163,6 @@ type overviewSources struct {
 	Registry                 *SessionRegistry
 	Providers                []ProviderStatus
 	CheckColabProviderSource bool
-	// CheckKaggleProviderSource 已废弃（kaggle-removal batch2）：保留字段
-	// 兼容旧 caller，恒忽略，不产生池/信封。
-	CheckKaggleProviderSource bool
 	DataSources               []DataSourceEnvelope
 	Reconcile                 *SessionReconciliation
 	Now                       int64
@@ -170,7 +170,7 @@ type overviewSources struct {
 	// 读取失败（该池 supply_status=error，不阻塞概览其余部分）。
 	Supply    supplyread.Summary
 	SupplyErr error
-	// PoolModes 非 nil 时叠运行模式：聚合只计 active，kaggle disabled 出池。
+	// PoolModes 非 nil 时叠运行模式：聚合只计 active 池。
 	PoolModes PoolModes
 }
 
@@ -199,6 +199,8 @@ func providerPoolDisplayName(pool string) string {
 }
 
 func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSummary {
+	// kaggle-removal: 历史已移除源卡不进聚合（与卡片产生面同口径）。
+	backends = filterRemovedProviderCards(append([]Backend(nil), backends...))
 	ov := &OverviewSummary{
 		Pools:            make([]OverviewPool, 0, len(overviewPoolOrder)),
 		SessionScope:     overviewSessionScope,
@@ -300,10 +302,6 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 	for _, rep := range reps {
 		b := rep.card
 		pool := overviewPoolOf(b)
-		if pool == OverviewPoolKaggle {
-			// kaggle-removal: 历史卡兼容读不崩，不进聚合/不出池。
-			continue
-		}
 		p := &ov.Pools[poolIdx[pool]]
 		p.Deduplicated += rep.deduped
 		ov.Deduplicated += rep.deduped
@@ -702,13 +700,8 @@ func overviewPoolOf(b *Backend) string {
 		strings.HasPrefix(name, "colab") {
 		return OverviewPoolColab
 	}
-	if isKindOrProvider(b.Kind, "kaggle") ||
-		isKindOrProvider(b.Provider, "kaggle") ||
-		isKindOrProvider(b.ProviderKind, "kaggle") ||
-		isKindOrProvider(b.RuntimeKind, "kaggle") ||
-		strings.HasPrefix(name, "kaggle") {
-		return OverviewPoolKaggle
-	}
+	// 已移除源的旧卡在卡片产生面过滤（providerCards/快照组装），
+	// 万一漏入也只归 device，不复活旧池。
 	return OverviewPoolDevice
 }
 

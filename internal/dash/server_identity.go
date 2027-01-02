@@ -334,10 +334,10 @@ func (p *policyCard) providerOr(fallback string) string {
 	return p.Provider
 }
 
-// isLeasedKind 报告该运行时是否带租约（kaggle/colab/modelscope/leased）。
+// isLeasedKind 报告该运行时是否带租约（colab/modelscope/leased）。
 func isLeasedKind(kind string) bool {
 	switch kind {
-	case executor.KindColab, executor.KindKaggle, executor.KindModelScope, executor.KindLeased:
+	case executor.KindColab, executor.KindModelScope, executor.KindLeased:
 		return true
 	}
 	return false

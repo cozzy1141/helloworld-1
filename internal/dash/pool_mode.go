@@ -4,8 +4,9 @@ import "strings"
 
 // SourceMode 是数据源运行模式（与数据新鲜度 status 正交）：
 // active 正常计入聚合与报警；cold_standby 冷备（如 Colab ensure 关、
-// 脚本运行）保留分母灰标、不进最差聚合；disabled 停用/已移除
-// （Kaggle 移除、设备停用）不计聚合，kaggle 更不出池/不出信封。
+// 脚本运行）保留分母灰标、不进最差聚合；disabled 停用/未接线/未启用
+// （设备停用、codeg 未接线、modelscope 未启用）不计聚合、不报 Error。
+// 已移除的旧供给源不出池/不出信封/不出卡（isRemovedProviderKey）。
 // 单一配置真相：cmd -pool-modes / env BRIDGE_DASH_POOL_MODES，
 // overview、data_envelope、page.html 同读此口径，禁各处硬编码清单。
 type SourceMode string
@@ -20,23 +21,66 @@ const (
 // 四池不变）；非 nil 时未列出的 key 为 active。
 type PoolModes map[string]SourceMode
 
-// DefaultPoolModes 是生产默认：Kaggle 已移除、Colab 冷备（脚本运行）、
-// 设备停用。恢复任一源 = 配置改回 active 重部署（lifecycle 恢复路径）。
+// DefaultPoolModes 是生产默认：Colab 冷备（脚本运行）、设备停用，
+// 非池源 codeg 未接线停用、modelscope 未启用（预期无数据不计 Error
+// 源；观测到 ok 仍显 ok，只是不 expected）。恢复任一源 = 配置改回
+// active（codeg 还须注入 token/宿主地址接线）重部署。
 func DefaultPoolModes() PoolModes {
 	return PoolModes{
-		OverviewPoolKaggle: SourceModeDisabled,
-		OverviewPoolColab:  SourceModeColdStandby,
-		OverviewPoolDevice: SourceModeDisabled,
+		OverviewPoolColab:   SourceModeColdStandby,
+		OverviewPoolDevice:  SourceModeDisabled,
+		"codeg_connections": SourceModeDisabled,
+		"modelscope-cn":     SourceModeDisabled,
+		"modelscope-ai":     SourceModeDisabled,
 	}
 }
 
-// ParsePoolModes 解析 "colab:cold_standby"（亦认 k=v）。
-// 空串 = DefaultPoolModes；"off"/"none" = 其余全 active（回滚口，
-// kaggle 已移除恒 disabled，配置残留不复活）；非法条目忽略不崩。
+// removedProviderKey 是已彻底移除的旧供给源 key（迁移兼容读唯一字面量
+// 处）：历史配置/文件/卡片读到时容忍忽略或过滤，永不复活池/信封/卡。
+// 历史 DB 行兼容读在 bridgedb 层保留 CHECK（见 schema 迁移注释）。
+const removedProviderKey = "kaggle"
+
+func isRemovedProviderKey(key string) bool {
+	return strings.EqualFold(strings.TrimSpace(key), removedProviderKey)
+}
+
+// sourceBaseKey 剥掉信封源的聚合前缀（provider_status./three_pool.），
+// 得到池/源本体 key；Mode 与信封规范化共用同一口径。
+func sourceBaseKey(key string) string {
+	key = strings.ToLower(strings.TrimSpace(key))
+	for _, prefix := range []string{"provider_status.", "three_pool."} {
+		key = strings.TrimPrefix(key, prefix)
+	}
+	return key
+}
+
+func isRemovedSource(source string) bool {
+	return isRemovedProviderKey(sourceBaseKey(source))
+}
+
+// filterRemovedProviderCards 摘掉已移除源的旧卡（legacy backends.json /
+// DB components 残留）：kind/provider/provider_kind/runtime_kind 命中
+// 或名字以旧源名为前缀的卡不出明细，运营清配置后自然消失。
+func filterRemovedProviderCards(cards []Backend) []Backend {
+	out := cards[:0]
+	for _, c := range cards {
+		if isRemovedProviderKey(c.Kind) || isRemovedProviderKey(c.Provider) ||
+			isRemovedProviderKey(c.ProviderKind) || isRemovedProviderKey(c.RuntimeKind) ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Name)), removedProviderKey) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// ParsePoolModes 解析 "colab:cold_standby,device:disabled"（亦认 k=v）。
+// 空串 = DefaultPoolModes；"off"/"none" = 全 active（回滚口）；
+// 非法条目忽略不崩，合法条目覆盖默认。
 func ParsePoolModes(s string) PoolModes {
 	s = strings.TrimSpace(s)
 	if strings.EqualFold(s, "off") || strings.EqualFold(s, "none") {
-		return PoolModes{OverviewPoolKaggle: SourceModeDisabled}
+		return PoolModes{}
 	}
 	out := DefaultPoolModes()
 	if s == "" {
@@ -48,10 +92,10 @@ func ParsePoolModes(s string) PoolModes {
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(kv[0]))
-		mode := SourceMode(strings.ToLower(strings.TrimSpace(kv[1])))
-		if key == OverviewPoolKaggle {
-			continue // 已移除：配置残留不复活
+		if isRemovedProviderKey(key) {
+			continue // 旧配置残留：容忍忽略，不复活已移除源
 		}
+		mode := SourceMode(strings.ToLower(strings.TrimSpace(kv[1])))
 		switch mode {
 		case SourceModeActive, SourceModeColdStandby, SourceModeDisabled:
 			out[key] = mode
@@ -64,8 +108,8 @@ func ParsePoolModes(s string) PoolModes {
 // provider_status.<pool>=<pool>。nil/未列出 = active。
 func (m PoolModes) Mode(key string) SourceMode {
 	key = strings.ToLower(strings.TrimSpace(key))
-	if key == OverviewPoolKaggle || strings.HasSuffix(key, "."+OverviewPoolKaggle) {
-		return SourceModeDisabled // 已移除恒停用，与配置无关
+	if isRemovedSource(key) {
+		return SourceModeDisabled // 已移除源恒停用，配置不能复活
 	}
 	if m == nil {
 		return SourceModeActive
@@ -93,37 +137,38 @@ func (m PoolModes) Mode(key string) SourceMode {
 func (m PoolModes) active(key string) bool { return m.Mode(key) == SourceModeActive }
 
 // normalizeDataSourceModes 把 mode 叠到信封清单：
-//   - kaggle disabled：provider_status.kaggle 信封整条移除（无残留）；
+//   - 已移除源信封整条移除（无残留）；
 //   - 非 active 源：expected=false，呈现 status=mode（冷备/停用），
 //     原 error/detail 保留在 Detail 供诊断，不计 badSources；
-//   - session_transcripts 路径缺失（未观测）且未显式 active：标停用，
-//     非 Error/NoData；显式 active 时缺失仍 no_data 显形；
+//   - session_transcripts 未观测且非 error：标停用（预期无数据）；
+//     真 error（权限等）保留红，不被停用吞掉；
+//   - lane_queue 未初始化（文件不存在）是预期空态，标停用不红；
 //   - active 源原样（真故障 error/no_data/stale 不吞）。
 func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []DataSourceEnvelope {
-	if modes == nil {
-		out := make([]DataSourceEnvelope, 0, len(envs))
-		for _, e := range envs {
-			switch e.Source {
-			case "provider_status.kaggle", "three_pool.kaggle":
-			default:
-				out = append(out, e)
-			}
-		}
-		return out
-	}
 	out := make([]DataSourceEnvelope, 0, len(envs))
 	for _, e := range envs {
+		if isRemovedSource(e.Source) {
+			continue // 已移除源信封恒摘除，与 modes 是否注入无关
+		}
+		if modes == nil {
+			out = append(out, e)
+			continue
+		}
 		mode := modes.Mode(e.Source)
-		if e.Source == "session_transcripts" && !e.Observed && mode == SourceModeActive &&
+		if e.Source == "session_transcripts" && !e.Observed &&
+			e.Status != DataSourceStatusError && mode == SourceModeActive &&
 			modes["transcripts"] == "" && modes["session_transcripts"] == "" {
 			// 转录路径缺失：预期无数据标停用（挂载接线见 compose/spec）。
 			mode = SourceModeDisabled
 		}
-		if e.Source == "provider_status.kaggle" || e.Source == "three_pool.kaggle" {
-			continue // 已移除信封整条删，与配置无关
+		if e.Source == "lane_queue" && !e.Observed &&
+			e.Status == DataSourceStatusNoData &&
+			strings.Contains(e.Detail, "尚未初始化") && mode == SourceModeActive &&
+			modes["lane_queue"] == "" {
+			mode = SourceModeDisabled
 		}
 		if e.Source == "provider_status" && !modes.active(OverviewPoolColab) {
-			// 期望池全非 active：聚合源随 colab 冷备呈现，不报 No Data。
+			// 期望池非 active：聚合源随 colab 冷备呈现，不报 No Data。
 			mode = modes.Mode(OverviewPoolColab)
 		}
 		e.Mode = string(mode)
@@ -143,30 +188,19 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 }
 
 // applyPoolModes 在聚合完成后叠 mode 并重算总计/最差状态：
-// 聚合只计 active 池；kaggle disabled 出池移除；colab 冷备保留分母、
-// 标签脚本运行、online>0 自动回 ok；device disabled 保留 chip 灰标。
+// 聚合只计 active 池；colab 冷备保留分母、标签脚本运行、online>0
+// 自动回 ok；device disabled 保留 chip 灰标。
 func applyPoolModes(ov *OverviewSummary, modes PoolModes) {
-	if ov == nil {
-		return
-	}
-	if modes == nil {
-		kept := ov.Pools[:0]
-		for _, p := range ov.Pools {
-			if p.Pool != OverviewPoolKaggle {
-				kept = append(kept, p)
-			}
-		}
-		ov.Pools = kept
-		ov.DataSources = normalizeDataSourceModes(ov.DataSources, nil)
+	if ov == nil || modes == nil {
 		return
 	}
 	kept := ov.Pools[:0]
 	for _, p := range ov.Pools {
-		mode := modes.Mode(p.Pool)
-		p.Mode = string(mode)
-		if p.Pool == OverviewPoolKaggle {
+		if isRemovedProviderKey(p.Pool) {
 			continue
 		}
+		mode := modes.Mode(p.Pool)
+		p.Mode = string(mode)
 		if mode != SourceModeActive {
 			p.Incomplete = false
 			p.IncompleteNote = ""

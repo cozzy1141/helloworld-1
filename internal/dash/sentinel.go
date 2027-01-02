@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 )
 
@@ -81,8 +80,9 @@ func loadSentinelMarker(path string) SentinelMarker {
 	}}
 }
 
-// sentinelMarkerPath 默认 ~/.local/state/colab-lab/kaggle-sentinel.json，
-// 可被 COLAB_LAB_SENTINEL_STATE 覆盖（与 colab-lab harness/sentinel.py 对齐）。
+// sentinelMarkerPath 默认 ~/.local/state/colab-lab/leased-sentinel.json，
+// 可被 COLAB_LAB_SENTINEL_STATE 覆盖；新名不存在时兼容读旧名一版
+// （迁移注释：旧文件由 harness 改名后此回退可删）。
 func sentinelMarkerPath() string {
 	if v := os.Getenv("COLAB_LAB_SENTINEL_STATE"); v != "" {
 		return v
@@ -91,20 +91,15 @@ func sentinelMarkerPath() string {
 	if err != nil || h == "" {
 		return ""
 	}
-	return filepath.Join(h, ".local", "state", "colab-lab", "kaggle-sentinel.json")
-}
-
-// kaggleBudgetPath 默认 ~/.local/state/colab-lab/kaggle-lease-budget.json，
-// 可被 BRIDGE_KAGGLE_BUDGET 覆盖；只读加载，不存在时返回空预算。
-func kaggleBudgetPath() string {
-	if v := os.Getenv("BRIDGE_KAGGLE_BUDGET"); v != "" {
-		return v
+	dir := filepath.Join(h, ".local", "state", "colab-lab")
+	cur := filepath.Join(dir, "leased-sentinel.json")
+	if _, err := os.Stat(cur); err != nil {
+		legacy := filepath.Join(dir, "kaggle-sentinel.json")
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy
+		}
 	}
-	h, err := os.UserHomeDir()
-	if err != nil || h == "" {
-		return ""
-	}
-	return filepath.Join(h, ".local", "state", "colab-lab", "kaggle-lease-budget.json")
+	return cur
 }
 
 // humanDuration 把秒数格式化为人话时长，用于 queue_latency 等展示。
@@ -139,61 +134,6 @@ func humanDuration(seconds int64) string {
 	return fmt.Sprintf("%d天%d小时", d, h)
 }
 
-// Kaggle 预算文件（colab-lab kaggle-lease-budget.json）只记录当日已用 starts：
-// {"version":1,"day":"YYYY-MM-DD","accounts":{"<slug>":used}}。
-// 文件本身不含配额；bridge 只读展示 used，不臆造固定 cap/remaining。
-const defaultKaggleBudgetCap = 0
-
-// KaggleBudgetAccount 是单个账号（slug）的当日预算使用情况。
-type KaggleBudgetAccount struct {
-	Slug      string `json:"slug"`
-	Used      int    `json:"used"`
-	Cap       int    `json:"cap"`
-	Remaining int    `json:"remaining"`
-}
-
-// KaggleBudget 是预算文件的只读视图；文件缺失/损坏时 Day 为空、无账号，不报错。
-type KaggleBudget struct {
-	Day      string                `json:"day,omitempty"`
-	Accounts []KaggleBudgetAccount `json:"accounts,omitempty"`
-	State    string                `json:"state"` // observed / missing / invalid
-}
-
-// loadKaggleBudget 只读加载 Kaggle 预算文件，cap 取默认每日上限。
-func loadKaggleBudget(path string) KaggleBudget {
-	if path == "" {
-		return KaggleBudget{State: SentinelMissing}
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return KaggleBudget{State: SentinelMissing}
-	}
-	var doc struct {
-		Day      string         `json:"day"`
-		Accounts map[string]int `json:"accounts"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil || doc.Accounts == nil {
-		return KaggleBudget{State: SentinelInvalid}
-	}
-	out := KaggleBudget{Day: doc.Day, State: "observed", Accounts: []KaggleBudgetAccount{}}
-	for slug, used := range doc.Accounts {
-		if used < 0 {
-			used = 0
-		}
-		acct := KaggleBudgetAccount{Slug: slug, Used: used}
-		if defaultKaggleBudgetCap > 0 {
-			acct.Cap = defaultKaggleBudgetCap
-			acct.Remaining = defaultKaggleBudgetCap - used
-			if acct.Remaining < 0 {
-				acct.Remaining = 0
-			}
-		}
-		out.Accounts = append(out.Accounts, acct)
-	}
-	sort.Slice(out.Accounts, func(i, j int) bool { return out.Accounts[i].Slug < out.Accounts[j].Slug })
-	return out
-}
-
 // sentinelFor 返回标记中某租约的哨兵记录；不在标记中返回 nil。
 func (m SentinelMarker) sentinelFor(leaseID string) *SentinelLease {
 	if m.Leases == nil || leaseID == "" {
@@ -219,7 +159,7 @@ func sentinelModeText(mode string) string {
 	}
 }
 
-// leaseExtra 是租约发布文件中哨兵/细节相关的扩展字段（kaggle/modelscope
+// leaseExtra 是租约发布文件中哨兵/细节相关的扩展字段（leased/modelscope
 // 发布的 public row 比 sched.ColabLease 多出这些只读字段）。
 type leaseExtra struct {
 	Site          string `json:"site,omitempty"`

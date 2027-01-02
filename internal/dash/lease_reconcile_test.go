@@ -45,7 +45,7 @@ func TestReconcileLeasePoolsMatchesPerPool(t *testing.T) {
 	if r == nil || r.Status != DataSourceStatusOK {
 		t.Fatalf("reconcile=%+v want ok", r)
 	}
-	for _, pool := range []string{"colab", "kaggle", "modelscope"} {
+	for _, pool := range []string{"colab", "modelscope"} {
 		p := poolByName(t, r, pool)
 		if p.Status != DataSourceStatusOK || p.LegacyRows != p.DBRows {
 			t.Fatalf("pool %s=%+v want ok legacy==db", pool, p)
