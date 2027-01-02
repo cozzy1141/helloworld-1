@@ -280,6 +280,14 @@ func (c *Collector) handleActionsDispatchTest(w http.ResponseWriter, r *http.Req
 				rec.Error = res.Detail
 			}
 		})
+		// Dispatch terminal state lands as a durable evidence row (the
+		// in-memory dispatchRecord alone is lost on restart).
+		status := res.Verdict
+		if err != nil {
+			status = "failed"
+		}
+		c.recordEvidence("actions-dispatch:"+dispatchID, "actions_dispatch_terminal",
+			fmt.Sprintf("status=%s verdict=%s run_id=%d account=%s", status, res.Verdict, res.RunID, accountID), nil)
 	}()
 	writeJSONStatus(w, http.StatusAccepted, map[string]any{"ok": true, "dispatch_id": dispatchID,
 		"account_id": accountID, "status": "queued"})
