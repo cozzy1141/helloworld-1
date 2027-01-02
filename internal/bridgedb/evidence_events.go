@@ -108,17 +108,20 @@ func appendEvidenceTx(ctx context.Context, tx *sql.Tx, ev EvidenceEvent) (bool, 
 	}
 	// Bounded table: 90-day retention (migration marker exempt) + row cap.
 	cutoff := ev.TS - evidenceRetentionMS
-	if _, err := tx.ExecContext(ctx, `DELETE FROM evidence_events
-		WHERE ts < ? AND keyword NOT LIKE '%`+EvidenceKeywordMigrated+`%'`, cutoff); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM flag_audit WHERE ts < ?`, cutoff); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM evidence_events WHERE ts <
-		(SELECT ts FROM evidence_events ORDER BY ts DESC LIMIT 1 OFFSET ?)`,
-		evidenceMaxRows); err != nil {
-		return false, err
+	for _, prune := range []struct {
+		query string
+		arg   int64
+	}{
+		{`DELETE FROM evidence_events WHERE ts < ? AND keyword NOT LIKE '%` +
+			EvidenceKeywordMigrated + `%'`, cutoff},
+		{`DELETE FROM flag_audit WHERE ts < ?`, cutoff},
+		{`DELETE FROM evidence_events WHERE ts <
+			(SELECT ts FROM evidence_events ORDER BY ts DESC LIMIT 1 OFFSET ?)`,
+			evidenceMaxRows},
+	} {
+		if _, err := tx.ExecContext(ctx, prune.query, prune.arg); err != nil {
+			return false, err
+		}
 	}
 	return n > 0, nil
 }

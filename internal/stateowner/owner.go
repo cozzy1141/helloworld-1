@@ -219,24 +219,9 @@ func (h *ownerHandler) recordCanary(ctx context.Context, in bridgedb.DeployCanar
 func (h *ownerHandler) serveDeployCanary(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		values, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
-			http.Error(w, "invalid query", http.StatusBadRequest)
+		limit, ok := parseLimitQuery(w, r)
+		if !ok {
 			return
-		}
-		limit := 20
-		for key := range values {
-			if key != "limit" {
-				http.Error(w, "unknown query parameter", http.StatusBadRequest)
-				return
-			}
-		}
-		if raw := values.Get("limit"); raw != "" {
-			limit, err = strconv.Atoi(raw)
-			if err != nil || limit < 1 || limit > 200 {
-				http.Error(w, "limit must be 1..200", http.StatusBadRequest)
-				return
-			}
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
@@ -367,24 +352,9 @@ func (h *ownerHandler) recordEvidence(ctx context.Context, in bridgedb.EvidenceE
 func (h *ownerHandler) serveEvidenceEvent(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		values, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
-			http.Error(w, "invalid query", http.StatusBadRequest)
+		limit, ok := parseLimitQuery(w, r)
+		if !ok {
 			return
-		}
-		limit := 20
-		for key := range values {
-			if key != "limit" {
-				http.Error(w, "unknown query parameter", http.StatusBadRequest)
-				return
-			}
-		}
-		if raw := values.Get("limit"); raw != "" {
-			limit, err = strconv.Atoi(raw)
-			if err != nil || limit < 1 || limit > 200 {
-				http.Error(w, "limit must be 1..200", http.StatusBadRequest)
-				return
-			}
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
@@ -431,6 +401,31 @@ func (h *ownerHandler) serveEvidenceEvent(w http.ResponseWriter, r *http.Request
 		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+// parseLimitQuery parses the shared ?limit=1..200 list parameter (default
+// 20); any other query key is rejected. It writes the 400 itself.
+func parseLimitQuery(w http.ResponseWriter, r *http.Request) (int, bool) {
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid query", http.StatusBadRequest)
+		return 0, false
+	}
+	limit := 20
+	for key := range values {
+		if key != "limit" {
+			http.Error(w, "unknown query parameter", http.StatusBadRequest)
+			return 0, false
+		}
+	}
+	if raw := values.Get("limit"); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 200 {
+			http.Error(w, "limit must be 1..200", http.StatusBadRequest)
+			return 0, false
+		}
+	}
+	return limit, true
 }
 
 func decodeJSON(r io.Reader, dst any) error {
