@@ -171,3 +171,44 @@ func TestEvidenceListOrderAndFlagRetentionEdge(t *testing.T) {
 		t.Fatalf("startup evidence rows=%d err=%v want 3", n, err)
 	}
 }
+
+func TestEvidenceCapPruneAndNegativeTS(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openEvidenceStore(t)
+	now := time.Now().UnixMilli()
+	// Seed over-cap rows directly, then one append must prune to the cap.
+	tx, err := st.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO evidence_events(row_id,keyword,value,component,revision,ts) VALUES(?,?,?,?,?,?)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < evidenceMaxRows+5; i++ {
+		if _, err := stmt.ExecContext(ctx, "seed", "evidence_event_written:seed", "v", "dash",
+			"rev-seed-"+time.Duration(i).String(), now-int64(evidenceMaxRows+5-i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	ev := EvidenceEvent{RowID: "fresh-cap", Keyword: EvidenceKeywordWritten + ":cap",
+		Value: "v", Component: "dash", Revision: "rev-cap", TS: -1}
+	if _, err := st.AppendEvidenceEvent(ctx, ev); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.SQL().QueryRowContext(ctx, `SELECT COUNT(*) FROM evidence_events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n > evidenceMaxRows+2 { // + migration marker slack
+		t.Fatalf("cap prune count=%d max=%d", n, evidenceMaxRows)
+	}
+	items, err := st.ListEvidenceEvents(ctx, 1)
+	if err != nil || len(items) != 1 || items[0].RowID != "fresh-cap" || items[0].TS <= 0 {
+		t.Fatalf("negative TS default/list1=%+v,%v", items, err)
+	}
+}

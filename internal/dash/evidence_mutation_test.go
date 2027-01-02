@@ -227,3 +227,41 @@ func TestDashEvidenceNilAndExactBoundaries(t *testing.T) {
 		t.Fatalf("socket-only startup wrote DB: %v", err)
 	}
 }
+
+func TestDashEvidenceHandleLimitAndStoreFailure(t *testing.T) {
+	var limits []int
+	c := New(loadRouter(t, ""), Config{EvidenceLister: func(_ context.Context, limit int) ([]bridgedb.EvidenceEvent, error) {
+		limits = append(limits, limit)
+		return []bridgedb.EvidenceEvent{{RowID: "a", Keyword: "k1"}, {RowID: "b", Keyword: "k2"}}, nil
+	}})
+	for _, q := range []string{"limit=1", "limit=200", "limit=201", "limit=0", "limit=-3", ""} {
+		rec := httptest.NewRecorder()
+		c.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events?"+q, nil))
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "证据命中 2 条") {
+			t.Fatalf("%s=%d %s", q, rec.Code, rec.Body)
+		}
+	}
+	want := []int{1, 200, 20, 20, 20, 20}
+	if len(limits) != len(want) {
+		t.Fatalf("limits=%v", limits)
+	}
+	for i := range want {
+		if limits[i] != want[i] {
+			t.Fatalf("limits=%v want %v", limits, want)
+		}
+	}
+	// EvidenceDBPath is a directory: store open fails, handle 503, record no panic.
+	dir := t.TempDir()
+	c2 := &Collector{cfg: Config{EvidenceDBPath: dir}}
+	rec := httptest.NewRecorder()
+	c2.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "证据故障") {
+		t.Fatalf("dir db handle=%d %s", rec.Code, rec.Body)
+	}
+	c2.recordEvidence("row", "suffix", "v", nil)
+	// Recorder error is swallowed (best-effort), never panics.
+	c3 := New(loadRouter(t, ""), Config{EvidenceRecorder: func(context.Context, bridgedb.EvidenceEvent) (bool, error) {
+		return false, context.DeadlineExceeded
+	}})
+	c3.recordEvidence("row", "suffix", "v", nil)
+}
