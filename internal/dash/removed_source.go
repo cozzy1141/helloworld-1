@@ -21,39 +21,29 @@ import (
 
 const removedSourceLabel = "已移除源"
 
-// removedSourceAt 判定 s[i:] 是否以已移除源名开头（大小写不敏感）。
-func removedSourceAt(s string, i int) bool {
-	return i+len(removedProviderKey) <= len(s) &&
-		(s[i] == 'k' || s[i] == 'K') &&
-		strings.EqualFold(s[i:i+len(removedProviderKey)], removedProviderKey)
-}
-
 // containsRemovedSourceText 大小写不敏感子串判定（kaggle-1/Kaggle 均命中）。
 func containsRemovedSourceText(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if removedSourceAt(s, i) {
-			return true
-		}
-	}
-	return false
+	return strings.Contains(strings.ToLower(s), removedProviderKey)
 }
 
 // sanitizeRemovedSourceText 把文本中所有源名出现替换为已移除源。
+// 用 Index 切片推进而非手写下标循环：变异体不会造出无界追加循环。
 func sanitizeRemovedSourceText(s string) string {
-	if !containsRemovedSourceText(s) {
+	lower := strings.ToLower(s)
+	idx := strings.Index(lower, removedProviderKey)
+	if idx < 0 {
 		return s
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	for i := 0; i < len(s); {
-		if removedSourceAt(s, i) {
-			b.WriteString(removedSourceLabel)
-			i += len(removedProviderKey)
-			continue
-		}
-		b.WriteByte(s[i])
-		i++
+	for idx >= 0 {
+		b.WriteString(s[:idx])
+		b.WriteString(removedSourceLabel)
+		s = s[idx+len(removedProviderKey):]
+		lower = lower[idx+len(removedProviderKey):]
+		idx = strings.Index(lower, removedProviderKey)
 	}
+	b.WriteString(s)
 	return b.String()
 }
 
