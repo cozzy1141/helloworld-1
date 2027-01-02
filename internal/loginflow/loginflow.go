@@ -115,7 +115,35 @@ func ParseCapture(raw string, allowedDomains []string, now time.Time) (Capture, 
 	for _, name := range order {
 		cap.Cookies = append(cap.Cookies, kept[name])
 	}
+	// Formats carrying domain metadata must cover every required provider
+	// domain (e.g. muse.ai AND meta.com); a partial export would store a
+	// session that can never canary. Header format has no domain metadata
+	// and stays provider-scoped, proved by the adapter auth check instead.
+	if cap.Format != "header" {
+		if missing := missingRequiredDomain(cap, allowedDomains); missing != "" {
+			return Capture{}, stepErr("domain", "missing-domain",
+				"缺 %s 域的 cookie，请确认导出包含全部登录域", missing)
+		}
+	}
 	return cap, nil
+}
+
+// missingRequiredDomain returns the first required domain with no cookie,
+// or "" when every required domain is present.
+func missingRequiredDomain(cap Capture, required []string) string {
+	for _, want := range required {
+		present := false
+		for _, ck := range cap.Cookies {
+			if domainAllowed(ck.Domain, []string{want}) {
+				present = true
+				break
+			}
+		}
+		if !present {
+			return want
+		}
+	}
+	return ""
 }
 
 func domainAllowed(domain string, allowed []string) bool {
@@ -319,6 +347,15 @@ func (f Flow) Run(ctx context.Context, raw, channel string) (Result, error) {
 	if f.Canary != nil {
 		live, err := f.Canary.Check(ctx, acctID)
 		if err != nil {
+			// An auth-shaped canary failure means the stored cookie is
+			// expired/revoked: mark needs_auth, never keep showing the
+			// validate-time online state. The row stays for re-paste
+			// rotation; other failures stay unknown, not fake-alive.
+			if isAuthFailure(err) {
+				res.AuthState = "needs_auth"
+			} else if res.AuthState == "online" {
+				res.AuthState = "unknown"
+			}
 			return res, stepErr("canary", "failed", "canary 未通过：%v", err)
 		}
 		res.Canary = "pass"
@@ -336,6 +373,16 @@ func (f Flow) Run(ctx context.Context, raw, channel string) (Result, error) {
 		}
 	}
 	return res, nil
+}
+
+func isAuthFailure(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{"needs_auth", "401", "403", "unauthorized", "forbidden", "expired", "过期"} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // Bookmarklet returns the minimal capture bookmarklet: it copies

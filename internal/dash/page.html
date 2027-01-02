@@ -4753,6 +4753,7 @@ body.modal-open .content{overflow:hidden}
       +'<div class="act-row"><span>并发</span><span>'+esc(concTxt)+' · 在飞 '+esc(inflight)+'</span></div>'
       +'<div class="act-row"><span>最近 run</span><span>'+runCell+'</span></div>'
       +'<div class="act-row"><span>verdict</span><span class="act-verdict">'+esc(verdict||'UNKNOWN')+'</span></div>'
+      +actRelayRows(a)
       +'</div>'
       +'<div class="act-status" data-act-status></div>'
       +'<div class="act-ops">'
@@ -4760,6 +4761,20 @@ body.modal-open .content{overflow:hidden}
       +'<button class="btn primary" type="button" data-act-dispatch="'+esc(id)+'"'+(enabled?'':' disabled')+'>派发测试</button>'
       +'<button class="btn danger" type="button" data-act-del="'+esc(id)+'" data-act-name="'+esc(name)+'"'+(inflight>0?' disabled title="有在飞 run，回收完才能删除"':'')+'>删除</button>'
       +'</div></div>';
+  }
+  function actRelayRows(a){
+    var memTotal=actField(a,['last_runner_mem_total_mb']), memAvail=actField(a,['last_runner_mem_avail_mb']);
+    var cores=actField(a,['last_runner_cpu_cores']), peak=actField(a,['last_session_rss_peak_mb']);
+    var limit=actField(a,['last_parallel_limit']), limitState=actField(a,['last_parallel_limit_state']);
+    var relay=actField(a,['last_relay_action']), relayReason=actField(a,['last_relay_reason']);
+    var memTxt=(memAvail===null)?'UNKNOWN':(memAvail+' MB 可用 / '+(memTotal===null?'UNKNOWN':memTotal+' MB')+(cores===null?'':' · '+cores+' 核'));
+    var peakTxt=(peak===null)?'UNKNOWN':(peak+' MB');
+    var limitTxt=(limit===null||limitState!=='ok')?'UNKNOWN（样本不足）':String(limit);
+    var relayTxt=relay?(relay+(relayReason?' · '+relayReason:'')):'无接力';
+    return '<div class="act-row"><span>执行机内存</span><span>'+esc(memTxt)+'</span></div>'
+      +'<div class="act-row"><span>session RSS 峰值</span><span>'+esc(peakTxt)+'</span></div>'
+      +'<div class="act-row"><span>parallel 上限</span><span>'+esc(limitTxt)+'</span></div>'
+      +'<div class="act-row"><span>接力</span><span>'+esc(relayTxt)+'</span></div>';
   }
   function renderActions(v){
     var box=$('#actionsCards'), sub=$('#actionssub');
@@ -4869,6 +4884,11 @@ body.modal-open .content{overflow:hidden}
     el.className='notice'+(kind?(' '+kind):'');
     el.textContent=text||''; el.hidden=!text;
   }
+  function lfMaskEmail(email){
+    var s=String(email||''); var at=s.indexOf('@');
+    if(at<=0) return s;
+    return s.charAt(0)+'***'+s.slice(at);
+  }
   function renderLoginFlow(list){
     var box=$('#lfCards'), sub=$('#loginflowsub');
     if(!box) return;
@@ -4881,7 +4901,7 @@ body.modal-open .content{overflow:hidden}
     box.innerHTML=list.map(function(a){
       var quota=(a.quota_percent!==undefined&&a.quota_percent!==null)?(a.quota_percent+'%'):(a.quota_text||'UNKNOWN');
       var canary=a.canary==='pass'?'canary 通过':'canary '+esc(a.canary||'UNKNOWN');
-      return '<div class="act-card"><div class="act-head"><span class="act-name">'+esc(a.email||a.id)+'</span>'
+      return '<div class="act-card"><div class="act-head"><span class="act-name">'+esc(a.email?lfMaskEmail(a.email):a.id)+'</span>'
         +'<span class="tl-muted">'+esc(a.auth_state||'unknown')+' · quota '+esc(quota)+' · '+canary+'</span></div>'
         +'<div class="act-rows"><div class="act-row"><span>cred ref</span><span>'+esc(a.cred_ref||'')+'</span></div></div>'
         +'<div class="act-ops"><button class="btn danger" type="button" data-lf-del="'+esc(a.id)+'">删除</button></div></div>';
@@ -4913,12 +4933,13 @@ body.modal-open .content{overflow:hidden}
       if($('#lfPaste')) $('#lfPaste').value='';
       if(!r.ok||r.v.ok===false){
         var step=(r.v&&r.v.step)?('['+r.v.step+'] '):'';
+        if(r.v&&r.v.accounts) renderLoginFlow(r.v.accounts);
+        else if(r.v&&r.v.account) renderLoginFlow([r.v.account]);
         lfNotice(step+((r.v&&r.v.error)||('添加失败 HTTP '+r.status)),'danger');
-        if(r.v&&r.v.account) loadLoginFlow();
         return;
       }
       var a=r.v.account||{};
-      lfNotice('已添加 '+(a.email||a.id)+' · quota '+((a.quota_percent!==undefined&&a.quota_percent!==null)?a.quota_percent+'%':'UNKNOWN')+' · canary '+(a.canary==='pass'?'通过':a.canary),'success');
+      lfNotice('已添加 '+(a.email?lfMaskEmail(a.email):a.id)+' · quota '+((a.quota_percent!==undefined&&a.quota_percent!==null)?a.quota_percent+'%':'UNKNOWN')+' · canary '+(a.canary==='pass'?'通过':a.canary),'success');
       renderLoginFlow(r.v.accounts||[a]);
     }catch(e){
       if($('#lfPaste')) $('#lfPaste').value='';

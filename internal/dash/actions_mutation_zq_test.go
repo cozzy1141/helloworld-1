@@ -850,7 +850,7 @@ func TestZQActionsDispatchTestSuccessExact(t *testing.T) {
 	}
 
 	final := zqActPollDispatch(t, env, dispatchID)
-	zqActKeys(t, final, "account_id", "created_at", "dispatch_id", "error", "ok", "run_id", "run_url",
+	zqActKeys(t, final, "account_id", "created_at", "dispatch_id", "error", "ok", "relay", "run_id", "run_url",
 		"status", "task_id", "updated_at", "verdict")
 	if final["ok"] != true || final["status"] != "done" || final["verdict"] != "done" ||
 		final["task_id"] != "actions-canary" || final["account_id"] != acct.ID ||
