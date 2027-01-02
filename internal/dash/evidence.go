@@ -102,7 +102,12 @@ func (c *Collector) evidenceStore() *bridgedb.Store {
 // enable flag audit (state only, never the password). Dedupe by revision in
 // bridgedb makes same-revision restarts no-ops.
 func (c *Collector) recordStartupEvidence() {
-	if !c.evidenceConfigured() {
+	// Startup self-report is gated on explicit evidence configuration
+	// (recorder or EvidenceDBPath, which cmd/dash defaults on when the DB
+	// is enabled), not on BridgeDBSocket alone: a passive observer dash
+	// configured with the relay socket must stay write-free. Login/Actions
+	// evidence still uses the socket endpoint when configured.
+	if c.cfg.EvidenceRecorder == nil && strings.TrimSpace(c.cfg.EvidenceDBPath) == "" {
 		return
 	}
 	c.recordEvidence("wiring:dash", "wiring", "wired component=dash", nil)
