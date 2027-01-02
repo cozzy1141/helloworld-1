@@ -67,5 +67,31 @@
    "then": "中性文案禁Error红字",
    "red_cards": 0
   }
- ]
+ ],
+ "trace": {
+  "S1": [
+   "test_S1_happy_serial_merge_no_lost_pipeline_merged"
+  ],
+  "S2": [
+   "test_S2_boundary_empty_and_single_no_wait"
+  ],
+  "S3": [
+   "test_S3_error_kick_toxic_continue"
+  ],
+  "S4": [
+   "test_S4_wiring_event_sink_and_gate_events"
+  ],
+  "S5": [
+   "test_S5_regression_manual_merge_preserves_order"
+  ],
+  "S6": [
+   "test_S6_behavior_render_queue_order_and_badges"
+  ],
+  "S7": [
+   "test_S7_lifecycle_disable_enable_and_source_questions"
+  ],
+  "S8": [
+   "test_S8_presentation_empty_neutral_no_error"
+  ]
+ }
 }
