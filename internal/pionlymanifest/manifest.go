@@ -35,3 +35,5 @@ func Judge(m map[string]Entry, name, sha string) string {
 var keep2 = map[string]bool{"pi": true, "loader": true}
 
 func Prunable(name string) bool { return !keep2[name] }
+
+// keep2: pi + loader payloads survive image prune.
