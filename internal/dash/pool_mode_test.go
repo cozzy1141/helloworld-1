@@ -434,10 +434,19 @@ func TestNormalizeDataSourceModesExhaustive(t *testing.T) {
 
 func TestApplyPoolModesExhaustive(t *testing.T) {
 	applyPoolModes(nil, DefaultPoolModes()) // nil 总览不崩
-	ov := &OverviewSummary{Online: 9, Pools: []OverviewPool{{Pool: OverviewPoolKaggle, Online: 3}}}
+	ov := &OverviewSummary{Online: 9, DataSources: []DataSourceEnvelope{
+		{Source: "provider_status.kaggle", Expected: true, Status: DataSourceStatusNoData},
+		{Source: "backends_probe", Expected: true, Status: DataSourceStatusOK},
+	}, Pools: []OverviewPool{
+		{Pool: OverviewPoolKaggle, Online: 3},
+		{Pool: OverviewPoolLocal, Online: 6},
+	}}
 	applyPoolModes(ov, nil)
-	if ov.Online != 9 || len(ov.Pools) != 1 || ov.Pools[0].Mode != "" {
-		t.Fatalf("nil modes 总览原样: %+v", ov)
+	if ov.Online != 9 || len(ov.Pools) != 1 || ov.Pools[0].Pool != OverviewPoolLocal || ov.Pools[0].Mode != "" {
+		t.Fatalf("nil modes 亦删 kaggle 池、其余原样: %+v", ov)
+	}
+	if len(ov.DataSources) != 1 || ov.DataSources[0].Source != "backends_probe" {
+		t.Fatalf("nil modes 亦删 kaggle 信封: %+v", ov.DataSources)
 	}
 
 	ov = &OverviewSummary{
