@@ -1241,6 +1241,7 @@ body.modal-open .content{overflow:hidden}
         <button class="btn" id="noticeRetry" type="button">重试</button>
       </div>
       <section class="view" id="overview">
+        <div id="providerBadge" class="provider-badge neutral" aria-label="生效 provider">provider 探针未注入</div>
         <section class="status-panel" aria-label="运行概览">
           <div class="avail">
             <div class="avail-top">
@@ -4984,6 +4985,23 @@ body.modal-open .content{overflow:hidden}
 
   spy();
   tick();
+})();
+</script>
+<script>
+(function(){
+  // provider_fallback 只读呈现: 未注入中性空态, 真全挂才红; 不重跑 Decide/preflight。
+  function renderProviderBadge(){
+    fetch('api/state',{cache:'no-store'}).then(function(r){return r.json();}).then(function(st){
+      var entries=(st&&st.data_envelope)||[];
+      var entry=null;
+      for(var i=0;i<entries.length;i++){ if(entries[i]&&(entries[i].source==='provider_fallback'||entries[i].kind==='provider_fallback')){entry=entries[i];break;} }
+      var el=document.getElementById('providerBadge'); if(!el) return;
+      if(!entry){ el.className='provider-badge neutral'; el.textContent='provider 探针未注入'; return; }
+      el.className='provider-badge '+(entry.status==='error'?'error':(entry.status==='fallback'||entry.status==='degraded'?'warn':'ok'));
+      el.textContent=entry.detail||entry.text||'provider 探针未注入';
+    }).catch(function(){ /* 探针未注入/状态不可达保持中性空态 */ });
+  }
+  renderProviderBadge(); setInterval(renderProviderBadge,30000);
 })();
 </script>
 </body>
