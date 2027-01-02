@@ -118,7 +118,7 @@ func (s *Store) RecordChannelProbeTick(ctx context.Context, in ChannelProbeTick)
 			errCount++
 		}
 	}
-	return s.WithTx(ctx, func(tx *sql.Tx) error {
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO channel_probe_ticks
 			(tick_id,started_at_ms,finished_at_ms,interval_ms,mode,state_path,config_hash,
 			 results_total,ok_count,open_count,half_open_count,no_data_count,error_count,
@@ -143,6 +143,13 @@ func (s *Store) RecordChannelProbeTick(ctx context.Context, in ChannelProbeTick)
 		}
 		return nil
 	})
+	if err == nil {
+		// Checkpoint so immutable passive readers (dash badge, keeper)
+		// see this tick immediately instead of waiting for autocheckpoint;
+		// passive readers must never mutate state (no WAL sidecars).
+		_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return err
 }
 
 // ChannelProbeChannelView is one channel's latest-tick breaker view.
