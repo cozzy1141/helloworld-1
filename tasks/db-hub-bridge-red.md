@@ -29,3 +29,5 @@ cred KindData cbd_ grant分op裁决/执行侧零读/脱敏/审计fail-closed/kee
 broker /v1/data micro-batch+429背压+metrics六件+SQLITE_FULL、blobcas retention后启用、Litestream恢复、压测六场景。
 红测须对当前 main 失败(功能未实现),列失败名单;绿/蓝禁改测。
 true_row_keywords: db_hub_migrated,data_append_ok,data_backpressure_429,litestream_restore_ok
+
+retrigger: 1 (prev session run 53275295174 cancelled by concurrency)
