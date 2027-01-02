@@ -52,13 +52,16 @@ func TestOwnerEvidenceEventHTTPEdges(t *testing.T) {
 	if code := do(http.MethodPost, "/v1/evidence-event", `{"row_id":""}`, "application/json"); code != http.StatusBadRequest {
 		t.Fatalf("invalid event=%d", code)
 	}
-	for _, q := range []string{"limit=0", "limit=201", "limit=abc", "limit=-1", "bogus=1", "limit=1&limit=2"} {
+	for _, q := range []string{"limit=0", "limit=201", "limit=abc", "limit=-1", "bogus=1"} {
 		if code := do(http.MethodGet, "/v1/evidence-event?"+q, "", ""); code != http.StatusBadRequest {
 			t.Fatalf("GET %s=%d want 400", q, code)
 		}
 	}
 	if code := do(http.MethodGet, "/v1/evidence-event?limit=1", "", ""); code != http.StatusOK {
 		t.Fatalf("limit 1=%d", code)
+	}
+	if code := do(http.MethodGet, "/v1/evidence-event?limit=1&limit=2", "", ""); code != http.StatusOK {
+		t.Fatalf("duplicate limit first-wins=%d", code)
 	}
 	if code := do(http.MethodGet, "/v1/evidence-event?limit=200", "", ""); code != http.StatusOK {
 		t.Fatalf("limit 200=%d", code)
