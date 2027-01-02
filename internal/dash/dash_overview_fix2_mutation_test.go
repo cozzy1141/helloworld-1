@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/stickland1101/bridge/internal/bridgedb"
 )
 
 // Mutation-strengthening for fix2 branches (slow-lane gremlins gate).
@@ -246,5 +248,50 @@ func TestFix2ThreePoolExpectedMutation(t *testing.T) {
 	if snap.CodegConnections == nil || snap.CodegConnections.Status != string(SourceModeDisabled) ||
 		!strings.Contains(snap.CodegConnections.Detail, "停用·未接线") {
 		t.Fatalf("codeg disabled synthesis: %+v", snap.CodegConnections)
+	}
+}
+
+func TestFix2LeaseKindWhitelistMutation(t *testing.T) {
+	for _, kind := range []string{"colab", "modelscope", "leased"} {
+		_, cl := leaseFromDashLease(bridgedb.DashLease{LeaseID: "l1", Backend: "b1", Kind: kind, MetadataJSON: "{}"})
+		if cl == nil || cl.Kind != kind || cl.Backend != "b1" || cl.ID != "l1" {
+			t.Fatalf("kind %s must produce colab lease: %+v", kind, cl)
+		}
+	}
+	for _, kind := range []string{removedProviderKey, "resident", "device", ""} {
+		l, cl := leaseFromDashLease(bridgedb.DashLease{LeaseID: "l2", Backend: "b2", Kind: kind, MetadataJSON: "{}"})
+		if cl != nil {
+			t.Fatalf("kind %q must not produce colab lease: %+v", kind, cl)
+		}
+		if l.Key != "l2" || l.Backend != "b2" {
+			t.Fatalf("lease passthrough kind %q: %+v", kind, l)
+		}
+	}
+}
+
+func TestFix2ReconcileStaleNoDataSummaryMutation(t *testing.T) {
+	now := int64(1_800_000_000)
+	// No registry, no relay, codeg disabled: degraded with No Data labels,
+	// disabled source excluded from missing list.
+	disabled := &CodegConnections{Status: string(SourceModeDisabled), Detail: "停用·未接线"}
+	rc := buildSessionReconciliation(nil, "", nil, disabled, now)
+	if rc.OK || !rc.Degraded || rc.Mismatch {
+		t.Fatalf("missing sources degraded not mismatch: %+v", rc)
+	}
+	if !strings.Contains(rc.Summary, "对账降级") || !strings.Contains(rc.Summary, "No Data") {
+		t.Fatalf("summary labels: %q", rc.Summary)
+	}
+	if strings.Contains(rc.Summary, "Codeg") {
+		t.Fatalf("disabled codeg must not appear in summary: %q", rc.Summary)
+	}
+	// Stale registry (old UpdatedAt) degrades with 过期 label.
+	reg := &SessionRegistry{Known: true, Live: 1, LiveByPool: map[string]int64{OverviewPoolColab: 1}, UpdatedAt: now - 100000}
+	relay := &RelayState{Observed: true, Reported: true, Updated: now, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
+	rc = buildSessionReconciliation(reg, "", relay, disabled, now)
+	if rc.OK || !rc.Degraded {
+		t.Fatalf("stale registry degraded: %+v", rc)
+	}
+	if !strings.Contains(rc.Summary, "过期") && !strings.Contains(rc.Summary, "No Data") && !strings.Contains(rc.Summary, "Error") {
+		t.Fatalf("stale summary label: %q", rc.Summary)
 	}
 }
