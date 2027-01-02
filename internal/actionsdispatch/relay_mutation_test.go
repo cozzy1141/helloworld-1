@@ -219,3 +219,161 @@ func writeEnvelopeZip(w http.ResponseWriter, envelope string) {
 	_ = zw.Close()
 	_, _ = w.Write(buf.Bytes())
 }
+
+func TestRelayDecisionAlternateAndSuccessorGuards(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "a.json"))
+	a1, _ := store.Add(testAccount("cozzy1141"))
+	d := &Dispatcher{Store: store, Checkpoint: relayCP(), Attempt: 1}
+	if dec := d.relayDecision(a1, SignalRateLimited); dec.Action != "blocked_escalate" || dec.SwitchAccount {
+		t.Fatalf("single account 429: %+v", dec)
+	}
+	a2, _ := store.Add(testAccount("otheracct"))
+	if dec := d.relayDecision(a1, SignalRateLimited); dec.Action != "switch_account_successor" || !dec.SwitchAccount || dec.NextAttempt != 2 {
+		t.Fatalf("alternate 429: %+v", dec)
+	}
+	off := false
+	if _, err := store.Update(a2.ID, Patch{Enabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	if dec := d.relayDecision(a1, SignalRateLimited); dec.Action != "blocked_escalate" {
+		t.Fatalf("disabled alternate: %+v", dec)
+	}
+	if _, err := d.DispatchSuccessor(context.Background(), "other-task", "book", *relayCP()); err == nil {
+		t.Fatal("checkpoint task mismatch accepted")
+	}
+	if _, err := d.DispatchSuccessor(context.Background(), "relay-1", "  ", *relayCP()); err == nil {
+		t.Fatal("empty successor book accepted")
+	}
+	// done 优先于 attempt cap; wall switch 带双关键词
+	if dec := DecideRelay(RelayInput{Attempt: 3, Signal: SignalDone, Checkpoint: relayCP()}); dec.Action != "none" {
+		t.Fatalf("done at cap: %+v", dec)
+	}
+	dec := DecideRelay(RelayInput{Attempt: 1, Signal: SignalWall6h, Checkpoint: relayCP(), AlternateAccount: true})
+	if len(dec.Keywords) != 2 || dec.Keywords[0] != "relay_checkpoint" || dec.Keywords[1] != "relay_successor_dispatch" {
+		t.Fatalf("wall keywords: %+v", dec)
+	}
+}
+
+func TestPollTimeoutAndEnvelopeVariants(t *testing.T) {
+	mk := func(runsBody, artifactsBody, envelope string) (*httptest.Server, *Dispatcher) {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			p := r.URL.Path
+			switch {
+			case r.Method == http.MethodPut:
+				w.WriteHeader(201)
+				fmt.Fprint(w, `{"commit":{"sha":"abc123head"}}`)
+			case strings.Contains(p, "/actions/runs") && !strings.HasSuffix(p, "/artifacts"):
+				fmt.Fprint(w, runsBody)
+			case strings.HasSuffix(p, "/artifacts"):
+				fmt.Fprint(w, artifactsBody)
+			case p == "/dl/7":
+				writeEnvelopeZip(w, envelope)
+			default:
+				w.WriteHeader(404)
+			}
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+		store := NewStore(filepath.Join(t.TempDir(), "a.json"))
+		if _, err := store.Add(testAccount("cozzy1141")); err != nil {
+			t.Fatal(err)
+		}
+		return srv, &Dispatcher{Store: store, GitHubBase: srv.URL, PollInterval: time.Millisecond, MaxPolls: 2,
+			ResolveToken: func(ctx context.Context, ref, repo, branch string) (string, error) { return "tok", nil }}
+	}
+	completed := `{"workflow_runs":[{"id":4242,"status":"completed","conclusion":"success","head_sha":"abc123head","html_url":"https://example/run/4242"}]}`
+	art := ""
+	// poll 超时 -> unverified + relay successor (有 checkpoint)
+	_, d := mk(`{"workflow_runs":[{"id":4242,"status":"in_progress","head_sha":"abc123head"}]}`, `{"artifacts":[]}`, "")
+	d.Checkpoint, d.Attempt = relayCP(), 1
+	res, err := d.Dispatch(context.Background(), "relay-1", "book")
+	if err != nil || res.Verdict != "unverified" || res.Relay == nil || res.Relay.Action != "successor" {
+		t.Fatalf("poll timeout: %+v err=%v", res, err)
+	}
+	// done 无 runner 字段 -> Runner/ParallelLimit 皆 nil, 无 relay
+	art = `{"artifacts":[{"id":7,"name":"session-relay-1","archive_download_url":"PLACEHOLDER/dl/7"}]}`
+	srv, d := mk(completed, "", `{"task_id":"relay-1","verdict":"done"}`)
+	_ = srv
+	_ = art
+	// artifacts URL 需真实 host: 用 mk 的 srv 重建一遍
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodPut:
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"commit":{"sha":"abc123head"}}`)
+		case strings.Contains(p, "/actions/runs") && !strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, completed)
+		case strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, `{"artifacts":[{"id":7,"name":"session-relay-1","archive_download_url":"http://`+r.Host+`/dl/7"}]}`)
+		case p == "/dl/7":
+			writeEnvelopeZip(w, `{"task_id":"relay-1","verdict":"blocked","runner_mem_total_mb":16000,"runner_mem_avail_mb":14000,"runner_cpu_cores":4,"session_rss_peak_mb":1000}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	srv2 := httptest.NewServer(mux)
+	defer srv2.Close()
+	d.GitHubBase = srv2.URL
+	res, err = d.Dispatch(context.Background(), "relay-1", "scenario_ref: x\nbook")
+	if err != nil || res.Verdict != "blocked" || res.Relay != nil || res.Runner == nil || res.Runner.CPUCores != 4 {
+		t.Fatalf("blocked envelope: %+v err=%v", res, err)
+	}
+	// BDD gate: done + scenario_ref 但证据缺失 -> unverified + detail, runner 仍挂载
+	mux2 := http.NewServeMux()
+	mux2.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodPut:
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"commit":{"sha":"abc123head"}}`)
+		case strings.Contains(p, "/actions/runs") && !strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, completed)
+		case strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, `{"artifacts":[{"id":7,"name":"session-relay-1","archive_download_url":"http://`+r.Host+`/dl/7"}]}`)
+		case p == "/dl/7":
+			writeEnvelopeZip(w, `{"task_id":"relay-1","verdict":"done","runner_mem_total_mb":16000,"runner_mem_avail_mb":14000,"runner_cpu_cores":4,"session_rss_peak_mb":1000}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	srv3 := httptest.NewServer(mux2)
+	defer srv3.Close()
+	d.GitHubBase = srv3.URL
+	res, err = d.Dispatch(context.Background(), "relay-1", "scenario_ref: x\nbook")
+	if err != nil || res.Verdict != "unverified" || !strings.Contains(res.Detail, "bdd gate") || res.Runner == nil {
+		t.Fatalf("bdd gate envelope: %+v err=%v", res, err)
+	}
+}
+
+func TestRebuildAndLimitExactStrings(t *testing.T) {
+	cp := relayCP()
+	cp.Blocked = []string{"waiting cred"}
+	ctx, err := cp.RebuildContext("BOOK")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"task_id=relay-1 phase=green attempt=1", "- waiting cred",
+		"artifact:session-relay-1/patch.diff", "## 原任务书\nBOOK\n"} {
+		if !strings.Contains(ctx, want) {
+			t.Fatalf("ctx missing %q:\n%s", want, ctx)
+		}
+	}
+	r := ParallelLimit(14000, 1000, 3, 0.7)
+	if r.Reason != "floor(14000*0.70/1000)=9" || r.Samples != 3 {
+		t.Fatalf("limit reason: %+v", r)
+	}
+	if r := ParallelLimit(14000, 1000, 3, -1); r.SafetyFactor != 0.7 || r.Limit != 9 {
+		t.Fatalf("negative safety: %+v", r)
+	}
+	now := time.Unix(1799000000, 0).UTC()
+	d := DecideWatchdog(WatchdogInput{Status: "in_progress", Now: now, LastCheckpointAt: now.Add(-time.Hour), Threshold: 30 * time.Minute})
+	if !strings.Contains(d.Reason, "30m0s") || !d.RelayAfterCancelConfirm {
+		t.Fatalf("watchdog reason: %+v", d)
+	}
+	if d := DecideWatchdog(WatchdogInput{Status: "in_progress", Now: now}); d.RelayAfterCancelConfirm || len(d.Keywords) != 0 {
+		t.Fatalf("unknown watchdog fields: %+v", d)
+	}
+}
