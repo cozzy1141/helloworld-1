@@ -17,7 +17,7 @@ on:
       timeout_minutes: {description: "上限330", default: "60"}
 permissions: {contents: read}
 concurrency:
-  group: session-${{ inputs.task_id || 'push' }}-${{ github.sha }}
+  group: session-${{ inputs.task_id || github.sha }}
   cancel-in-progress: false
 jobs:
   session:
