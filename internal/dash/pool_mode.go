@@ -145,6 +145,13 @@ func (m PoolModes) active(key string) bool { return m.Mode(key) == SourceModeAct
 //   - queue/lane_queue 未观测（no_data）是预期空态，标停用不红（fix3；
 //     真 error 保留红，显式配置 active 尊重配置）；
 //   - active 源原样（真故障 error/no_data/stale 不吞）。
+// unobservedQueueSource 是 queue/lane_queue 未观测预期空态判定（含已标
+// disabled 的幂等重入）；真 error 不在此列，保留红。
+func unobservedQueueSource(e DataSourceEnvelope) bool {
+	return (e.Source == "queue" || e.Source == "lane_queue") && !e.Observed &&
+		(e.Status == DataSourceStatusNoData || e.Status == string(SourceModeDisabled))
+}
+
 func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []DataSourceEnvelope {
 	out := make([]DataSourceEnvelope, 0, len(envs))
 	for _, e := range envs {
@@ -162,9 +169,7 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 			// 转录路径缺失：预期无数据标停用（挂载接线见 compose/spec）。
 			mode = SourceModeDisabled
 		}
-		if (e.Source == "queue" || e.Source == "lane_queue") && !e.Observed &&
-			(e.Status == DataSourceStatusNoData || e.Status == string(SourceModeDisabled)) &&
-			mode == SourceModeActive && modes[e.Source] == "" {
+		if unobservedQueueSource(e) && mode == SourceModeActive && modes[e.Source] == "" {
 			// heavy-queue/lane 队列未部署或未观测：预期空态灰字停用（幂等：已标 disabled 再规范化不写回 active），
 			// 不计 No Data/Error 源（S8）；真 error 上面已排除。
 			mode = SourceModeDisabled
