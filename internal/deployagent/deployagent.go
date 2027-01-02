@@ -761,15 +761,20 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 	return a.finishWithEvents(rc, t, dec.Events)
 }
 
+// specDigest is the component's own digest, falling back to the
+// ticket digest only for direct callers that bypass resolution.
+func specDigest(spec ComponentSpec, t ClaimTicket) string {
+	if spec.Digest != "" {
+		return spec.Digest
+	}
+	return t.Digest
+}
+
 // recordDeployed marks each deployed component at its own digest.
 func (a *Agent) recordDeployed(st *State, done []deployedComp, t ClaimTicket) {
 	for _, dc := range done {
-		digest := dc.spec.Digest
-		if digest == "" {
-			digest = t.Digest
-		}
 		st.Components[dc.comp] = ComponentState{
-			Digest: digest, Container: dc.spec.Container,
+			Digest: specDigest(dc.spec, t), Container: dc.spec.Container,
 			UpdatedAt: a.now().UTC().Format(time.RFC3339),
 		}
 	}
@@ -781,11 +786,7 @@ func (a *Agent) recordDeployed(st *State, done []deployedComp, t ClaimTicket) {
 // container has been renamed, so the caller can roll back.
 func (a *Agent) deployOne(ctx context.Context, t ClaimTicket, comp string,
 	spec ComponentSpec) (*deployedComp, error) {
-	digest := spec.Digest
-	if digest == "" {
-		digest = t.Digest
-	}
-	ref := imageRepo(spec.Image) + "@" + digest
+	ref := imageRepo(spec.Image) + "@" + specDigest(spec, t)
 	if _, err := a.Runner.Run(ctx, "docker", "pull", ref); err != nil {
 		return nil, fmt.Errorf("pull %s: %w", ref, err)
 	}
