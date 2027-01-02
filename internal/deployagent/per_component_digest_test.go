@@ -183,6 +183,20 @@ func TestPerComponentDistinctDigests(t *testing.T) {
 		t.Fatalf("top-level receipt digest=%q prev=%q, want dash", rc.Digest, rc.PreviousDigest)
 	}
 	detail := receiptDetail(t, rc)
+	if detail["dash"]["container"] != "bridge-dash" ||
+		detail["relay"]["container"] != "bridge-relay" ||
+		detail["dash"]["image"] != "ghcr.io/cozzy1141/helloworld-bridge-control" {
+		t.Fatalf("components_detail identity=%v", detail)
+	}
+	rawReceipt, _ := json.Marshal(rc)
+	var generic map[string]any
+	if err := json.Unmarshal(rawReceipt, &generic); err != nil {
+		t.Fatal(err)
+	}
+	digests, ok := generic["component_digests"].(map[string]any)
+	if !ok || digests["dash"] != digestNew || digests["relay"] != digestRelay {
+		t.Fatalf("component_digests=%v", generic["component_digests"])
+	}
 	if detail["dash"]["digest"] != digestNew || detail["dash"]["previous_digest"] != digestPrev ||
 		detail["relay"]["digest"] != digestRelay || detail["relay"]["previous_digest"] != digestRelayPrev ||
 		detail["relay"]["image"] != "ghcr.io/cozzy1141/helloworld-bridge-relay" {
@@ -376,5 +390,33 @@ func TestLegacySharedImageTicketStillDeploys(t *testing.T) {
 	st := readState(t, a)
 	if st.Components["relay"].Digest != digestNew {
 		t.Fatalf("state=%+v", st.Components)
+	}
+}
+
+// S2 boundary: relay-only ticket mirrors relay at top level;
+// invalid per-component previous_digest is rejected, zero run.
+func TestRelayOnlyPrimaryAndInvalidPrevious(t *testing.T) {
+	tk := mutateMulti(t, func(m map[string]any) {
+		m["components"] = []any{"relay"}
+	})
+	r := &perCompRunner{exists: map[string]bool{"bridge-relay": true}}
+	a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r, okFetch)
+	seedMultiState(t, a, map[string]string{"relay": digestRelayPrev})
+	receipts, _ := a.RunOnce(context.Background())
+	if receipts[0].Status != "deployed" || receipts[0].Digest != digestRelay ||
+		receipts[0].PreviousDigest != digestRelayPrev {
+		t.Fatalf("relay-only receipt=%+v calls=\n%s", receipts[0], r.joined())
+	}
+
+	tk = mutateMulti(t, func(m map[string]any) {
+		specMap(m, "relay")["previous_digest"] = "latest"
+	})
+	r2 := &perCompRunner{exists: map[string]bool{"bridge-dash": true, "bridge-relay": true}}
+	a2, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r2, okFetch)
+	seedMultiState(t, a2, map[string]string{"dash": digestPrev, "relay": digestRelayPrev})
+	receipts, _ = a2.RunOnce(context.Background())
+	if receipts[0].Status != "rejected" || strings.Contains(r2.joined(), "docker run") ||
+		!strings.Contains(receipts[0].Reason, "relay") {
+		t.Fatalf("invalid previous receipt=%+v calls=\n%s", receipts[0], r2.joined())
 	}
 }
