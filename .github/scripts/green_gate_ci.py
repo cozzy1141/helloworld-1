@@ -339,6 +339,81 @@ def _bdd_envelope_fields(gate):
                     "scenario_ref": gate["scenario_ref"]}}
 
 
+# --- diff coverage instrument (R13 diff_pct) ---
+# 口径: diff 新增行中落在 go cover block 内的可执行 Go 行 (非 _test.go),
+# 被任一 count>0 block 覆盖者为分子; 空 diff/缺 profile/无可执行新增行
+# = UNKNOWN (diff_pct=None), 永不填 0 冒充实测.
+def diff_added_lines(diff_text):
+    """unified diff -> {repo-relative path: [added line numbers]}"""
+    added, cur, lineno = {}, None, None
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            cur = line[6:].strip()
+        elif line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            lineno = int(m.group(1)) if m else None
+        elif cur is not None and lineno is not None:
+            if line.startswith("+") and not line.startswith("+++"):
+                added.setdefault(cur, []).append(lineno); lineno += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                pass
+            elif line.startswith("\\"):
+                pass
+            else:
+                lineno += 1
+    return added
+
+def parse_cover_profile(profile_text):
+    """go cover profile -> {profile path: [(start_line, end_line, count)]}"""
+    blocks = {}
+    for line in (profile_text or "").splitlines():
+        m = re.match(r"^(.+):(\d+)\.\d+,(\d+)\.\d+ \d+ (\d+)$", line.strip())
+        if m:
+            blocks.setdefault(m.group(1), []).append(
+                (int(m.group(2)), int(m.group(3)), int(m.group(4))))
+    return blocks
+
+def diff_coverage(diff_text, profile_text):
+    added = {f: ls for f, ls in diff_added_lines(diff_text).items()
+             if f.endswith(".go") and not f.endswith("_test.go")}
+    blocks = parse_cover_profile(profile_text)
+    if not added or not blocks:
+        return {"status": "UNKNOWN", "diff_pct": None, "covered": 0,
+                "total": 0, "per_file": {}}
+    covered = total = 0
+    per_file = {}
+    for f, lines in sorted(added.items()):
+        # profile 路径带 module 前缀, 按后缀对齐 repo 相对路径
+        fblocks = [b for p, bs in blocks.items()
+                   if p == f or p.endswith("/" + f) for b in bs]
+        fc = ft = 0
+        for ln in lines:
+            hit = [c for (s, e, c) in fblocks if s <= ln <= e]
+            if hit:
+                ft += 1; fc += 1 if any(c > 0 for c in hit) else 0
+        if ft:
+            per_file[f] = {"covered": fc, "total": ft}
+            covered += fc; total += ft
+    if not total:
+        return {"status": "UNKNOWN", "diff_pct": None, "covered": 0,
+                "total": 0, "per_file": {}}
+    return {"status": "measured",
+            "diff_pct": round(covered / total * 100, 2),
+            "covered": covered, "total": total, "per_file": per_file}
+
+def diff_cover_gate(base, profile_path="/tmp/diff-cover.out"):
+    """caller: git diff base...HEAD + cand_test cover profile -> ci-envelope diff_pct."""
+    diff = run(f"git diff {base}...HEAD", timeout=120, stage="diff-cover-diff")
+    profile = None
+    try:
+        profile = Path(profile_path).read_text()
+    except Exception:
+        profile = None
+    dc = diff_coverage(diff["out"], profile)
+    print(f"diff_cover status={dc['status']} diff_pct={dc['diff_pct']} "
+          f"covered={dc['covered']}/{dc['total']}", flush=True)
+    return dc
+
 def emit(verdict, failures, extra=None):
     """静默结论出口: envelope ok/verdict+失败明细, VERDICT行, verdict文件, 恒rc0."""
     env = {"ok": verdict == "pass", "verdict": verdict, "failures": failures,
@@ -398,7 +473,7 @@ def main_inner():
         }.items()}
         cand_vet, prop = f["cand_vet"].result(), f["prop"].result()
     # acp-remote timing测忌三路并行负载: 全量test独占runner串行跑
-    cand_test = run("go test ./...", ".", 600, "test-cand")
+    cand_test = run("go test -coverpkg=./... -coverprofile=/tmp/diff-cover.out ./...", ".", 600, "test-cand")
     empty = {"out": "", "rc": 0, "cmd": "skipped-cand-clean", "dur_s": 0}
     base_vet = base_test = empty
     want_base = needs_base(vet_findings(cand_vet["out"])) or needs_base(test_fails(cand_test["out"]))
@@ -421,6 +496,7 @@ def main_inner():
     cmds.append(prop)
     prop_status = property_status(prop["rc"], prop["out"])
     py, sc, td = extra_gates(base, cmds)
+    dc = diff_cover_gate(base)
     bdd = bdd_gate(base=base, row_id=os.environ.get("ROW_ID", ""))
     # 变异: gremlins 对改动包, 阈值门
     threshold = float(os.environ.get("MUTATION_THRESHOLD", "90"))
@@ -450,6 +526,7 @@ def main_inner():
                           "fail_context": cand_test.get("fail_context") or fail_context(cand_test["out"])},
            "property": {"status": prop_status, "rc": prop["rc"]},
            "mutation": mut, "python_tests": py, "skip_cover": sc,
+           "diff_cover": dc, "diff_pct": dc["diff_pct"],
            **_bdd_envelope_fields(bdd),
            "trunk_gate_11": td, "wiring": _wiring(),
            "commands": [{k: c[k] for k in ("cmd", "rc", "dur_s")} for c in cmds],
