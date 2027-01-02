@@ -10,6 +10,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -148,14 +149,6 @@ func ReadProviderFallbackLatest(ctx context.Context, dbPath string, nowMS, maxAg
 }
 
 func isNoSuchTable(err error) bool {
-	return err != nil && contains(err.Error(), "no such table")
+	return strings.Contains(err.Error(), "no such table")
 }
 
-func contains(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
-}
