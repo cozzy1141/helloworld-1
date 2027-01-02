@@ -23,3 +23,4 @@ S5 regression: Givenenvelope裁决列缓存与DB不一致 When读裁决 Then以D
 S6 behavior: Givenkeeper REPORT呈现裁决 When打开/读REPORT Then截图可指认gate verdict字样与event_id, 文本断言命中keeper_gate_event_applied
 S7 lifecycle: Given裁决事件数据源注册态 When停用DB消息/恢复 Then四问齐: 谁注册(keeper)/谁移除(主会话决策)/移除后呈现UNKNOWN不填0/恢复后事件续写不改写历史
 S8 presentation: Given无裁决事件预期空态 When读呈现面 Then中性文案禁Error红字, 真故障(DB不可达)才红且标UNKNOWN
+<!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
