@@ -35,7 +35,7 @@
 # binary sha256 matches artifact SHA256SUMS; else shadowing failed.
 #
 # Cache (2026-12-27): per-target GHA cache scope (bridge-<target>, so the
-# four matrix jobs stop evicting each other from the shared 10GB repo cache)
+# five matrix jobs stop evicting each other from the shared 10GB repo cache)
 # plus a GHCR registry cache (bridge-<target>:buildcache, mode=max) that
 # survives GHA cache eviction and is shared across branches/runners.
 # Registry cache is written only on non-PR builds of pushed targets:
