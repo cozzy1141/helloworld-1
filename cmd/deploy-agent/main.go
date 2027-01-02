@@ -29,6 +29,8 @@ func run(args []string, getenv func(string) string, stderr io.Writer) int {
 	claimDir := fs.String("claim-dir", cfg.ClaimDir, "file claim directory")
 	receiptDir := fs.String("receipt-dir", cfg.ReceiptDir, "receipt directory")
 	statePath := fs.String("state", cfg.StatePath, "deployed state file")
+	gateEvents := fs.String("gate-events", cfg.GateEventsPath, "gate_events.jsonl persistent surface")
+	trunk := fs.String("trunk", cfg.ExpectedTrunk, "expected claim trunk (empty accepts any, events still carry trunk)")
 	disableFile := fs.String("disable-file", cfg.DisableFile, "disable switch file")
 	healthzURL := fs.String("healthz-url", cfg.HealthzURL, "canary healthz URL")
 	dashURL := fs.String("dash-url", cfg.DashURL, "canary dash URL")
@@ -40,6 +42,7 @@ func run(args []string, getenv func(string) string, stderr io.Writer) int {
 
 	cfg.SourceKind, cfg.ClaimDir, cfg.ReceiptDir = *source, *claimDir, *receiptDir
 	cfg.StatePath, cfg.DisableFile = *statePath, *disableFile
+	cfg.GateEventsPath, cfg.ExpectedTrunk = *gateEvents, *trunk
 	cfg.HealthzURL, cfg.DashURL, cfg.DashNeedle = *healthzURL, *dashURL, *dashNeedle
 	cfg.Once, cfg.Interval = *once, *interval
 
