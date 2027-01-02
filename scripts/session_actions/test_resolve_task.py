@@ -234,5 +234,25 @@ class BddGate(unittest.TestCase):
             suffix2 = rt.bdd_prompt_suffix(fm2, v)
             self.assertIn("S6", suffix2)
 
+    def test_examples_expand_trace_units(self):
+        scen = [dict(s) for s in self.SCEN]
+        scen[0]["examples"] = [{"a": 1}, {"a": 2}, {"a": 3}]
+        with tempfile.TemporaryDirectory() as d:
+            self._ws(d, scen=scen,
+                     trace={"S1": ["t1"], "S6": ["t6"],
+                            "S7": ["t7"], "S8": ["t8"]})
+            v = rt.validate_bdd(d, self._fm(scen=scen))
+            self.assertEqual(v["scenario_count"], 4)
+            self.assertEqual(v["trace_total"], 6)
+            self.assertEqual(v["trace_bound"], 4)
+            self.assertAlmostEqual(v["trace_coverage"], 66.67)
+            self.assertIn("S1", v["trace_gaps"])
+            self._ws(d, scen=scen,
+                     trace={"S1": ["t1a", "t1b", "t1c"], "S6": ["t6"],
+                            "S7": ["t7"], "S8": ["t8"]})
+            v2 = rt.validate_bdd(d, self._fm(scen=scen))
+            self.assertEqual(v2["trace_coverage"], 100.0)
+            self.assertEqual(v2["trace_gaps"], [])
+
 if __name__ == "__main__":
     unittest.main()
