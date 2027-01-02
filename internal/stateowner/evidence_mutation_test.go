@@ -37,8 +37,8 @@ func TestOwnerEvidenceEventHTTPEdges(t *testing.T) {
 	if code := do(http.MethodPost, "/v1/evidence-event", valid, "application/json"); code != http.StatusOK {
 		t.Fatalf("valid POST=%d", code)
 	}
-	if code := do(http.MethodPost, "/v1/evidence-event", valid, "application/json; charset=utf-8"); code != http.StatusOK {
-		t.Fatalf("json charset POST=%d", code)
+	if code := do(http.MethodPost, "/v1/evidence-event", valid, "application/json; charset=utf-8"); code != http.StatusUnsupportedMediaType {
+		t.Fatalf("json charset POST=%d want strict 415", code)
 	}
 	if code := do(http.MethodPost, "/v1/evidence-event", valid, "text/plain"); code != http.StatusUnsupportedMediaType {
 		t.Fatalf("wrong ctype=%d", code)
@@ -82,7 +82,10 @@ func TestOwnerEvidenceClientOversizeRejected(t *testing.T) {
 	if _, err := c.ListEvidenceEvents(context.Background(), -1); err == nil {
 		t.Fatal("negative limit must be rejected")
 	}
-	if _, err := c.ListEvidenceEvents(context.Background(), 0); err == nil {
-		t.Fatal("zero limit must be rejected")
+	if _, err := c.ListEvidenceEvents(context.Background(), 0); err != nil {
+		t.Fatalf("zero limit means server default: %v", err)
+	}
+	if _, err := c.ListEvidenceEvents(context.Background(), 201); err == nil {
+		t.Fatal("limit 201 must be rejected client-side")
 	}
 }

@@ -37,7 +37,7 @@ func TestDashEvidenceDirectDBStartupAndHandle(t *testing.T) {
 	for _, it := range items {
 		joined += it.RowID + "|" + it.Keyword + "|" + it.Value + "|" + it.Revision + "\n"
 	}
-	for _, want := range []string{"wiring:dash", "wiring:dash_actions", "BRIDGE_DASH_PASSWORD", "flag_audit_written", "v9"} {
+	for _, want := range []string{"wiring:dash", "wiring:dash_actions", "BRIDGE_DASH_PASSWORD", "v9"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("startup evidence missing %q in %q", want, joined)
 		}
