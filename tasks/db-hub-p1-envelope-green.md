@@ -9,26 +9,21 @@ S6 behavior ui/infra/deploy必填 Then写截图可指认物 PASS须snapshot/Play
 (R13 门, infra/deploy 免 mutation/property);
 回执首行注明 test-writing 已读 + 本行 change_kind + 必需类清单。
 change_kind=infra 必需类 integration/acceptance/regression
-then_hash: 86dca280001f9067a01a5902591222605ca3fb5a208671ed3d7e8053fc99ad12
-then_hash注: keeper _kt_then_hash 规范(id/kind/then.strip, sort_keys compact)复算全64hex,
-与 task-table 锚 86dca280001f 前缀一致; 红任务书曾用全文hash 071cbabb... 非规范锚, 以本值为准, 执行者不改Then。
-scenarios指针: scenarios/db-hub-p1-envelope.scenarios.json scenario_count=8 author=main-20270102
-example_mapping: rules=['游标幂等不重计','整包zstd跨文件字典','畸形隔离不入表'] examples=['日增501触发告警','重复收割不重计'] open_questions=[] 红卡=0
-bdd-trace: S1 happy->test_harvest_incremental_cursor_keyword_and_zero_drift; S2 boundary->test_harvest_daily_boundary_500_501_and_empty_delta; S3 error->test_harvest_quarantine_isolation_and_idempotent_replay; S4 wiring->test_harvest_result_shape_supports_keeper_db_segment; S5 regression->test_legacy_replay_same_batch_matches_cursor_without_reapply; S6 behavior->test_harvest_result_shape_supports_keeper_db_segment; S7 lifecycle->test_cursor_lifecycle_restore_resumes_without_gap_or_duplicate; S8 presentation->test_expected_empty_is_neutral_and_alert_only_on_overlimit; 另 test_reconcile_six_dimensions_all_equal_and_missing_keys_zero, test_bundle_unbundle_zstd_roundtrip_nonempty
-true_row_keywords: [envelope_cursor_harvest]
+then_hash: 071cbabb0e2406c818b05df4dc7f709625f855943b56f3b5099acfc28cf76298
+scenarios指针: scenarios/db-hub-p1-envelope.scenarios.json scenario_count=8
+example_mapping: rules=[游标幂等不重计, 整包zstd跨文件字典, 畸形隔离不入表] examples=[日增501触发告警, 重复收割不重计] open_questions=[] 红卡=0
+红段: run 53282248115 verdict=红 9 tests FAILED errors=9 (envelope_cursor 不存在)
+冻结测: scripts/db_hub/test_envelope_cursor.py sha256=e3699633916b22d8facbebdd4098164286b6dc30fac403538dc28313d99346a7 已随本commit入仓, 禁改一字。
+场景表全文 (执行者不改Then): 见 scenarios/db-hub-p1-envelope.scenarios.json S1-S8
+(happy/boundary/error/wiring/regression/behavior/lifecycle/presentation)。
 
-红判: run 53282248115 artifact session-db-hub-p1-envelope-red-red verdict=红,
-9测 FAILED errors=9 (ModuleNotFoundError: envelope_cursor), 冻结测
-scripts/db_hub/test_envelope_cursor.py sha256 e3699633916b22d8facbebdd4098164286b6dc30fac403538dc28313d99346a7
-已落 feature-agent-test 同路径。绿段禁改测 (一字不改, 改测=打回)。
-
-任务: 最小实现 scripts/db_hub/envelope_cursor.py 使冻结9测全绿:
-- harvest(files, cursor) 入库计数对账零差, evidence keyword envelope_cursor_harvest, 游标单调;
-- 日增>500 超限告警, 空增量游标不回退, 流量预算口径按测;
-- 畸形隔离点名不入表, 重复指纹幂等不重计;
-- reconcile 六维对账, bundle/unbundle zstd 跨文件字典往返;
-- keeper DB段结果形, lifecycle 停用恢复游标续收不重不漏, 预期空态中性仅超限告警。
-跑 python3 -m unittest scripts.db_hub.test_envelope_cursor (或 discover) 全绿后
-推 feat/db-hub-p1-envelope-20270102 分支开 PR 到 feature-bridge, envelope 带
-then_hash+rgb(red=53282248115,green=本run)+head_sha+ci.ok (green-gate 实证, 不自称绿)。
-生产真行 (evidence_events envelope_cursor_harvest L2+L3) 部署后另判, 本段不冒充 done。
+任务: 只创建 scripts/db_hub/envelope_cursor.py 实现, 使冻结测全绿:
+- harvest(files, cursor) -> {inserted, quarantined, cursor, alert, keyword}:
+  非dict/缺fingerprint 畸形隔离计数不入cursor; 已在cursor或同批重复不重计;
+  cursor 返回 list 单调不回退; 新入库>500 alert=True 否则False;
+  keyword="envelope_cursor_harvest"。
+- reconcile(file_counts, db_counts) -> candidate/applied/unknown/skipped/mismatch/gate_events 六维差值(file-db), 缺键按0。
+- bundle_zstd(files)/unbundle_zstd(data): 整包 JSON+zstd 往返一致 (含空批非空bytes);
+  zstd 优先 stdlib compression.zstd (py3.14), 次选 zstandard 模块, 都无则 ImportError 明示, 禁假压缩。
+禁改测试/scenarios/tasks。写完运行 python3 -m unittest discover -s scripts/db_hub -v
+须 9 tests OK, 回复贴结果。真行关键词: envelope_cursor_harvest
