@@ -1,0 +1,763 @@
+// Package deployagent is the pull-type deploy agent for pipeline scheme C
+// (pipeline-deploy-agent, 2027-01-02): it polls deploy claim tickets,
+// pulls the ticket image by digest pin, swaps containers keeping the old
+// one as <name>-bak, runs canary checks (healthz / dash page / true-row
+// persistent surface) and writes a persistent receipt
+// (pipeline_deploy_ok / pipeline_rollback). On any canary failure it
+// rolls back to the bak container automatically.
+//
+// Claim tickets align with keeper-state/pipeline.py build_claim_ticket
+// (trunk/sha/image/digest/previous_digest/components/
+// unsupported_components/dash_env_file/canary_checks, no secrets).
+// broker /v1/data is not wired yet: FileClaimSource reads a local claim
+// directory, BrokerClaimSource is an explicit not-wired stub that never
+// fakes success.
+package deployagent
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	EventDeployOK = "pipeline_deploy_ok"
+	EventRollback = "pipeline_rollback"
+)
+
+var digestRe = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// ValidateDigest accepts only sha256:<64 lowercase hex>; tags such as
+// latest are rejected so a claim can never deploy a moving target.
+func ValidateDigest(d string) error {
+	if !digestRe.MatchString(d) {
+		return fmt.Errorf("digest %q is not sha256:<64hex> (tag/latest rejected)", d)
+	}
+	return nil
+}
+
+// ComponentSpec overrides how one component maps to a container.
+// Empty fields fall back to the registry / ticket values.
+type ComponentSpec struct {
+	Container string   `json:"container,omitempty"`
+	Image     string   `json:"image,omitempty"`
+	RunArgs   []string `json:"run_args,omitempty"`
+	Command   []string `json:"command,omitempty"`
+}
+
+// ClaimTicket is one deploy claim (pipeline.py build_claim_ticket shape,
+// plus optional component_specs for scratch/canary containers).
+type ClaimTicket struct {
+	Kind                  string                   `json:"kind"`
+	TicketID              string                   `json:"ticket_id"`
+	Channel               string                   `json:"channel,omitempty"`
+	RowID                 string                   `json:"row_id,omitempty"`
+	Trunk                 string                   `json:"trunk,omitempty"`
+	Repo                  string                   `json:"repo,omitempty"`
+	Branch                string                   `json:"branch,omitempty"`
+	SHA                   string                   `json:"sha,omitempty"`
+	Image                 string                   `json:"image"`
+	Digest                string                   `json:"digest"`
+	PreviousDigest        string                   `json:"previous_digest,omitempty"`
+	Components            []string                 `json:"components"`
+	UnsupportedComponents []string                 `json:"unsupported_components,omitempty"`
+	DashEnvFile           string                   `json:"dash_env_file,omitempty"`
+	CanaryChecks          []string                 `json:"canary_checks,omitempty"`
+	Rollback              string                   `json:"rollback,omitempty"`
+	ComponentSpecs        map[string]ComponentSpec `json:"component_specs,omitempty"`
+
+	sourcePath string // file claim origin, for Ack rename
+}
+
+// Receipt is the persistent deploy verdict written per claim.
+type Receipt struct {
+	Event                 string          `json:"event"`
+	Status                string          `json:"status"` // deployed|noop|rolled_back|unsupported|rejected|failed
+	TicketID              string          `json:"ticket_id"`
+	RowID                 string          `json:"row_id,omitempty"`
+	Trunk                 string          `json:"trunk,omitempty"`
+	SHA                   string          `json:"sha,omitempty"`
+	Image                 string          `json:"image,omitempty"`
+	Digest                string          `json:"digest,omitempty"`
+	PreviousDigest        string          `json:"previous_digest,omitempty"`
+	Components            []string        `json:"components,omitempty"`
+	UnsupportedComponents []string        `json:"unsupported_components,omitempty"`
+	Canary                map[string]bool `json:"canary,omitempty"`
+	Noop                  bool            `json:"noop,omitempty"`
+	Reason                string          `json:"reason,omitempty"`
+	TS                    string          `json:"ts"`
+}
+
+// ComponentState records the digest currently deployed for a component.
+type ComponentState struct {
+	Digest    string `json:"digest"`
+	Container string `json:"container,omitempty"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+}
+
+// State is the agent-local deployed-digest record (noop judgement).
+type State struct {
+	Components   map[string]ComponentState `json:"components"`
+	UpdatedAt    string                    `json:"updated_at,omitempty"`
+	LastEvent    string                    `json:"last_event,omitempty"`
+	LastTicketID string                    `json:"last_ticket_id,omitempty"`
+}
+
+// Runner executes external commands (docker); injected for tests.
+type Runner interface {
+	Run(ctx context.Context, name string, args ...string) (string, error)
+}
+
+// ExecRunner is the production Runner backed by exec.Command.
+type ExecRunner struct{}
+
+func (ExecRunner) Run(ctx context.Context, name string, args ...string) (string, error) {
+	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("%s %s: %w: %s",
+			name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+// Fetcher reads a canary URL; injected for tests.
+type Fetcher func(ctx context.Context, url string) (status int, body string, err error)
+
+// HTTPFetcher is the production Fetcher.
+func HTTPFetcher(ctx context.Context, url string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return 0, "", err
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return resp.StatusCode, string(data), err
+}
+
+// ClaimSource supplies claim tickets and acknowledges consumed ones.
+type ClaimSource interface {
+	Claims(ctx context.Context) ([]ClaimTicket, error)
+	Ack(ctx context.Context, t ClaimTicket) error
+}
+
+// FileClaimSource reads *.json claim tickets from a local directory.
+// Ack renames the claim file to <name>.done (kept as evidence).
+// A missing directory is the neutral no-claim state, not an error.
+type FileClaimSource struct{ Dir string }
+
+func (s *FileClaimSource) Claims(context.Context) ([]ClaimTicket, error) {
+	entries, err := os.ReadDir(s.Dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+			names = append(names, e.Name())
+		}
+	}
+	sort.Strings(names)
+	var claims []ClaimTicket
+	for _, name := range names {
+		path := filepath.Join(s.Dir, name)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("claim %s: %w", name, err)
+		}
+		var t ClaimTicket
+		if err := json.Unmarshal(data, &t); err != nil {
+			return nil, fmt.Errorf("claim %s: %w", name, err)
+		}
+		t.sourcePath = path
+		claims = append(claims, t)
+	}
+	return claims, nil
+}
+
+func (s *FileClaimSource) Ack(_ context.Context, t ClaimTicket) error {
+	if t.sourcePath == "" {
+		return nil
+	}
+	return os.Rename(t.sourcePath, t.sourcePath+".done")
+}
+
+// ErrBrokerNotWired marks the broker /v1/data claim channel as not yet
+// connected; it must surface as an explicit error, never fake success.
+var ErrBrokerNotWired = errors.New("broker /v1/data claim source not wired")
+
+// BrokerClaimSource is the reserved broker /v1/data source (stub).
+type BrokerClaimSource struct{ Endpoint string }
+
+func (s *BrokerClaimSource) Claims(context.Context) ([]ClaimTicket, error) {
+	return nil, ErrBrokerNotWired
+}
+
+func (s *BrokerClaimSource) Ack(context.Context, ClaimTicket) error {
+	return ErrBrokerNotWired
+}
+
+// DefaultRegistry maps supported components to containers. mcp has no
+// deploy path (pipeline.py UNSUPPORTED_COMPONENTS) and unknown
+// components are likewise unsupported, never default-deployable.
+func DefaultRegistry() map[string]ComponentSpec {
+	return map[string]ComponentSpec{
+		"dash":    {Container: "bridge-dash"},
+		"relay":   {Container: "bridge-relay"},
+		"control": {Container: "bridge-cred-broker"},
+	}
+}
+
+// Agent consumes claim tickets and deploys them.
+type Agent struct {
+	Source      ClaimSource
+	Runner      Runner
+	Registry    map[string]ComponentSpec
+	ReceiptDir  string
+	StatePath   string
+	Disabled    bool
+	DisableFile string
+	HealthzURL  string
+	DashURL     string
+	DashNeedle  string
+	Fetch       Fetcher
+
+	CanaryAttempts int
+	CanaryInterval time.Duration
+	Sleep          func(time.Duration)
+	Now            func() time.Time
+	Logf           func(format string, args ...any)
+}
+
+func (a *Agent) logf(format string, args ...any) {
+	if a.Logf != nil {
+		a.Logf(format, args...)
+	}
+}
+
+func (a *Agent) now() time.Time {
+	if a.Now != nil {
+		return a.Now()
+	}
+	return time.Now()
+}
+
+func (a *Agent) disabled() bool {
+	if a.Disabled {
+		return true
+	}
+	if a.DisableFile != "" {
+		if _, err := os.Stat(a.DisableFile); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// RunOnce polls the claim source once and processes every claim.
+// Disabled: claims are not consumed, only queued in the log (S7).
+// No claim: neutral idle log, no Error (S8).
+func (a *Agent) RunOnce(ctx context.Context) ([]Receipt, error) {
+	if a.disabled() {
+		a.logf("deploy-agent: disabled, claim 排队等待恢复 (keeper SSH 兜底一周期)")
+		return nil, nil
+	}
+	claims, err := a.Source.Claims(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(claims) == 0 {
+		a.logf("deploy-agent: no claim (idle)")
+		return nil, nil
+	}
+	var receipts []Receipt
+	for _, t := range claims {
+		rc := a.process(ctx, t)
+		receipts = append(receipts, rc)
+		if err := a.Source.Ack(ctx, t); err != nil {
+			a.logf("deploy-agent: ack %s failed: %v", t.TicketID, err)
+		}
+	}
+	return receipts, nil
+}
+
+func (a *Agent) registry() map[string]ComponentSpec {
+	if a.Registry != nil {
+		return a.Registry
+	}
+	return DefaultRegistry()
+}
+
+func (a *Agent) specFor(t ClaimTicket, comp string) ComponentSpec {
+	spec := a.registry()[comp]
+	if override, ok := t.ComponentSpecs[comp]; ok {
+		if override.Container != "" {
+			spec.Container = override.Container
+		}
+		if override.Image != "" {
+			spec.Image = override.Image
+		}
+		if override.RunArgs != nil {
+			spec.RunArgs = override.RunArgs
+		}
+		if override.Command != nil {
+			spec.Command = override.Command
+		}
+	}
+	if spec.Image == "" {
+		spec.Image = t.Image
+	}
+	return spec
+}
+
+func (a *Agent) loadState() State {
+	st := State{Components: map[string]ComponentState{}}
+	data, err := os.ReadFile(a.StatePath)
+	if err == nil {
+		_ = json.Unmarshal(data, &st)
+		if st.Components == nil {
+			st.Components = map[string]ComponentState{}
+		}
+	}
+	return st
+}
+
+func (a *Agent) saveState(st State) error {
+	st.UpdatedAt = a.now().UTC().Format(time.RFC3339)
+	if err := os.MkdirAll(filepath.Dir(a.StatePath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := a.StatePath + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, a.StatePath)
+}
+
+// writeReceipt persists the receipt (file + receipts.jsonl append) so
+// the true-row keyword lands on a persistent surface, not stdout.
+func (a *Agent) writeReceipt(rc Receipt) {
+	if err := os.MkdirAll(a.ReceiptDir, 0o755); err != nil {
+		a.logf("deploy-agent: receipt dir: %v", err)
+		return
+	}
+	data, err := json.MarshalIndent(rc, "", "  ")
+	if err != nil {
+		return
+	}
+	name := "receipt-" + rc.TicketID + ".json"
+	if rc.TicketID == "" {
+		name = "receipt-" + a.now().UTC().Format("20060102T150405") + ".json"
+	}
+	if err := os.WriteFile(filepath.Join(a.ReceiptDir, name),
+		append(data, '\n'), 0o644); err != nil {
+		a.logf("deploy-agent: write receipt: %v", err)
+	}
+	line, _ := json.Marshal(rc)
+	f, err := os.OpenFile(filepath.Join(a.ReceiptDir, "receipts.jsonl"),
+		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		a.logf("deploy-agent: receipts.jsonl: %v", err)
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
+}
+
+func (a *Agent) finish(rc Receipt) Receipt {
+	rc.TS = a.now().UTC().Format(time.RFC3339)
+	a.writeReceipt(rc)
+	a.logf("%s", StatusLine(rc))
+	return rc
+}
+
+type deployedComp struct {
+	comp string
+	spec ComponentSpec
+	had  bool // an old container was renamed to <name>-bak
+}
+
+func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
+	rc := Receipt{
+		TicketID: t.TicketID, RowID: t.RowID, Trunk: t.Trunk, SHA: t.SHA,
+		Image: t.Image, Digest: t.Digest, PreviousDigest: t.PreviousDigest,
+		UnsupportedComponents: append([]string{}, t.UnsupportedComponents...),
+	}
+	if t.Kind != "" && t.Kind != "pipeline_deploy_claim" {
+		rc.Status, rc.Reason = "rejected", "unknown claim kind "+t.Kind
+		return a.finish(rc)
+	}
+	if err := ValidateDigest(t.Digest); err != nil {
+		rc.Status, rc.Reason = "rejected", err.Error()
+		return a.finish(rc)
+	}
+	var supported []string
+	for _, comp := range t.Components {
+		if _, ok := a.registry()[comp]; ok {
+			supported = append(supported, comp)
+		} else if !contains(rc.UnsupportedComponents, comp) {
+			rc.UnsupportedComponents = append(rc.UnsupportedComponents, comp)
+		}
+	}
+	rc.Components = supported
+	if len(supported) == 0 {
+		rc.Status = "unsupported"
+		rc.Reason = "no supported component (mcp/unknown have no deploy path)"
+		return a.finish(rc)
+	}
+
+	st := a.loadState()
+	var todo []string
+	for _, comp := range supported {
+		if st.Components[comp].Digest != t.Digest {
+			todo = append(todo, comp)
+		}
+	}
+	if len(todo) == 0 {
+		rc.Canary = a.canary(ctx, t)
+		if allTrue(rc.Canary) {
+			rc.Event, rc.Status, rc.Noop = EventDeployOK, "noop", true
+		} else {
+			rc.Status, rc.Noop = "noop_canary_failed", true
+			rc.Reason = "same digest already deployed but canary failed: " +
+				failedChecks(rc.Canary)
+		}
+		return a.finish(rc)
+	}
+
+	var done []deployedComp
+	for _, comp := range todo {
+		spec := a.specFor(t, comp)
+		dc, err := a.deployOne(ctx, t, comp, spec)
+		if dc != nil {
+			done = append(done, *dc)
+		}
+		if err != nil {
+			a.rollback(ctx, done)
+			if len(done) > 0 {
+				rc.Event, rc.Status = EventRollback, "rolled_back"
+			} else {
+				rc.Status = "failed"
+			}
+			rc.Reason = err.Error()
+			return a.finish(rc)
+		}
+	}
+
+	rc.Canary = a.canary(ctx, t)
+	if !allTrue(rc.Canary) {
+		a.rollback(ctx, done)
+		rc.Event, rc.Status = EventRollback, "rolled_back"
+		rc.Reason = "canary failed: " + failedChecks(rc.Canary)
+		return a.finish(rc)
+	}
+	for _, dc := range done {
+		st.Components[dc.comp] = ComponentState{
+			Digest: t.Digest, Container: dc.spec.Container,
+			UpdatedAt: a.now().UTC().Format(time.RFC3339),
+		}
+	}
+	st.LastEvent, st.LastTicketID = EventDeployOK, t.TicketID
+	if err := a.saveState(st); err != nil {
+		rc.Status, rc.Reason = "failed", "save state: "+err.Error()
+		return a.finish(rc)
+	}
+	rc.Event, rc.Status = EventDeployOK, "deployed"
+	return a.finish(rc)
+}
+
+// deployOne pulls image@digest and swaps one container, keeping the old
+// as <name>-bak. A non-nil deployedComp is returned once the old
+// container has been renamed, so the caller can roll back.
+func (a *Agent) deployOne(ctx context.Context, t ClaimTicket, comp string,
+	spec ComponentSpec) (*deployedComp, error) {
+	ref := spec.Image + "@" + t.Digest
+	if _, err := a.Runner.Run(ctx, "docker", "pull", ref); err != nil {
+		return nil, fmt.Errorf("pull %s: %w", ref, err)
+	}
+	dc := &deployedComp{comp: comp, spec: spec}
+	name := spec.Container
+	bak := name + "-bak"
+	if a.containerExists(ctx, name) {
+		if a.containerExists(ctx, bak) {
+			_, _ = a.Runner.Run(ctx, "docker", "stop", bak)
+			if _, err := a.Runner.Run(ctx, "docker", "rm", bak); err != nil {
+				return nil, fmt.Errorf("remove old bak %s: %w", bak, err)
+			}
+		}
+		_, _ = a.Runner.Run(ctx, "docker", "stop", name)
+		if _, err := a.Runner.Run(ctx, "docker", "rename", name, bak); err != nil {
+			return nil, fmt.Errorf("rename %s to %s: %w", name, bak, err)
+		}
+		dc.had = true
+	}
+	args := []string{"run", "-d", "--name", name, "--restart", "unless-stopped"}
+	if (comp == "dash" || strings.Contains(name, "dash")) && t.DashEnvFile != "" {
+		// dash 密码门: 重建必带 --env-file (2027-01-02 教训)
+		args = append(args, "--env-file", t.DashEnvFile)
+	}
+	args = append(args, spec.RunArgs...)
+	args = append(args, ref)
+	args = append(args, spec.Command...)
+	if _, err := a.Runner.Run(ctx, "docker", args...); err != nil {
+		return dc, fmt.Errorf("run %s: %w", name, err)
+	}
+	return dc, nil
+}
+
+func (a *Agent) containerExists(ctx context.Context, name string) bool {
+	_, err := a.Runner.Run(ctx, "docker", "inspect", name)
+	return err == nil
+}
+
+// rollback stops/removes new containers and restores bak containers.
+func (a *Agent) rollback(ctx context.Context, done []deployedComp) {
+	for i := len(done) - 1; i >= 0; i-- {
+		name := done[i].spec.Container
+		_, _ = a.Runner.Run(ctx, "docker", "stop", name)
+		_, _ = a.Runner.Run(ctx, "docker", "rm", name)
+		if done[i].had {
+			bak := name + "-bak"
+			if _, err := a.Runner.Run(ctx, "docker", "rename", bak, name); err == nil {
+				_, _ = a.Runner.Run(ctx, "docker", "start", name)
+			}
+		}
+	}
+}
+
+// canary runs the ticket's checks (default healthz/dash/true_row) with
+// retries. Unknown check names fail closed.
+func (a *Agent) canary(ctx context.Context, t ClaimTicket) map[string]bool {
+	checks := t.CanaryChecks
+	if len(checks) == 0 {
+		checks = []string{"healthz", "dash", "true_row"}
+	}
+	attempts := a.CanaryAttempts
+	if attempts <= 0 {
+		attempts = 5
+	}
+	sleep := a.Sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	result := map[string]bool{}
+	for _, check := range checks {
+		ok := false
+		for i := 0; i < attempts && !ok; i++ {
+			if i > 0 {
+				sleep(a.CanaryInterval)
+			}
+			ok = a.canaryOne(ctx, check)
+		}
+		result[check] = ok
+	}
+	return result
+}
+
+func (a *Agent) canaryOne(ctx context.Context, check string) bool {
+	fetch := a.Fetch
+	if fetch == nil {
+		fetch = HTTPFetcher
+	}
+	switch check {
+	case "healthz":
+		status, _, err := fetch(ctx, a.HealthzURL)
+		return err == nil && status == http.StatusOK
+	case "dash":
+		status, body, err := fetch(ctx, a.DashURL)
+		if err != nil || (status != http.StatusOK && status != http.StatusUnauthorized) {
+			return false
+		}
+		if a.DashNeedle == "" {
+			return len(body) > 0
+		}
+		return strings.Contains(body, a.DashNeedle)
+	case "true_row":
+		// Persistent-surface probe: the receipt directory must accept
+		// and read back the true-row keyword (receipts land there).
+		if err := os.MkdirAll(a.ReceiptDir, 0o755); err != nil {
+			return false
+		}
+		probe := filepath.Join(a.ReceiptDir, ".true-row-probe")
+		if err := os.WriteFile(probe, []byte(EventDeployOK+"\n"), 0o644); err != nil {
+			return false
+		}
+		data, err := os.ReadFile(probe)
+		_ = os.Remove(probe)
+		return err == nil && strings.Contains(string(data), EventDeployOK)
+	default:
+		return false
+	}
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func allTrue(m map[string]bool) bool {
+	for _, v := range m {
+		if !v {
+			return false
+		}
+	}
+	return true
+}
+
+func failedChecks(m map[string]bool) string {
+	var bad []string
+	for k, v := range m {
+		if !v {
+			bad = append(bad, k)
+		}
+	}
+	sort.Strings(bad)
+	return strings.Join(bad, ",")
+}
+
+// StatusLine is the human-pointable deploy status (S6): digest short
+// code + canary badge; noop/idle wording stays neutral (S8).
+func StatusLine(rc Receipt) string {
+	short := rc.Digest
+	if len(short) > 19 {
+		short = short[:19]
+	}
+	switch rc.Status {
+	case "noop":
+		return fmt.Sprintf("pipeline: 无变化（同 digest %s）canary %s",
+			short, canaryBadge(rc.Canary))
+	case "deployed":
+		return fmt.Sprintf("%s %s %s canary %s",
+			EventDeployOK, rc.Trunk, short, canaryBadge(rc.Canary))
+	case "rolled_back":
+		return fmt.Sprintf("%s %s %s reason=%s",
+			EventRollback, rc.Trunk, short, rc.Reason)
+	case "unsupported":
+		return "pipeline: unsupported " +
+			strings.Join(rc.UnsupportedComponents, ",")
+	default:
+		return strings.TrimSpace(fmt.Sprintf("pipeline: %s %s %s",
+			rc.Status, short, rc.Reason))
+	}
+}
+
+func canaryBadge(m map[string]bool) string {
+	if len(m) == 0 {
+		return "n/a"
+	}
+	var parts []string
+	for _, k := range []string{"healthz", "dash", "true_row"} {
+		if v, ok := m[k]; ok {
+			mark := "ok"
+			if !v {
+				mark = "FAIL"
+			}
+			parts = append(parts, k+"="+mark)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// Config wires the agent from environment (production caller: cmd).
+type Config struct {
+	SourceKind  string
+	ClaimDir    string
+	ReceiptDir  string
+	StatePath   string
+	DisableFile string
+	Disabled    bool
+	HealthzURL  string
+	DashURL     string
+	DashNeedle  string
+	BrokerURL   string
+	Once        bool
+	Interval    time.Duration
+}
+
+// ConfigFromEnv reads DEPLOY_AGENT_* settings with production defaults.
+func ConfigFromEnv(getenv func(string) string) Config {
+	base := "/home/collin/.local/state/bridge/deploy-agent"
+	cfg := Config{
+		SourceKind:  "file",
+		ClaimDir:    filepath.Join(base, "claims"),
+		ReceiptDir:  filepath.Join(base, "receipts"),
+		StatePath:   filepath.Join(base, "state.json"),
+		DisableFile: filepath.Join(base, "disabled"),
+		HealthzURL:  "http://127.0.0.1:8767/healthz",
+		DashURL:     "http://127.0.0.1:8767/",
+		Interval:    30 * time.Second,
+	}
+	if v := getenv("DEPLOY_AGENT_SOURCE"); v != "" {
+		cfg.SourceKind = v
+	}
+	if v := getenv("DEPLOY_AGENT_CLAIM_DIR"); v != "" {
+		cfg.ClaimDir = v
+	}
+	if v := getenv("DEPLOY_AGENT_RECEIPT_DIR"); v != "" {
+		cfg.ReceiptDir = v
+	}
+	if v := getenv("DEPLOY_AGENT_STATE"); v != "" {
+		cfg.StatePath = v
+	}
+	if v := getenv("DEPLOY_AGENT_DISABLE_FILE"); v != "" {
+		cfg.DisableFile = v
+	}
+	if v := getenv("DEPLOY_AGENT_HEALTHZ_URL"); v != "" {
+		cfg.HealthzURL = v
+	}
+	if v := getenv("DEPLOY_AGENT_DASH_URL"); v != "" {
+		cfg.DashURL = v
+	}
+	cfg.DashNeedle = getenv("DEPLOY_AGENT_DASH_NEEDLE")
+	cfg.BrokerURL = getenv("DEPLOY_AGENT_BROKER_URL")
+	cfg.Disabled = getenv("DEPLOY_AGENT_DISABLED") == "1"
+	cfg.Once = getenv("DEPLOY_AGENT_ONCE") == "1"
+	if v := getenv("DEPLOY_AGENT_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			cfg.Interval = d
+		}
+	}
+	return cfg
+}
+
+// NewAgent builds the production agent for this config.
+func (c Config) NewAgent() *Agent {
+	var src ClaimSource
+	if c.SourceKind == "broker" {
+		src = &BrokerClaimSource{Endpoint: c.BrokerURL}
+	} else {
+		src = &FileClaimSource{Dir: c.ClaimDir}
+	}
+	return &Agent{
+		Source: src, Runner: ExecRunner{}, Registry: DefaultRegistry(),
+		ReceiptDir: c.ReceiptDir, StatePath: c.StatePath,
+		Disabled: c.Disabled, DisableFile: c.DisableFile,
+		HealthzURL: c.HealthzURL, DashURL: c.DashURL, DashNeedle: c.DashNeedle,
+		Fetch: HTTPFetcher, CanaryAttempts: 5, CanaryInterval: 3 * time.Second,
+	}
+}
