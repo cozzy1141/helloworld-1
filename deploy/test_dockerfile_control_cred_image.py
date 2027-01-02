@@ -69,7 +69,7 @@ _LANE_ONLY = ("cred-git-helper",)
 # Binaries that belong to the control image only.
 _CONTROL_ONLY = ("acp-remote",)
 # Stages whose binary set must not change: acp-remote is control-only.
-_NON_CONTROL_STAGES = ("relay", "executor", "lane", "a2a-server")
+_NON_CONTROL_STAGES = ("relay", "executor", "lane", "a2a-server", "control-slim")
 _FORBIDDEN_ENV = (
     "BRIDGE_CRED_DISPATCH",
     "BRIDGE_CRED_LEASE_BOOTSTRAP",
@@ -124,10 +124,17 @@ def _stages(text):
 
 
 def _stage_text(text, name):
-    for stage in _stages(text):
-        if stage[0] == name:
-            return "\n".join(stage[1])
-    return ""
+    # Resolve stage aliases: `FROM compile-src AS build` carries no
+    # instructions of its own; the compile RUNs live in compile-src.
+    stages = {s[0]: s for s in _stages(text) if s[0]}
+    seen = set()
+    parts = []
+    while name in stages and name not in seen:
+        seen.add(name)
+        stage = stages[name]
+        parts.append("\n".join(stage[1]))
+        name = stage[2]
+    return "\n".join(reversed(parts))
 
 
 def _dockerfile_errors(text):
@@ -395,8 +402,8 @@ class ControlComposeTest(unittest.TestCase):
                 "    profiles: [\"cred-broker\"]\n"
                 "    environment:\n      BRIDGE_CRED_DISPATCH: \"on\"\n"),
             "existing service profile": (
-                "  relay:\n    <<: *control-image\n",
-                "  relay:\n    <<: *control-image\n    profiles: [\"x\"]\n"),
+                "  relay:\n    <<: *control-slim-image\n",
+                "  relay:\n    <<: *control-slim-image\n    profiles: [\"x\"]\n"),
             "lease service unprofiled": (
                 '    profiles: ["cred-lease"]\n', ""),
             "lease service token argv": (

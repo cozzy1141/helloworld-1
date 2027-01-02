@@ -1,0 +1,109 @@
+{
+ "row_id": "db-hub-p1-envelope",
+ "scenario_author": "main-20270102",
+ "then_hash": "86dca280001f9067a01a5902591222605ca3fb5a208671ed3d7e8053fc99ad12",
+ "then_hash_note": "keeper _kt_then_hash canonical full64, prefix matches table anchor 86dca280001f; table re-anchor keeper/main",
+ "scenario_count": 8,
+ "example_mapping": {
+  "rules": [
+   "游标幂等不重计",
+   "整包zstd跨文件字典",
+   "畸形隔离不入表"
+  ],
+  "examples": [
+   "日增501触发告警",
+   "重复收割不重计"
+  ],
+  "open_questions": []
+ },
+ "true_row_keywords": [
+  "envelope_cursor_harvest"
+ ],
+ "change_kind": "infra",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "envelope/handles 文件流在产",
+   "when": "游标增量收割入库,整包 zstd(跨文件字典实测39x)传输",
+   "then": "入库计数与文件数对账零差,evidence_events 写 envelope_cursor_harvest;游标单调推进"
+  },
+  {
+   "id": "S2",
+   "kind": "boundary",
+   "given": "envelope 日增临界500/501,空增量",
+   "when": "收割一轮",
+   "then": "日增>500 机器触发超限告警;增量流量全期<2MB/日占预算0.02%;空增量游标不回退"
+  },
+  {
+   "id": "S3",
+   "kind": "error",
+   "given": "envelope 畸形/重复收割/游标丢失",
+   "when": "收割判读",
+   "then": "畸形隔离点名不入表,重复按指纹幂等不重计,游标丢失从对账基线重建不假销账"
+  },
+  {
+   "id": "S4",
+   "kind": "wiring",
+   "given": "生产 caller keeper harvest+Actions envelope artifact",
+   "when": "真入口收割一轮",
+   "then": "Actions envelope 入库并游标销账,keeper 一行 DB 段显示入库/销账数"
+  },
+  {
+   "id": "S5",
+   "kind": "regression",
+   "given": "旧 envelope 文件收割路径",
+   "when": "入库后重放同批",
+   "then": "销账结果与旧路径一致,无重复应用"
+  },
+  {
+   "id": "S6",
+   "kind": "behavior",
+   "given": "keeper 一行含 DB 段",
+   "when": "用户看 keeper 汇报",
+   "then": "一行可指认 envelope 入库数/游标位置/对账五数"
+  },
+  {
+   "id": "S7",
+   "kind": "lifecycle",
+   "given": "envelope 源注册态",
+   "when": "停用某 owner envelope 源后恢复",
+   "then": "四问齐:keeper 注册/主会话移除/移除后中性空态历史保留/恢复后游标续收不重不漏"
+  },
+  {
+   "id": "S8",
+   "kind": "presentation",
+   "given": "暂无新 envelope(预期)与日增>500(故障)",
+   "when": "打开 keeper 一行",
+   "then": "预期无数据中性禁Error;仅超限/对账差红并带数值"
+  }
+ ],
+ "trace": {
+  "S1": [
+   "test_harvest_incremental_cursor_keyword_and_zero_drift",
+   "test_bundle_unbundle_zstd_roundtrip_nonempty"
+  ],
+  "S2": [
+   "test_harvest_daily_boundary_500_501_and_empty_delta"
+  ],
+  "S3": [
+   "test_harvest_quarantine_isolation_and_idempotent_replay"
+  ],
+  "S4": [
+   "test_harvest_result_shape_supports_keeper_db_segment",
+   "test_reconcile_six_dimensions_all_equal_and_missing_keys_zero"
+  ],
+  "S5": [
+   "test_legacy_replay_same_batch_matches_cursor_without_reapply"
+  ],
+  "S6": [
+   "test_harvest_result_shape_supports_keeper_db_segment"
+  ],
+  "S7": [
+   "test_cursor_lifecycle_restore_resumes_without_gap_or_duplicate"
+  ],
+  "S8": [
+   "test_expected_empty_is_neutral_and_alert_only_on_overlimit"
+  ]
+ }
+}

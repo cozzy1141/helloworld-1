@@ -11,7 +11,10 @@
 # 停用：
 #   sudo rm -f /etc/cron.d/bridge-agent-reconcile
 #
-# 前提：容器镜像里已是包含 `bridge agent` 子命令的新二进制。重建镜像：
+# 前提：容器镜像里已是包含 `bridge agent` 子命令的新二进制。本 cron 必须
+# 用 full 镜像 bridge-control:local，不得切 control-slim：agent create 要
+# node/npm 装 adapter（internal/agents CheckNode + npm install），slim
+# 无 Node 运行时；dash 只写 ops 队列，执行在本一次性容器。重建镜像：
 #   sudo docker build -f deploy/docker/Dockerfile --target control \
 #        -t bridge-control:local .
 #

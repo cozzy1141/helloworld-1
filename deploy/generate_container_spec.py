@@ -21,6 +21,15 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_COMPOSE = ROOT / "deploy" / "docker" / "compose.control.yml"
 DEFAULT_OUT = ROOT / "deploy" / "docker" / "containers.spec.json"
 MIN_AGENT_VERSION = "0.1.0"
+# Image split (image-slim P2): a2a-server is the sole acp-bun consumer and
+# stays on the full control image; every other service runs control-slim.
+FULL_IMAGE_REPO = "ghcr.io/cozzy1141/helloworld-bridge-control"
+SLIM_IMAGE_REPO = "ghcr.io/cozzy1141/helloworld-bridge-control-slim"
+FULL_IMAGE_SERVICES = frozenset({"a2a-server"})
+
+
+def image_repo_for(service: str) -> str:
+    return FULL_IMAGE_REPO if service in FULL_IMAGE_SERVICES else SLIM_IMAGE_REPO
 
 # Runtime ordering is declarative data consumed by the agent; it is not a
 # hardcoded length/10-list check.  Profile-gated services are ordered last.
@@ -118,7 +127,7 @@ def build_spec(compose_path: Path) -> dict:
         entries[name] = {
             "service": name,
             "container_name": svc.get("container_name") or f"bridge-{name}",
-            "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+            "image_repo": image_repo_for(name),
             "profiles": profiles,
             "default_enabled": enabled,
             "env_files": [str(x) for x in env_files],
