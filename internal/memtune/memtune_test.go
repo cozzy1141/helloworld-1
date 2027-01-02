@@ -52,19 +52,25 @@ func TestApplyEnvOverrideWins(t *testing.T) {
 	}
 }
 
-func TestApplyEmptyEnvAlsoWins(t *testing.T) {
+// dash-broker-memory-opt S2/S3 改口径：空 env 不再算运维显式设置，
+// 回退默认并标 invalid_env（显式关闭改用 off，见 memtune_env_test.go）。
+func TestApplyEmptyEnvFallsBackToDefault(t *testing.T) {
 	oldLimit, oldGC := setMemoryLimit, setGCPercent
 	defer func() { setMemoryLimit, setGCPercent = oldLimit, oldGC }()
-	called := false
-	setMemoryLimit = func(int64) int64 { called = true; return 0 }
-	setGCPercent = func(int) int { called = true; return 0 }
+	var limitSet int64
+	var gcSet int
+	setMemoryLimit = func(n int64) int64 { limitSet = n; return 0 }
+	setGCPercent = func(n int) int { gcSet = n; return 0 }
 	env := map[string]string{"GOMEMLIMIT": "", "GOGC": " "}
 	r := apply(func(k string) (string, bool) {
 		v, ok := env[k]
 		return v, ok
 	}, Defaults{MemoryLimit: "96MiB", GCPercent: 75})
-	if !r.SkippedMemoryLimit || !r.SkippedGC || called {
-		t.Fatalf("present-but-empty env must win without touching runtime: %+v called=%v", r, called)
+	if r.SkippedMemoryLimit || r.SkippedGC || !r.InvalidEnvMemoryLimit || !r.InvalidEnvGC {
+		t.Fatalf("present-but-empty env must fall back to defaults: %+v", r)
+	}
+	if limitSet != 96<<20 || gcSet != 75 {
+		t.Fatalf("fallback defaults not applied: limit=%d gc=%d", limitSet, gcSet)
 	}
 }
 
