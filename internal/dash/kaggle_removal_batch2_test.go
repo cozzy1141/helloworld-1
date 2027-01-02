@@ -79,3 +79,15 @@ func TestKaggleRemovalBatch2ShadowPools(t *testing.T) {
 		t.Fatalf("shadow pools=%d want 2 (colab/local)", len(rep.Pools))
 	}
 }
+
+func TestKaggleRemovalBatch2NilModesDropEachKaggleEnvelope(t *testing.T) {
+	for _, src := range []string{"provider_status.kaggle", "three_pool.kaggle"} {
+		got := normalizeDataSourceModes([]DataSourceEnvelope{
+			{Source: src, Expected: true, Status: DataSourceStatusNoData},
+			{Source: "provider_status.colab", Expected: true, Status: DataSourceStatusOK},
+		}, nil)
+		if len(got) != 1 || got[0].Source != "provider_status.colab" {
+			t.Fatalf("nil modes 应删 %s 信封: %+v", src, got)
+		}
+	}
+}
