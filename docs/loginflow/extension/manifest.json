@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "LoginFlow cookie copy",
+  "version": "0.1.0",
+  "description": "Copy muse.ai + meta.com cookies to clipboard for bridge dash LoginFlow. No network requests.",
+  "permissions": ["cookies"],
+  "host_permissions": ["https://*.muse.ai/*", "https://*.meta.com/*"],
+  "action": {"default_popup": "popup.html"}
+}

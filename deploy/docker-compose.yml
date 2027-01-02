@@ -6,6 +6,12 @@ services:
   broker:
     image: "${BRIDGE_CONTROL_IMAGE:-ghcr.io/cozzy1141/helloworld-bridge-control:latest}"
     entrypoint: ["/usr/local/bin/cred-broker"]
+    environment:
+      # dash-broker-memory-opt: broker Go 软内存帽（与 compose.control.yml
+      # cred-broker 同口径）。回滚：BRIDGE_CRED_BROKER_GOMEMLIMIT=off
+      # BRIDGE_CRED_BROKER_GOGC=100 重启。
+      GOMEMLIMIT: "${BRIDGE_CRED_BROKER_GOMEMLIMIT:-64MiB}"
+      GOGC: "${BRIDGE_CRED_BROKER_GOGC:-50}"
     command:
       - -config
       - /home/bridge/.config/bridge/cred-broker.json
