@@ -99,6 +99,9 @@ func cmdFlagAudit(args []string) {
 		os.Exit(1)
 	}
 	fmt.Println(out)
+	if len(args) > 0 && args[0] == "pi-only-probe" {
+		fmt.Println(piOnlyProbeReport())
+	}
 	if len(args) > 0 && args[0] == "verdict-probe" {
 		fmt.Println(verdictProbeReport())
 	}
