@@ -59,15 +59,12 @@ func TestOverviewColabLanesRunningSessionsPositiveAndPoolSplit(t *testing.T) {
 	if colab.Sessions != 3 || colab.MaxSessions != 8 || colab.Sessions <= 0 {
 		t.Fatalf("Colab lanes 在跑时概览会话必须 >0 且按 provider 上报拆分: %+v", colab)
 	}
-	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
-	if kaggle.Online != 1 || kaggle.Sessions != 2 || kaggle.MaxSessions != 3 {
-		t.Fatalf("Kaggle 会话拆分不对: %+v", kaggle)
+	assertNoRemovedPool(t, ov)
+	if ov.Online != 2 || ov.Total != 2 || ov.Sessions != 3 || ov.Sessions <= 0 {
+		t.Fatalf("概览总计应对账为在线 2、会话 3（已移除源旧文件不计）: %+v", ov)
 	}
-	if ov.Online != 3 || ov.Total != 3 || ov.Sessions != 5 || ov.Sessions <= 0 {
-		t.Fatalf("概览总计应对账为在线 3、会话 5（colab 3 + kaggle 2）: %+v", ov)
-	}
-	if colab.Sessions+kaggle.Sessions != ov.Sessions {
-		t.Fatalf("分池会话之和应等于总览会话: colab=%d kaggle=%d ov=%d", colab.Sessions, kaggle.Sessions, ov.Sessions)
+	if colab.Sessions != ov.Sessions {
+		t.Fatalf("分池会话之和应等于总览会话: colab=%d ov=%d", colab.Sessions, ov.Sessions)
 	}
 }
 
@@ -90,22 +87,11 @@ func TestOverviewColabLanesLiveSessionsReconcilePerPool(t *testing.T) {
 		`{"provider":"colab","kind":"leased","updated_at":%d,"backends":[`+
 			`{"name":"colab-a","state":"active","health_ok":true,"sessions":{"active":9,"max":12}}`+
 			`],"events":[]}`, nowUnix))
-	writeProviderStatus(t, statusDir, "kaggle.json", fmt.Sprintf(
-		`{"provider":"kaggle","kind":"leased","updated_at":%d,"backends":[`+
-			`{"name":"kaggle-a","state":"healthy","health_ok":true,"sessions":{"active":8,"max":8}}`+
-			`],"events":[]}`, nowUnix))
-
 	evPath := filepath.Join(dir, "sessions.jsonl")
 	writeSessionEvents(t, evPath, []sessionlog.Event{
 		{TS: nowUnix - 30, ID: "s-colab", Kind: sessionlog.KindStart, Trace: "tr-colab"},
 		{TS: nowUnix - 29, ID: "s-colab", Kind: sessionlog.KindConnect, Backend: "colab-a", SID: "sid-colab", Trace: "tr-colab"},
 		{TS: nowUnix - 2, ID: "s-colab", Kind: sessionlog.KindHeartbeat, Backend: "colab-a", SID: "sid-colab", Trace: "tr-colab"},
-		{TS: nowUnix - 28, ID: "s-kaggle-1", Kind: sessionlog.KindStart, Trace: "tr-kaggle-1"},
-		{TS: nowUnix - 27, ID: "s-kaggle-1", Kind: sessionlog.KindConnect, Backend: "kaggle-a", SID: "sid-kaggle-1", Trace: "tr-kaggle-1"},
-		{TS: nowUnix - 2, ID: "s-kaggle-1", Kind: sessionlog.KindHeartbeat, Backend: "kaggle-a", SID: "sid-kaggle-1", Trace: "tr-kaggle-1"},
-		{TS: nowUnix - 26, ID: "s-kaggle-2", Kind: sessionlog.KindStart, Trace: "tr-kaggle-2"},
-		{TS: nowUnix - 25, ID: "s-kaggle-2", Kind: sessionlog.KindConnect, Backend: "kaggle-a", SID: "sid-kaggle-2", Trace: "tr-kaggle-2"},
-		{TS: nowUnix - 2, ID: "s-kaggle-2", Kind: sessionlog.KindHeartbeat, Backend: "kaggle-a", SID: "sid-kaggle-2", Trace: "tr-kaggle-2"},
 		{TS: nowUnix - 24, ID: "s-local", Kind: sessionlog.KindStart, Trace: "tr-local"},
 		{TS: nowUnix - 2, ID: "s-local", Kind: sessionlog.KindHeartbeat, Trace: "tr-local"},
 	})
@@ -131,7 +117,6 @@ func TestOverviewColabLanesLiveSessionsReconcilePerPool(t *testing.T) {
 	reg := snap.SessionRegistry
 	want := map[string]int64{
 		OverviewPoolColab:  1,
-		OverviewPoolKaggle: 2,
 		OverviewPoolLocal:  1,
 		OverviewPoolDevice: 0,
 	}
@@ -151,7 +136,7 @@ func TestOverviewColabLanesLiveSessionsReconcilePerPool(t *testing.T) {
 			t.Fatalf("概览池 %s live_sessions 应为 %d: %+v", pool, n, p)
 		}
 	}
-	if ov.Sessions != reg.Live || ov.Sessions != 4 || ov.Sessions <= 0 {
-		t.Fatalf("总览 sessions=%d 应等于 registry 实活=%d（colab1+kaggle2+local1）: %+v", ov.Sessions, reg.Live, ov)
+	if ov.Sessions != reg.Live || ov.Sessions != 2 || ov.Sessions <= 0 {
+		t.Fatalf("总览 sessions=%d 应等于 registry 实活=%d（colab1+local1）: %+v", ov.Sessions, reg.Live, ov)
 	}
 }

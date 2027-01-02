@@ -1663,7 +1663,7 @@ func (m *Manager) rankCandidates(cs []Candidate, remoteAllowed bool, estMB int64
 			})
 			return orderByRuntimeTier(list)
 		}
-		if m.Policy.Colab.PrefersStable() || m.Policy.Kaggle.PrefersStable() || m.Policy.ModelScope.PrefersStable() {
+		if m.Policy.Colab.PrefersStable() || m.Policy.ModelScope.PrefersStable() {
 			var stable, ephemeral []Candidate
 			for _, c := range list {
 				if c.IsLeasedRuntime() && m.Policy.LeasedRuntime(c.LeaseKind()).PrefersStable() {

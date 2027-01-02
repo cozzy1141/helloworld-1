@@ -327,6 +327,7 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
   line-height:1.4;
   white-space:nowrap;
 }
+[hidden]{display:none!important}
 .badge .dot{width:6px;height:6px;background:currentColor}
 .badge-success{background:var(--success-soft);color:var(--success)}
 .badge-danger{background:var(--danger-soft);color:var(--danger)}
@@ -359,7 +360,6 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
   background:var(--surface);
   box-shadow:var(--shadow-menu);
 }
-.menu[hidden]{display:none}
 .menu button{
   display:flex;
   align-items:center;
@@ -1261,12 +1261,12 @@ body.modal-open .content{overflow:hidden}
             <span class="sub" id="fSessSub">等待数据</span>
           </div>
           <div class="fact" id="factMem">
-            <span class="fact-label">主机内存</span>
+            <span class="fact-label">执行端内存</span>
             <strong id="fMem">—</strong>
             <span class="sub" id="fMemSub">等待画像</span>
           </div>
           <div class="fact" id="factLoad">
-            <span class="fact-label">主机负载</span>
+            <span class="fact-label">执行端负载</span>
             <strong id="fLoad">—</strong>
             <span class="sub" id="fLoadSub">等待画像</span>
           </div>
@@ -2648,9 +2648,11 @@ body.modal-open .content{overflow:hidden}
           '<span class="'+(rbad?'bad':'ok')+'" title="'+esc(rec.scope||'')+'">'+esc(rec.summary||'')+'</span>'+
           (rec.age_s!=null?'<span>age '+esc(rec.age_s)+'s</span>':'')+'</div>'+
           '<div class="recon-grid">'+rec.sources.map(function(src){
-            var bad=src.status!=='ok'||!!src.stale;
+            var neutral=src.status==='disabled'||src.status==='cold_standby';
+            var bad=!neutral&&(src.status!=='ok'||!!src.stale);
             var val=(src.status==='ok'&&src.count!=null)?String(src.count):
-              (src.status==='error'?'Error':src.status==='stale'?'Stale':'No Data');
+              (src.status==='disabled'?'停用':src.status==='cold_standby'?'冷备':
+              src.status==='error'?'Error':src.status==='stale'?'Stale':'No Data');
             var meta=[];
             if(src.age_s!=null) meta.push('age '+src.age_s+'s');
             if(src.stale) meta.push('stale');
@@ -2669,7 +2671,7 @@ body.modal-open .content{overflow:hidden}
           }).join('')+'</div>';
         if(rec.checks&&rec.checks.length){
           rh+='<div class="recon-checks">'+rec.checks.map(function(c){
-            return '<span class="recon-check'+(c.status!=='ok'?' is-bad':'')+'" title="'+esc(c.message||'')+'">'+esc(c.message||c.key)+'</span>';
+            return '<span class="recon-check'+(c.status==='mismatch'?' is-bad':'')+'" title="'+esc(c.message||'')+'">'+esc(c.message||c.key)+'</span>';
           }).join('')+'</div>';
         }
         rcEl.hidden=false;
@@ -2689,17 +2691,17 @@ body.modal-open .content{overflow:hidden}
     sessSub+=' · registry+转录增长，与任务槽分开';
     if(ov&&ov.sessions_age_s!=null) sessSub+=' · age '+ov.sessions_age_s+'s';
     sessSub+=dataWarn+(dataMissing?' · 数据源缺失':'')+((ov&&ov.data_source_stale)?' · 数据源过期/Stale':'')+(rec&&rec.summary?' · '+rec.summary:'');
-    jobSub+=dataWarn;
+    jobSub+=' · 仅 active 池'+dataWarn;
     setFact('Jobs',maxJobs?(act+' / '+maxJobs):'—',jobSub,(maxJobs||queuedN)?tone(queuedN?Math.min(100,jobPct+queuedN*20):jobPct):'');
     var sessFactVal=(ovSessStatus==='error')?'Error':
       ((ovSessStatus==='no_data'||(dataMissing&&!sess&&!maxSess))?'No Data':
       (maxSess?(sess+' / '+maxSess):(maxSessUnknown?(sess+' / —'):'—')));
     setFact('Sess',sessFactVal,sessSub,(recMismatch||dataMissing||ovSessStatus==='error')?'bad':(maxSess?tone(sessPct):''));
     setFact('Mem',live.length?(Math.round(memAvg)+'%'):'—',
-      live.length?(memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —'):'等待画像',
+      live.length?((memWorstName?'峰值 '+memWorstName+' '+Math.round(memWorst)+'%':'峰值 —')+' · '+live.length+' 台在线画像均值'):'等待画像',
       live.length?tone(memWorst):'');
     setFact('Load',live.length?loadAvg.toFixed(2):'—',
-      live.length?((cores||'?')+' 核 · '+live.length+' 台画像'):'等待画像',
+      live.length?((cores||'?')+' 核 · '+live.length+' 台在线画像均值'):'等待画像',
       live.length?tone(loadPct):'');
 
     var sc=st&&st.sched, sf=$('#factSched');

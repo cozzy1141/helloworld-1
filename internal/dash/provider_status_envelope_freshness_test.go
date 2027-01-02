@@ -15,9 +15,9 @@ import (
 // stale，年龄取已观测期望池里最旧（最差）的一个，并指出过期池。
 func TestProviderStatusEnvelopeStalePoolIsNotOK(t *testing.T) {
 	c, now := providerStatusEnvelopeFixture(t, true, true)
-	writeProviderStatus(t, c.cfg.ProviderStatusDir, "kaggle.json", fmt.Sprintf(
-		`{"provider":"kaggle","kind":"leased","updated_at":%d,"backends":[`+
-			`{"name":"kaggle-a","state":"healthy","health_ok":true,`+
+	writeProviderStatus(t, c.cfg.ProviderStatusDir, "colab.json", fmt.Sprintf(
+		`{"provider":"colab","kind":"leased","updated_at":%d,"backends":[`+
+			`{"name":"colab-a","state":"healthy","health_ok":true,`+
 			`"sessions":{"active":2,"max":4}}],"events":[]}`, now-3600))
 
 	snap := c.Refresh(context.Background())
@@ -35,17 +35,18 @@ func TestProviderStatusEnvelopeStalePoolIsNotOK(t *testing.T) {
 	if agg.AgeS == nil || *agg.AgeS < 3500 {
 		t.Fatalf("聚合年龄应取最旧期望池（约 3600s），不能用新鲜池掩盖: %+v", agg)
 	}
-	if !strings.Contains(agg.Detail, "stale=kaggle") {
+	if !strings.Contains(agg.Detail, "stale=colab") {
 		t.Fatalf("聚合明细应指出过期池: %q", agg.Detail)
 	}
 
-	kaggle := envelopeBySource(t, snap.DataSources, "provider_status.kaggle")
-	if kaggle.Status != DataSourceStatusStale {
-		t.Fatalf("过期 kaggle 明细应为 stale: %+v", kaggle)
-	}
 	colab := envelopeBySource(t, snap.DataSources, "provider_status.colab")
-	if colab.Status != DataSourceStatusOK {
-		t.Fatalf("新鲜 colab 明细不应被误标: %+v", colab)
+	if colab.Status != DataSourceStatusStale {
+		t.Fatalf("过期 colab 明细应为 stale: %+v", colab)
+	}
+	for _, e := range snap.DataSources {
+		if strings.Contains(e.Source, removedProviderKey) {
+			t.Fatalf("已移除源信封残留: %+v", e)
+		}
 	}
 }
 
@@ -96,7 +97,7 @@ func TestProviderStatusEnvelopeUnrelatedProviderIsNotObserved(t *testing.T) {
 	if agg.Status != DataSourceStatusNoData {
 		t.Fatalf("期望池全缺时聚合应为 no_data: %+v", agg)
 	}
-	if !strings.Contains(agg.Detail, "missing=colab,kaggle") {
-		t.Fatalf("聚合明细应指出缺 colab,kaggle: %q", agg.Detail)
+	if !strings.Contains(agg.Detail, "missing=colab") || strings.Contains(agg.Detail, removedProviderKey) {
+		t.Fatalf("聚合明细应只指出缺 colab: %q", agg.Detail)
 	}
 }

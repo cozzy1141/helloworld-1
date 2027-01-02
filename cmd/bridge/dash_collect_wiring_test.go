@@ -20,7 +20,6 @@ func TestDashCollectOptionsWiring(t *testing.T) {
 		BackendsPath:      "/tmp/backends.json",
 		LeasesPath:        "/tmp/leases.json",
 		ColabLeasePath:    "/tmp/colab-lease.json",
-		KaggleLeasePath:   "/tmp/kaggle-lease.json",
 		ModelScopeCNLease: "/tmp/modelscope-cn-lease.json",
 		ModelScopeLease:   "/tmp/modelscope-lease.json",
 		ModelScopeAILease: "/tmp/modelscope-ai-lease.json",
@@ -31,8 +30,9 @@ func TestDashCollectOptionsWiring(t *testing.T) {
 	// String options deliberately not sourced from dash flags here. Anything
 	// else that appears in dashcollect.Options must be wired or fail below.
 	unwired := map[string]string{
-		"Role":      "dashcollect.normalizeOptions supplies the default",
-		"InboxRoot": "supply alerts use the process default",
+		"Role":            "dashcollect.normalizeOptions supplies the default",
+		"InboxRoot":       "supply alerts use the process default",
+		"KaggleLeasePath": "removed source: dash no longer feeds it (fix2)",
 	}
 	legacyOnly := base
 	legacyOnly.ModelScopeCNLease = ""
@@ -53,7 +53,6 @@ func TestDashCollectOptionsWiring(t *testing.T) {
 				"BackendsPath":          tc.in.BackendsPath,
 				"LeasesPath":            tc.in.LeasesPath,
 				"ColabLeasePath":        tc.in.ColabLeasePath,
-				"KaggleLeasePath":       tc.in.KaggleLeasePath,
 				"ModelScopeLeasePath":   tc.wantCN,
 				"ModelScopeAILeasePath": tc.in.ModelScopeAILease,
 				"SessionsPath":          tc.in.SessionsPath,

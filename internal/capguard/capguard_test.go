@@ -57,7 +57,6 @@ func TestRegistryDefaultsZero(t *testing.T) {
 		{"sched.DefaultPolicy.Local.MaxLocalAdapters", int64(sp.Local.MaxLocalAdapters)},
 		{"sched.DefaultPolicy.Dynamic.Capacity", dynamicCapacity},
 		{"sched.DefaultPolicy.Colab.ReserveSlots", int64(sp.Colab.ReserveSlots)},
-		{"sched.DefaultPolicy.Kaggle.ReserveSlots", int64(sp.Kaggle.ReserveSlots)},
 		{"sched.DefaultPolicy.ModelScope.ReserveSlots", int64(sp.ModelScope.ReserveSlots)},
 		{"relay.DefaultMaxConns", int64(relay.DefaultMaxConns)},
 	}

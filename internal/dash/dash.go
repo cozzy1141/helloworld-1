@@ -188,9 +188,9 @@ type Backend struct {
 
 	// —— 运行时身份（DASH-IDENTITY）——
 	// RuntimeKind 是展示用的运行时类型：执行端上报的 runtime_kind 优先，
-	// 其次策略/backends.json 的配置 kind（kaggle/colab/modelscope/resident）。
+	// 其次策略/backends.json 的配置 kind（colab/modelscope/resident）。
 	// 它和 Kind 不是一回事：Kind 是卡片类别（server/colab/空），决定前端
-	// 渲染方式；RuntimeKind 只决定徽标文案——server 卡也要显示 "kaggle"。
+	// 渲染方式；RuntimeKind 只决定徽标文案。
 	RuntimeKind string `json:"runtime_kind,omitempty"`
 	// RuntimeID/Host 是执行端 /v1/health 自报的实例 id 与主机名。
 	RuntimeID string `json:"runtime_id,omitempty"`
@@ -454,7 +454,6 @@ type Config struct {
 	LeasesPath      string
 	// Colab 生命周期文件。空表示用 bridge 的标准路径（BRIDGE_COLAB_* 可覆盖）。
 	ColabLeasePath        string
-	KaggleLeasePath       string
 	ModelScopeCNLeasePath string
 	ModelScopeAILeasePath string
 	LeaseParamsPath       string
@@ -906,7 +905,6 @@ func (c *Collector) Snapshot() Snapshot {
 		Registry:                  c.snap.SessionRegistry,
 		Providers:                 c.snap.Providers,
 		CheckColabProviderSource:  c.cfg.PoolModes == nil || c.cfg.PoolModes.active(OverviewPoolColab),
-		CheckKaggleProviderSource: c.cfg.PoolModes == nil || c.cfg.PoolModes.active(OverviewPoolKaggle),
 		PoolModes:                 c.cfg.PoolModes,
 		DataSources:               c.snap.DataSources,
 		Reconcile:                 c.snap.SessionReconcile,
@@ -1024,7 +1022,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 	byName := make(map[string]router.Row, len(rows))
 	// legacyProbed 只收“本轮真的打过 /v1/health”的旧后端名：动态卡片
 	// （server/租约）指向同一 URL 时复用它，避免同一轮对同一后端探两次
-	//（问题清单 #48：kaggle 每后端约 23 次/分 = 两处探活叠加）。
+	//（问题清单 #48：leased 每后端约 23 次/分 = 两处探活叠加）。
 	legacyProbed := make(map[string]client.Health, len(rows))
 	for _, r := range rows {
 		byName[r.Backend.Name] = r
@@ -1212,6 +1210,7 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		// when explicitly enabled; never fall back to hidden legacy cards.
 		out.Backends = append([]Backend{}, dbSources.backends...)
 	}
+	out.Backends = filterRemovedProviderCards(out.Backends)
 	out.Providers = providerStatuses
 	if schedState != nil {
 		schedState.ColabPool = summarizeColabPool(colabCards)
@@ -1369,7 +1368,17 @@ func (c *Collector) Refresh(ctx context.Context) Snapshot {
 		liveReg.AgeS = dataSourceAge(out.TS, liveReg.UpdatedAt)
 	}
 	out.SessionRegistry = liveReg
-	out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, out.TS)
+	if c.cfg.PoolModes != nil && c.cfg.PoolModes.Mode("codeg_connections") != SourceModeActive {
+		// codeg 未接线停用（默认）：不采集、不报 No Data，灰字停用。
+		// 恢复 = mode 改 active + 注入 token/宿主地址重部署。
+		out.CodegConnections = &CodegConnections{
+			Status: string(SourceModeDisabled),
+			Scope:  codegConnectionScope,
+			Detail: "停用·未接线（mode=disabled；恢复需接线后改 active）",
+		}
+	} else {
+		out.CodegConnections = collectCodegConnections(ctx, c.cfg.CodegAPI, out.TS)
+	}
 	out.SessionReconcile = buildSessionReconciliation(eventReg, registryReadError, relayState, out.CodegConnections, out.TS)
 
 	// trace 级任务历史：bridge exec / acp-remote 每 10s 内写入 start/end。

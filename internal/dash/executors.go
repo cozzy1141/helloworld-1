@@ -309,7 +309,7 @@ func probeHealthTargets(ctx context.Context, targets []healthTarget, timeout tim
 	}
 	// 同一轮里同名同 URL 只探一次：relay members 里偶尔会
 	// 把同一后端登记两遍（大小写/空白差异），逐条探就是重复探活
-	//（问题清单 #48 里 kaggle-2 约为其它 kaggle 后端两倍的现象之一）。
+	//（问题清单 #48 里某 leased 后端约为其它后端两倍的现象之一）。
 	// 结果按 name 归并，重复条目只会浪费请求，不减信息。
 	seen := make(map[healthTarget]bool, len(targets))
 	dedup := targets[:0]
@@ -1087,9 +1087,8 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, c
 	relayFacts := relaySessionFacts(relay, nowSrv)
 	relayByURL := map[string]bool{}
 
-	// 按 backend_url 分组：同一 URL 上的多个注册名（kaggle 与
-	// kaggle-balsercamps-2 都指向 19020、kaggle-probe 与 kaggle-balsercamps
-	// 都指向 19018）只出一张卡，其余名字进 aliases。
+	// 按 backend_url 分组：同一 URL 上的多个注册名只出一张卡，
+	// 其余名字进 aliases。
 	type urlGroup struct {
 		url   string
 		names []string
@@ -1120,7 +1119,7 @@ func (c *Collector) collectServerCards(ctx context.Context, relay *RelayState, c
 	// 旧卡（backends.json）与这张卡指向同一个 URL 时，本轮已经真探过的
 	// 直接复用结果：面板只展示这张卡（旧卡被 suppressed），再打一次
 	// /v1/health 纯属重复探活，是 STREAM-DROP 噪音的主要来源（问题清单
-	// #48：kaggle 每后端约 23 次/分，正是两处探活叠加）。
+	// #48：leased 每后端约 23 次/分，正是两处探活叠加）。
 	urlProbed := map[string]client.Health{}
 	if c.rt != nil {
 		for _, b := range c.rt.Config().Backends {

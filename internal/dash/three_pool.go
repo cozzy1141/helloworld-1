@@ -25,7 +25,6 @@ type ThreePoolState struct {
 	Leases       []LeaseDetail   `json:"leases"`
 	Gate         FloorGate       `json:"gate"`
 	Sentinel     SentinelMarker  `json:"sentinel"`
-	KaggleBudget KaggleBudget    `json:"kaggle_budget"`
 	// LeaseReconcile is the read-side legacy-vs-unified-DB per-pool
 	// reconciliation; nil when the unified DB lease read is not enabled.
 	LeaseReconcile *LeaseReconcile `json:"lease_reconcile,omitempty"`
@@ -121,7 +120,6 @@ func cloneThreePoolState(in *ThreePoolState) *ThreePoolState {
 	for k, v := range in.Sentinel.Leases {
 		out.Sentinel.Leases[k] = v
 	}
-	out.KaggleBudget = KaggleBudget{Day: in.KaggleBudget.Day, State: in.KaggleBudget.State, Accounts: append([]KaggleBudgetAccount(nil), in.KaggleBudget.Accounts...)}
 	if in.LeaseReconcile != nil {
 		r := *in.LeaseReconcile
 		r.Pools = append([]LeasePoolReconcile(nil), in.LeaseReconcile.Pools...)
@@ -276,7 +274,6 @@ type poolSource struct{ key, name, path, kind string }
 func (c *Collector) threePoolSources() []poolSource {
 	return []poolSource{
 		{"colab", "Colab", c.cfg.ColabLeasePath, sched.LeaseKindColab},
-		{"kaggle", "Kaggle", c.cfg.KaggleLeasePath, sched.LeaseKindKaggle},
 		{"modelscope-cn", "ModelScope 国内", c.cfg.ModelScopeCNLeasePath, sched.LeaseKindModelScope},
 		{"modelscope-ai", "ModelScope 国际", c.cfg.ModelScopeAILeasePath, sched.LeaseKindModelScope},
 	}
@@ -286,7 +283,6 @@ func collectThreePool(cfg Config, policyPath string, schedState *SchedState) *Th
 	out := &ThreePoolState{Sources: []SupplySource{}, Metrics: []RuntimeMetric{}, Leases: []LeaseDetail{}}
 	pol, policyKnown, polErr := sched.LoadPolicyWithStatus(policyPath)
 	out.Sentinel = loadSentinelMarker(sentinelMarkerPath())
-	out.KaggleBudget = loadKaggleBudget(kaggleBudgetPath())
 	out.Residents = []SupplySource{}
 	// floor 池键数据驱动：沿用既有口径（第一个 legacy 供给源计数），但键名
 	// 由供给源列表给出，前端与文案都不写死具体 provider。
@@ -485,7 +481,7 @@ func policyFileObserved(path string) bool {
 }
 
 func cSources(cfg Config) []poolSource {
-	return []poolSource{{"colab", "Colab", cfg.ColabLeasePath, sched.LeaseKindColab}, {"kaggle", "Kaggle", cfg.KaggleLeasePath, sched.LeaseKindKaggle}, {"modelscope-cn", "ModelScope 国内", cfg.ModelScopeCNLeasePath, sched.LeaseKindModelScope}, {"modelscope-ai", "ModelScope 国际", cfg.ModelScopeAILeasePath, sched.LeaseKindModelScope}}
+	return []poolSource{{"colab", "Colab", cfg.ColabLeasePath, sched.LeaseKindColab}, {"modelscope-cn", "ModelScope 国内", cfg.ModelScopeCNLeasePath, sched.LeaseKindModelScope}, {"modelscope-ai", "ModelScope 国际", cfg.ModelScopeAILeasePath, sched.LeaseKindModelScope}}
 }
 func loadLeaseParams(path string) leaseParamsFile {
 	var p leaseParamsFile
@@ -496,7 +492,7 @@ func loadLeaseParams(path string) leaseParamsFile {
 	return p
 }
 
-// leaseRow 是租约发布文件的一行：sched.ColabLease 字段加上 kaggle/modelscope
+// leaseRow 是租约发布文件的一行：sched.ColabLease 字段加上 leased/modelscope
 // 发布的扩展只读字段（site/探活/queue_latency 等）。
 type leaseRow struct {
 	sched.ColabLease

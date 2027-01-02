@@ -60,10 +60,10 @@ func TestDataSourceEnvelopeStatesAndAge(t *testing.T) {
 
 func TestOverviewFailingPoolIsErrorNotZero(t *testing.T) {
 	ov := aggregateOverview([]Backend{
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: false},
+		{Name: "colab-a", RuntimeKind: "colab", URL: "http://127.0.0.1:19005", OK: false},
 	})
 	checkOverviewSums(t, ov)
-	p := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	p := overviewPoolByName(t, ov, OverviewPoolColab)
 	if p.Sessions != 0 || p.SessionsStatus != DataSourceStatusError || p.SessionsError == "" {
 		t.Fatalf("整池探活失败必须显式 Error 而不是可信 0: %+v", p)
 	}
@@ -148,14 +148,16 @@ func TestRefreshDataSourceEnvelopesMissingNoDataNotZero(t *testing.T) {
 	if probe.Status != DataSourceStatusOK || probe.AgeS == nil || *probe.AgeS != 0 {
 		t.Fatalf("探活信封应 ok 且 age=0: %+v", probe)
 	}
-	// provider_status 只有 kaggle.json、缺 colab.json：聚合源不得 ok，
-	// 且缺失池必须显式出 provider_status.colab 条目（不能因为另一池在就健康）。
+	// provider_status 只有已移除源旧文件、缺 colab.json：聚合源不得 ok，
+	// 且缺失池必须显式出 provider_status.colab 条目。
 	ps := envelopeBySource(t, snap.DataSources, "provider_status")
-	if ps.Status != DataSourceStatusNoData || !ps.Observed {
-		t.Fatalf("缺 colab 池时 provider_status 聚合源应为 no_data: %+v", ps)
+	if ps.Status != DataSourceStatusNoData || ps.Observed {
+		t.Fatalf("缺 colab 池时 provider_status 聚合源应为 no_data/未观测: %+v", ps)
 	}
-	if kg := envelopeBySource(t, snap.DataSources, "provider_status.kaggle"); kg.Status != DataSourceStatusOK || kg.AgeS == nil {
-		t.Fatalf("provider 明细信封应 ok 且带年龄: %+v", kg)
+	for _, e := range snap.DataSources {
+		if strings.Contains(e.Source, removedProviderKey) {
+			t.Fatalf("已移除源信封残留: %+v", e)
+		}
 	}
 	if colabEnv := envelopeBySource(t, snap.DataSources, "provider_status.colab"); colabEnv.Status != DataSourceStatusNoData || colabEnv.Observed {
 		t.Fatalf("缺 colab 池时 provider_status.colab 应显式 no_data: %+v", colabEnv)

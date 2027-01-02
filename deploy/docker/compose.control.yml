@@ -201,8 +201,8 @@ services:
       # 只改容器内路径，须仍指向挂载点，否则计数回 No Data；设成不存在路径
       # 可临时停扫。
       CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
-      # 数据源运行模式单一配置：kaggle 已移除、colab 冷备(脚本运行)、device 停用。
-      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}"
+      # 数据源运行模式单一配置：colab 冷备(脚本运行)、device/codeg 停用、modelscope 未启用。
+      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-colab:cold_standby,device:disabled,codeg_connections:disabled,modelscope-cn:disabled,modelscope-ai:disabled}"
       # Dash DB-read cutover is default OFF (ENABLE=1 is a deployment claim).
       # Applied additionally requires continuous shadow-ledger evidence
       # (>=30 frames / >=30min), so the ledger path must be wired even while
@@ -261,8 +261,8 @@ services:
       BRIDGE_CONFIG: /home/bridge/.config/bridge/backends.json
       # 与 dash 同一份快照采集（含转录会话计数），接线须与 dash 一致。
       CODEG_ACP_TRANSCRIPTS: "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}"
-      # 数据源运行模式单一配置：kaggle 已移除、colab 冷备(脚本运行)、device 停用。
-      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}"
+      # 数据源运行模式单一配置：colab 冷备(脚本运行)、device/codeg 停用、modelscope 未启用。
+      BRIDGE_DASH_POOL_MODES: "${BRIDGE_DASH_POOL_MODES:-colab:cold_standby,device:disabled,codeg_connections:disabled,modelscope-cn:disabled,modelscope-ai:disabled}"
       # Single-writer marker (RCA 2026-12-28): dash-tasks runs the same
       # `bridge dash` binary on the shared state volume. Without these it
       # resolved default_off + the shared marker path and overwrote the

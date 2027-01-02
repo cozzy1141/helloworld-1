@@ -485,7 +485,7 @@ func leaseFromDashLease(r bridgedb.DashLease) (sched.Lease, *sched.ColabLease) {
 	if l.HeartbeatAt == 0 {
 		l.HeartbeatAt = r.UpdatedAt
 	}
-	if r.Kind != "colab" && r.Kind != "kaggle" && r.Kind != "modelscope" && r.Kind != "leased" {
+	if r.Kind != "colab" && r.Kind != "modelscope" && r.Kind != "leased" {
 		return l, nil
 	}
 	cl := &sched.ColabLease{

@@ -66,10 +66,9 @@ func TestE1CollectToDBShadowSmoke(t *testing.T) {
 	if res.Components.Rows != 4 {
 		t.Fatalf("components rows=%d want 4 (3 config + 1 provider dynamic)", res.Components.Rows)
 	}
-	liveColab, liveKaggle, liveLocal := int64(1), int64(0), int64(0)
+	liveColab, liveLocal := int64(1), int64(0)
 	legacy := &OverviewSummary{Pools: []OverviewPool{
 		{Pool: OverviewPoolColab, Online: 2, Total: 2, Sessions: 1, LiveSessions: &liveColab},
-		{Pool: OverviewPoolKaggle, Online: 0, Total: 1, Sessions: 0, LiveSessions: &liveKaggle},
 		{Pool: OverviewPoolLocal, Online: 1, Total: 1, Sessions: 0, LiveSessions: &liveLocal},
 	}}
 	legacyCards := []Backend{
@@ -99,9 +98,8 @@ func TestE1CollectToDBShadowSmoke(t *testing.T) {
 	if m := colab.Metrics["live_sessions"]; m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 1 {
 		t.Fatalf("colab live_sessions=%+v want match db=1", m)
 	}
-	// kaggle: provider offline fact in DB -> online match 0 (was虚高 1).
-	if m := byPool[OverviewPoolKaggle].Metrics["components_online"]; m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 0 {
-		t.Fatalf("kaggle online=%+v want match db=0", m)
+	if _, ok := byPool[removedProviderKey]; ok {
+		t.Fatalf("removed pool must not appear in shadow report: %+v", rep.Pools)
 	}
 	// local: no provider health source, but legacy counts local online
 	// unconditionally (router.healthy local short-circuit); collector

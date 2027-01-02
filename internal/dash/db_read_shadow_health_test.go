@@ -18,18 +18,23 @@ func TestDBReadShadowOnlineUnknownWithoutHealthFact(t *testing.T) {
 	writeDBReadShadowFixture(t, dbPath, nowMS, true)
 	legacy := shadowTestLegacyOverview()
 	for i := range legacy.Pools {
-		if legacy.Pools[i].Pool == OverviewPoolKaggle {
+		if legacy.Pools[i].Pool == OverviewPoolColab {
 			legacy.Pools[i].Online, legacy.Pools[i].Offline = 0, 1
 		}
 	}
 	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, nil, nil)
+	found := false
 	for _, p := range rep.Pools {
-		if p.Pool != OverviewPoolKaggle {
+		if p.Pool != OverviewPoolColab {
 			continue
 		}
+		found = true
 		m := p.Metrics["components_online"]
 		if m.Status != DBReadShadowStatusUnknown {
-			t.Fatalf("kaggle components_online=%+v want UNKNOWN (no health fact in DB)", m)
+			t.Fatalf("colab components_online=%+v want UNKNOWN (no health fact in DB)", m)
 		}
+	}
+	if !found {
+		t.Fatalf("colab pool missing in shadow report: %+v", rep.Pools)
 	}
 }
