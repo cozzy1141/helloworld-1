@@ -142,7 +142,8 @@ func (m PoolModes) active(key string) bool { return m.Mode(key) == SourceModeAct
 //     原 error/detail 保留在 Detail 供诊断，不计 badSources；
 //   - session_transcripts 未观测且非 error：标停用（预期无数据）；
 //     真 error（权限等）保留红，不被停用吞掉；
-//   - lane_queue 未初始化（文件不存在）是预期空态，标停用不红；
+//   - queue/lane_queue 未观测（no_data）是预期空态，标停用不红（fix3；
+//     真 error 保留红，显式配置 active 尊重配置）；
 //   - active 源原样（真故障 error/no_data/stale 不吞）。
 func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []DataSourceEnvelope {
 	out := make([]DataSourceEnvelope, 0, len(envs))
@@ -161,10 +162,11 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 			// 转录路径缺失：预期无数据标停用（挂载接线见 compose/spec）。
 			mode = SourceModeDisabled
 		}
-		if e.Source == "lane_queue" && !e.Observed &&
-			e.Status == DataSourceStatusNoData &&
-			strings.Contains(e.Detail, "尚未初始化") && mode == SourceModeActive &&
-			modes["lane_queue"] == "" {
+		if (e.Source == "queue" || e.Source == "lane_queue") && !e.Observed &&
+			e.Status == DataSourceStatusNoData && mode == SourceModeActive &&
+			modes[e.Source] == "" {
+			// heavy-queue/lane 队列未部署或未观测：预期空态灰字停用，
+			// 不计 No Data/Error 源（S8）；真 error 上面已排除。
 			mode = SourceModeDisabled
 		}
 		if e.Source == "provider_status" && !modes.active(OverviewPoolColab) {

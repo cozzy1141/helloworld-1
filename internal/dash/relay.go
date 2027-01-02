@@ -178,6 +178,7 @@ func (c *Collector) collectRelay(ctx context.Context) *RelayState {
 	if len(errs) > 0 {
 		st.Error = strings.Join(errs, "; ")
 	}
+	sanitizeRelayState(st) // 已移除源成员/字样不下发（fix3）
 	return st
 }
 

@@ -32,8 +32,10 @@ func TestFix2NormalizeLaneQueueAndTranscriptsMutation(t *testing.T) {
 	}
 	lqOther := lq
 	lqOther.Detail = "读取失败"
-	if got := one(lqOther, DefaultPoolModes()); got.Status != DataSourceStatusNoData || !got.Expected {
-		t.Fatalf("lane_queue other detail must stay: %+v", got)
+	// fix3 supersede: lane_queue 未观测 no_data 不论 detail 文案均标停用
+	// （生产 detail 有尚未观测/domain 视图等变体）；真 error 仍红（下）。
+	if got := one(lqOther, DefaultPoolModes()); got.Status != string(SourceModeDisabled) || got.Expected {
+		t.Fatalf("lane_queue unobserved any detail must be disabled (fix3): %+v", got)
 	}
 	if got := one(lq, PoolModes{"lane_queue": SourceModeActive}); got.Status != DataSourceStatusNoData || !got.Expected {
 		t.Fatalf("explicit active lane_queue must stay: %+v", got)

@@ -422,7 +422,7 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		ov.SupplyStatus = supplyread.StatusError
 		ov.SupplyError = src.SupplyErr.Error()
 	} else {
-		ov.SupplyAlerts = append([]supplyread.Alert{}, src.Supply.OpenAlerts...)
+		ov.SupplyAlerts = filterRemovedSupplyAlerts(src.Supply.OpenAlerts) // 陈旧已移除池告警不呈现（fix3）
 	}
 	for i := range ov.Pools {
 		p := &ov.Pools[i]
