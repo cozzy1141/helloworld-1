@@ -50,3 +50,5 @@ import 同目录 deploy_drift 模块(尚不存在, 红测须失败), 覆盖 S1-S
 写完运行 python3 -m unittest discover -s scripts/session_actions/deploy_drift -v
 须失败(红), 回复列冻结测文件路径+sha256+失败名单。不要写实现, 不要改其他文件,
 不要提交 __pycache__。
+
+<!-- retrigger 1: prior push run cancelled by concurrency, artifact was another row -->
