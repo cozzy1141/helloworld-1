@@ -118,7 +118,9 @@ def build_spec(compose_path: Path) -> dict:
         entries[name] = {
             "service": name,
             "container_name": svc.get("container_name") or f"bridge-{name}",
-            "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+            "image_repo": ("ghcr.io/cozzy1141/helloworld-bridge-control"
+                           if name == "a2a-server" else
+                           "ghcr.io/cozzy1141/helloworld-bridge-control-slim"),
             "profiles": profiles,
             "default_enabled": enabled,
             "env_files": [str(x) for x in env_files],

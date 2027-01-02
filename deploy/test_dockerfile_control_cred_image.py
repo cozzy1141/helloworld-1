@@ -395,8 +395,8 @@ class ControlComposeTest(unittest.TestCase):
                 "    profiles: [\"cred-broker\"]\n"
                 "    environment:\n      BRIDGE_CRED_DISPATCH: \"on\"\n"),
             "existing service profile": (
-                "  relay:\n    <<: *control-image\n",
-                "  relay:\n    <<: *control-image\n    profiles: [\"x\"]\n"),
+                "  relay:\n    <<: *control-slim-image\n",
+                "  relay:\n    <<: *control-slim-image\n    profiles: [\"x\"]\n"),
             "lease service unprofiled": (
                 '    profiles: ["cred-lease"]\n', ""),
             "lease service token argv": (
