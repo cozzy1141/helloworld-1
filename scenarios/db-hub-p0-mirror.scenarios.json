@@ -74,13 +74,13 @@
   },
   "trace": {
     "S1": [
-      "TestReconcileZeroDiffPass"
+      "TestCompressBatchWholeBatchZstd"
     ],
     "S2": [
       "TestBoundaries"
     ],
     "S3": [
-      "TestReconcileDiffGoesToConflictQueue"
+      "TestBrokerMissingIsUnknownNotZero"
     ],
     "S4": [
       "TestRunCLI"
@@ -95,7 +95,7 @@
       "TestRegistryLifecycle"
     ],
     "S8": [
-      "TestPresentation"
+      "TestOverLimitThresholds"
     ]
   }
 }
