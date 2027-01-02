@@ -23,8 +23,11 @@ rgb: red run 53282248115 verdict=红 9 failures; green run 53282865248 verdict=�
 禁改测试/scenarios/tasks。运行 python3 -m unittest discover -s scripts/db_hub -v 须 9/9 OK,
 回复贴结果+改后 sha256。真行关键词: envelope_cursor_harvest
 
-重触发注: 上轮 blue session 53283865270 cancelled (pending槽被后续push替换), 本次重触发蓝段, 任务不变。
-
-重触发2: pending槽替换, 任务不变。
-
-重触发3: pending槽替换, 任务不变。
+| S1 | happy | envelope/handles 文件流在产 | 游标增量收割入库,整包 zstd(跨文件字典实测39x)传输 | 入库计数与文件数对账零差,evidence_events 写 envelope_cursor_harvest;游标单调推进 |
+| S2 | boundary | envelope 日增临界500/501,空增量 | 收割一轮 | 日增>500 机器触发超限告警;增量流量全期<2MB/日占预算0.02%;空增量游标不回退 |
+| S3 | error | envelope 畸形/重复收割/游标丢失 | 收割判读 | 畸形隔离点名不入表,重复按指纹幂等不重计,游标丢失从对账基线重建不假销账 |
+| S4 | wiring | 生产 caller keeper harvest+Actions envelope artifact | 真入口收割一轮 | Actions envelope 入库并游标销账,keeper 一行 DB 段显示入库/销账数 |
+| S5 | regression | 旧 envelope 文件收割路径 | 入库后重放同批 | 销账结果与旧路径一致,无重复应用 |
+| S6 | behavior | keeper 一行含 DB 段 | 用户看 keeper 汇报 | 一行可指认 envelope 入库数/游标位置/对账五数 |
+| S7 | lifecycle | envelope 源注册态 | 停用某 owner envelope 源后恢复 | 四问齐:keeper 注册/主会话移除/移除后中性空态历史保留/恢复后游标续收不重不漏 |
+| S8 | presentation | 暂无新 envelope(预期)与日增>500(故障) | 打开 keeper 一行 | 预期无数据中性禁Error;仅超限/对账差红并带数值 |
