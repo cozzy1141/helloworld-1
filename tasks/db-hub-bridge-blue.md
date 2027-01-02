@@ -12,7 +12,7 @@ change_kind=api+infra 必需类 单元/集成/契约/验收/回归
 then_hash: 509ca7e7d17a384604daf8b68de8aa32ca74b8bbd1de9dd5301618202fd1455e
 scenarios指针: scenarios/db-hub-bridge.scenarios.json
 bdd-trace: S1-S8
-任务(blue重构更优实现,测不变): 重构 db_hub.py 去冗余/合并重复,14测仍全绿,测 sha 不变。
+任务(blue重构更优实现,测不变): 当前 db_hub.py 305行 diff覆盖72.6%<80。精简重构到<=130行:删防御性冗余/合并重复/短函数,14测仍全绿,测 sha 不变,目标 diff_pct>=80。
 
 冻结测: scripts/db_hub_bridge/test_db_hub.py sha256 4a5c1b7c1052c2f3ae4dcf8f4b4fcc92363bb26110bfc1364ce0a6806fa28bc9 禁改测。
 实现文件: scripts/db_hub_bridge/db_hub.py, API 以测为准:
