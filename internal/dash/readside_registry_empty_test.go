@@ -45,6 +45,7 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 	// 来自 components 表，且不带真实会话数字段。
 	statusDir := filepath.Join(dir, "provider-status")
 	now := time.Now().Unix()
+	// colab.json 新鲜 + 历史 kaggle.json 兼容读：期望池只剩 colab。
 	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
 		writeProviderStatus(t, statusDir, pool+".json", fmt.Sprintf(
 			`{"provider":%q,"kind":"leased","updated_at":%d,"backends":[],"events":[]}`, pool, now))
@@ -87,7 +88,16 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 	if len(payload.Backends) != 2 {
 		t.Fatalf("expected 2 component cards, got %+v", payload.Backends)
 	}
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	// 历史 kaggle 组件卡仍在卡片列表（上方 2 张），但 overview 无 kaggle 池。
+	for _, p := range payload.Overview.Pools {
+		if p.Pool == OverviewPoolKaggle {
+			t.Fatalf("overview must not contain kaggle pool: %+v", payload.Overview.Pools)
+		}
+	}
+	if len(payload.Overview.Pools) != 3 {
+		t.Fatalf("overview pools=%d want 3 (colab/local/device)", len(payload.Overview.Pools))
+	}
+	for _, pool := range []string{OverviewPoolColab} {
 		p := overviewPoolByName(t, payload.Overview, pool)
 		if p.Online != 1 {
 			t.Fatalf("pool %s online=%d want 1", pool, p.Online)
@@ -100,6 +110,7 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 			t.Fatalf("pool %s must expose no_data/UNKNOWN explicitly: %+v", pool, p)
 		}
 	}
+	requireNoEnvelope(t, payload.Overview.DataSources, "provider_status.kaggle")
 	if payload.Overview.SessionsStatus == DataSourceStatusOK || payload.Overview.SessionsStatus == "" {
 		t.Fatalf("overview without registry/reported sessions must not be ok: %+v", payload.Overview)
 	}
