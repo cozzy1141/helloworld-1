@@ -1,0 +1,98 @@
+{
+ "row_id": "bdd-gate",
+ "author": "main-20270102",
+ "change_kind": "infra",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "正常任务书+场景文件trace全绑",
+   "when": "push feature-agent-pi",
+   "then": "envelope verdict=done且trace_coverage=100且pi_started=true",
+   "red_cards": 0
+  },
+  {
+   "id": "S2",
+   "kind": "boundary",
+   "given": "0场景或trace_coverage<100",
+   "when": "envelope与green-gate判定",
+   "then": "verdict不得done改unverified且green-gate判fail",
+   "red_cards": 0
+  },
+  {
+   "id": "S3",
+   "kind": "error",
+   "given": "缺S6/S7/S8或red_cards>0或author=executor或then_hash不对锚",
+   "when": "resolve_task校验",
+   "then": "bdd_blocked=true且pi不启动且envelope blocked pi_started=false",
+   "red_cards": 0
+  },
+  {
+   "id": "S4",
+   "kind": "wiring",
+   "given": "bridge派发含scenario_ref任务",
+   "when": "collectEnvelope收done但trace未全绑",
+   "then": "Result unverified且detail含bdd gate,legacy无scenario_ref不拦",
+   "red_cards": 0
+  },
+  {
+   "id": "S5",
+   "kind": "regression",
+   "given": "legacy canary无scenario_ref无phase",
+   "when": "push触发session",
+   "then": "放行pi且envelope不因BDD改判",
+   "red_cards": 0
+  },
+  {
+   "id": "S6",
+   "kind": "behavior",
+   "given": "用户查看派发envelope与dash结果",
+   "when": "打开结果面",
+   "then": "可见verdict与trace_coverage=100字样可指认",
+   "red_cards": 0
+  },
+  {
+   "id": "S7",
+   "kind": "lifecycle",
+   "given": "场景文件注册于scenarios目录,作者注册owner移除",
+   "when": "移除场景文件或改Then",
+   "then": "then_hash不对锚或文件缺失拦派,恢复对锚后放行,移除后呈现blocked原因",
+   "red_cards": 0
+  },
+  {
+   "id": "S8",
+   "kind": "presentation",
+   "given": "无场景文件的存量行",
+   "when": "green-gate判定",
+   "then": "中性absent不拦不报Error红字",
+   "red_cards": 0
+  }
+ ],
+ "trace": {
+  "S1": [
+   "test_done_full_coverage_envelope_fields"
+  ],
+  "S2": [
+   "test_partial_coverage_unverified_not_done"
+  ],
+  "S3": [
+   "test_missing_s6_s7_s8_blocked",
+   "test_red_cards_and_author_eq_executor_blocked"
+  ],
+  "S4": [
+   "test_valid_full_trace_passes"
+  ],
+  "S5": [
+   "test_legacy_canary_not_blocked"
+  ],
+  "S6": [
+   "test_done_full_coverage_envelope_fields"
+  ],
+  "S7": [
+   "test_hash_mismatch_and_missing_file_blocked"
+  ],
+  "S8": [
+   "test_legacy_no_ref_no_phase_passes"
+  ]
+ }
+}

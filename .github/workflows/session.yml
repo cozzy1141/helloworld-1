@@ -1,6 +1,7 @@
 # session 用 GitHub Actions 跑 (替代 Colab 租约连续启动)
 # 派发: bridge/keeper 经 workflow_dispatch (cozzy1141 fork 同步后在其账号计费/并发)
 # 回收: artifact session-<task_id> 内 envelope.json verdict 闭集, bridge 只认 envelope
+# BDD: resolve bdd_blocked=true 时跳过 pi 安装/配置/debug 步, run_session 仍跑并写 envelope blocked pi_started=false
 # 凭据: secret SESSION_PI_API_KEY (pi 模式必需, 缺失 fail-closed blocked); 输入禁带密钥/全文任务书, 只带仓内指针
 name: session
 on:
@@ -32,13 +33,13 @@ jobs:
           python3 scripts/session_actions/resolve_task.py
           --before "${{ github.event.before }}" --sha "${{ github.sha }}"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: ${{ inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi' }}
+        if: ${{ (inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi') && steps.resolve.outputs.bdd_blocked != 'true' }}
         with: {node-version: "22"}
       - name: install pi (pi mode only)
-        if: ${{ inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi' }}
+        if: ${{ (inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi') && steps.resolve.outputs.bdd_blocked != 'true' }}
         run: npm install -g @mariozechner/pi-coding-agent
       - name: pi provider gptload (pi mode only)
-        if: ${{ inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi' }}
+        if: ${{ (inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi') && steps.resolve.outputs.bdd_blocked != 'true' }}
         run: |
           mkdir -p ~/.pi/agent
           cat > ~/.pi/agent/models.json <<'JSON'
@@ -48,7 +49,7 @@ jobs:
           {"defaultProvider":"gptload","defaultModel":"deepseek-v4.1-flash"}
           JSON
       - name: debug gptload auth (status only)
-        if: ${{ inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi' }}
+        if: ${{ (inputs.mode == 'pi' || github.ref_name == 'feature-agent-pi') && steps.resolve.outputs.bdd_blocked != 'true' }}
         env:
           SESSION_PI_API_KEY: ${{ secrets.SESSION_PI_API_KEY }}
         run: |
