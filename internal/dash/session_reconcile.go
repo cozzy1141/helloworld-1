@@ -886,8 +886,8 @@ func buildSessionReconciliation(reg *SessionRegistry, registryErr string, relay 
 		}
 		if c.Status == "degraded" {
 			// numeric 双正差值是纯诊断，不进降级汇总/红字。
-			if c.Kind == "numeric" && c.LeftN != nil && c.RightN != nil &&
-				*c.LeftN > 0 && *c.RightN > 0 {
+			// degraded 的 numeric 只剩左>0右>0（右=0 已 mismatch、左=0 计数）。
+			if c.Kind == "numeric" && c.LeftN != nil && *c.LeftN > 0 {
 				continue
 			}
 			degradedN++
