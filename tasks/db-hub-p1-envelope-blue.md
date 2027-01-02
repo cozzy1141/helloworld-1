@@ -31,3 +31,5 @@ rgb: red run 53282248115 verdict=红 9 failures; green run 53282865248 verdict=�
 | S6 | behavior | keeper 一行含 DB 段 | 用户看 keeper 汇报 | 一行可指认 envelope 入库数/游标位置/对账五数 |
 | S7 | lifecycle | envelope 源注册态 | 停用某 owner envelope 源后恢复 | 四问齐:keeper 注册/主会话移除/移除后中性空态历史保留/恢复后游标续收不重不漏 |
 | S8 | presentation | 暂无新 envelope(预期)与日增>500(故障) | 打开 keeper 一行 | 预期无数据中性禁Error;仅超限/对账差红并带数值 |
+
+重触发2: pending槽替换, 任务不变。
