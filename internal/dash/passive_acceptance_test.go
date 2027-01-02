@@ -188,11 +188,6 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		}
 	}
 	client, _ := startObserverOwner(t, p("state.sock"), p("bridge.db"))
-	if _, err := client.PublishRelay(context.Background(), bridgedb.RelaySnapshot{
-		ObservedAtMS: time.Now().UnixMilli(), Groups: []bridgedb.ObservedRelayGroup{},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := credbroker.GenerateKeyMaster(p("master.key")); err != nil {
 		t.Fatal(err)
 	}
@@ -235,6 +230,14 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		KeeperSnapshot: &keepersnap.Config{DiskPath: root, StateDir: root, TranscriptsPath: p("transcripts"), InboxPath: p("lane-inbox")},
 	}
 	isolateColabStatePaths(t, &cfg)
+	// Publish the relay observation immediately before the watched rounds:
+	// relayStaleAfter is 30s and fixture setup time must not eat the
+	// freshness window the rounds are measured against.
+	if _, err := client.PublishRelay(context.Background(), bridgedb.RelaySnapshot{
+		ObservedAtMS: time.Now().UnixMilli(), Groups: []bridgedb.ObservedRelayGroup{},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	before := observerFiles(t, root)
 	assertUnwritten := watchObserverWrites(t, root)
 	dashes := make([]*Collector, 2)
