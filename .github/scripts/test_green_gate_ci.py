@@ -118,7 +118,7 @@ class SerialTestStage(unittest.TestCase):
         # acp-remote timing测在vet+test+property三路并行负载下flake
         src=Path(__file__).with_name("green_gate_ci.py").read_text()
         self.assertNotIn('"cand_test": ("go test ./..."',src)
-        self.assertIn('cand_test = run("go test ./..."',src)
+        self.assertIn('cand_test = run("go test -coverpkg=./... -coverprofile=/tmp/diff-cover.out ./..."',src)
 
 class PropertyStatus(unittest.TestCase):
     # tdd-rigor-4 (pr354重做): go test -run Property ./... 多数包无匹配测,
