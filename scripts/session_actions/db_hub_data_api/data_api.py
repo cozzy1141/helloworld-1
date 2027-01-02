@@ -435,15 +435,9 @@ class DataApi:
 
     # ---- request dispatch -------------------------------------------------
     def _error(self, http, error, **extra):
-        resp = {
-            "http": http,
-            "status": "rejected",
-            "error": error,
-            "applied": 0,
-            "cursor": self._cursor,
-        }
-        resp.update(extra)
-        return resp
+        # Blue: single dict construction, extra keys still override defaults.
+        return {"http": http, "status": "rejected", "error": error,
+                "applied": 0, "cursor": self._cursor, **extra}
 
     def _log(self, op, resp):
         entry = {
