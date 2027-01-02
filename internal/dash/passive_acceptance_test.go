@@ -253,9 +253,11 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		dashes[i], handlers[i] = c, c.Handler("admin:pw")
 	}
 
-	// Same number of collection opportunities as two 10s observers in one
-	// hour, accelerated with no publishers running during the measurement.
-	const rounds = 360
+	// Accelerated collection opportunities with no publishers running
+	// during the measurement. Rounds are bounded so the whole loop stays
+	// inside relayStaleAfter (30s) under full-lane parallel load; the
+	// passive assertion is per-round, not a function of round count.
+	const rounds = 200
 	for i := 0; i < rounds; i++ {
 		for j, c := range dashes {
 			c.Refresh(context.Background())
