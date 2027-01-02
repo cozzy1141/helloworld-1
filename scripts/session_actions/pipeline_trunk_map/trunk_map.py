@@ -1,4 +1,4 @@
-"""Pipeline trunk mapping helpers (minimal green-phase implementation)."""
+"""Pipeline trunk mapping helpers (refactored blue-phase implementation)."""
 
 DEFAULT_TRUNK_MAP = {
     "bridge": {
@@ -6,99 +6,93 @@ DEFAULT_TRUNK_MAP = {
         "trunk": "feature-bridge",
     },
     "legacy": {
-        "repo": "stickland1101/helloworld-1",
+        "repo": "stickland1101/bridge",
         "trunk": "main",
     },
 }
 
+MAPPED = "mapped"
+UNKNOWN = "UNKNOWN"
+EVENT_MAPPED = "pipeline_trunk_mapped"
+EVENT_UNKNOWN = "pipeline_trunk_unknown"
 
-def _effective_mapping(mapping):
-    return DEFAULT_TRUNK_MAP if mapping is None else mapping
+
+def _lookup(project, mapping):
+    effective = DEFAULT_TRUNK_MAP if mapping is None else mapping
+    entry = effective.get(project) if isinstance(effective, dict) else None
+    return entry if isinstance(entry, dict) else None
+
+
+def _result(project, repo, trunk, status, event):
+    return {
+        "project": project,
+        "repo": repo,
+        "trunk": trunk,
+        "status": status,
+        "event": event,
+    }
 
 
 def resolve_trunk(project, mapping=None):
-    effective = _effective_mapping(mapping)
-    entry = effective.get(project) if isinstance(effective, dict) else None
-    if not isinstance(entry, dict):
-        return {
-            "project": project,
-            "repo": None,
-            "trunk": None,
-            "status": "UNKNOWN",
-            "event": "pipeline_trunk_unknown",
-        }
-    return {
-        "project": project,
-        "repo": entry.get("repo"),
-        "trunk": entry.get("trunk"),
-        "status": "mapped",
-        "event": "pipeline_trunk_mapped",
-    }
+    entry = _lookup(project, mapping)
+    if entry is None:
+        return _result(project, None, None, UNKNOWN, EVENT_UNKNOWN)
+    return _result(
+        project,
+        entry.get("repo"),
+        entry.get("trunk"),
+        MAPPED,
+        EVENT_MAPPED,
+    )
 
 
 def route_feat(project, mapping=None):
     resolved = resolve_trunk(project, mapping=mapping)
-    if resolved.get("status") != "mapped":
-        return {
-            "project": project,
-            "repo": None,
-            "trunk": None,
-            "target": None,
-            "status": "UNKNOWN",
-            "event": resolved.get("event"),
-        }
-    target = (resolved.get("repo"), resolved.get("trunk"))
-    return {
-        "project": project,
-        "repo": resolved.get("repo"),
-        "trunk": resolved.get("trunk"),
-        "target": target,
-        "status": "mapped",
-        "event": resolved.get("event"),
-    }
+    mapped = resolved["status"] == MAPPED
+    target = (resolved["repo"], resolved["trunk"]) if mapped else None
+    return {**resolved, "target": target}
 
 
 def _normalize_existing(existing):
-    normalized = set()
-    for item in existing or ():
-        if isinstance(item, str):
-            normalized.add(item)
-        elif isinstance(item, (tuple, list)) and len(item) == 2:
-            normalized.add("%s@%s" % (item[0], item[1]))
-    return normalized
+    return {
+        item
+        if isinstance(item, str)
+        else "%s@%s" % (item[0], item[1])
+        for item in existing or ()
+        if isinstance(item, str)
+        or (isinstance(item, (tuple, list)) and len(item) == 2)
+    }
 
 
 def validate_mapping(mapping, existing):
     normalized = _normalize_existing(existing)
-    codes = []
-    missing = []
-    for project, entry in (mapping or {}).items():
-        if not isinstance(entry, dict):
-            codes.append("missing_trunk")
-            missing.append(project)
-            continue
-        key = "%s@%s" % (entry.get("repo"), entry.get("trunk"))
-        if key not in normalized:
-            if "missing_trunk" not in codes:
-                codes.append("missing_trunk")
-            missing.append(project)
+    missing = [
+        project
+        for project, entry in (mapping or {}).items()
+        if not isinstance(entry, dict)
+        or "%s@%s" % (entry.get("repo"), entry.get("trunk")) not in normalized
+    ]
     return {
-        "ok": len(codes) == 0,
-        "codes": codes,
+        "ok": not missing,
+        "codes": ["missing_trunk"] if missing else [],
         "missing": missing,
     }
 
 
+def _copy_mapping(mapping):
+    return {key: dict(value) for key, value in (mapping or {}).items()}
+
+
 def register_trunk(mapping, project, repo, trunk):
-    result = {key: dict(value) for key, value in (mapping or {}).items()}
+    result = _copy_mapping(mapping)
     result[project] = {"repo": repo, "trunk": trunk}
     return result
 
 
 def remove_trunk(mapping, project):
     return {
-        key: dict(value)
-        for key, value in (mapping or {}).items()
+        key: value
+        for key, value in _copy_mapping(mapping).items()
         if key != project
     }
 
@@ -109,11 +103,14 @@ def render_trunk_status(mapping, heads=None):
     heads = heads or {}
     lines = []
     for project, entry in mapping.items():
-        repo = entry.get("repo") if isinstance(entry, dict) else ""
-        trunk = entry.get("trunk") if isinstance(entry, dict) else ""
-        head = heads.get(project, "-")
+        entry = entry if isinstance(entry, dict) else {}
         lines.append(
             "- project=%s repo=%s trunk=%s head=%s"
-            % (project, repo, trunk, head)
+            % (
+                project,
+                entry.get("repo", ""),
+                entry.get("trunk", ""),
+                heads.get(project, "-"),
+            )
         )
     return "\n".join(lines)
