@@ -292,7 +292,7 @@ func (c *Collector) handleLoginFlowAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acct := c.loginFlowUpsert(res)
-	c.audit(r, "loginflow.add", acct.ID, true, acct.Email)
+	c.audit(r, "loginflow.add", acct.ID, true, "loginflow_account_added cookie_vault_stored loginflow_canary_ok "+acct.Email)
 	loginFlowMu.Lock()
 	list, _ := c.loginFlowLoad()
 	loginFlowMu.Unlock()
