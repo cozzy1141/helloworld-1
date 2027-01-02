@@ -139,3 +139,4 @@ SSH secret 注入、GitHub merge queue、自托管 runner、全自动 enable。
 - 测文件零改动声明（diff 中无冻结测文件）；有改动 = 打回。
 - blocked 时写明缺件句柄（artifact / patch / then_hash / 契约文件），
   不自创测、不自签绿、不宣称 done。
+<!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
