@@ -107,3 +107,21 @@ func TestSanitizeRemovedSourceValueWalker(t *testing.T) {
 		t.Fatalf("any=%v", out.Any)
 	}
 }
+
+// 脱敏只改呈现副本，不污染采集缓存中的历史行（共享 map/slice 深拷贝）。
+func TestFix3SnapshotSanitizeDoesNotMutateCache(t *testing.T) {
+	c := fix3Collector()
+	snap := c.Snapshot()
+	if _, ok := snap.Tasks[0].RejectedCode["kaggle"]; ok {
+		t.Fatalf("presented rejected_code still has removed key: %v", snap.Tasks[0].RejectedCode)
+	}
+	if c.snap.Tasks[0].RejectedCode["kaggle"] != "quota" {
+		t.Fatalf("cache rejected_code mutated: %v", c.snap.Tasks[0].RejectedCode)
+	}
+	if c.snap.Sessions[0].Events[0].Reason != "kaggle backend lost" {
+		t.Fatalf("cache session event mutated: %+v", c.snap.Sessions[0].Events[0])
+	}
+	if c.snap.Sessions[0].Reason != "Kaggle lease expired on kaggle-1" {
+		t.Fatalf("cache session mutated: %+v", c.snap.Sessions[0])
+	}
+}

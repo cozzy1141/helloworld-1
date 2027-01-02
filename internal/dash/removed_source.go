@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/stickland1101/bridge/internal/placement"
+	sessionlog "github.com/stickland1101/bridge/internal/session"
 	"github.com/stickland1101/bridge/internal/supplyread"
 )
 
@@ -114,6 +116,31 @@ func sanitizeSnapshotRemovedSource(out *Snapshot, modes PoolModes) {
 		out.Overview.DataSources = normalizeDataSourceModes(out.Overview.DataSources, modes)
 	}
 	sanitizeRelayState(out.Relay)
+	// Snapshot 浅拷贝共享的 map/slice 先深拷贝，脱敏不污染采集缓存
+	// （历史行原样保留在 c.snap，呈现副本才替换/省略）。
+	for i := range out.Sessions {
+		if out.Sessions[i].Events != nil {
+			ev := make([]sessionlog.Event, len(out.Sessions[i].Events))
+			copy(ev, out.Sessions[i].Events)
+			out.Sessions[i].Events = ev
+		}
+	}
+	for i := range out.Tasks {
+		if out.Tasks[i].RejectedCode != nil {
+			rc := make(map[string]string, len(out.Tasks[i].RejectedCode))
+			for k, v := range out.Tasks[i].RejectedCode {
+				rc[k] = v
+			}
+			out.Tasks[i].RejectedCode = rc
+		}
+	}
+	if out.Pins != nil {
+		pins := make(map[string]placement.Pin, len(out.Pins))
+		for k, v := range out.Pins {
+			pins[k] = v
+		}
+		out.Pins = pins
+	}
 	sanitizeRemovedSourceValue(reflect.ValueOf(out))
 	for i := range out.Tasks {
 		if len(out.Tasks[i].RejectedCode) == 0 {
