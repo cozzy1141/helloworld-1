@@ -58,3 +58,5 @@ redispatch 2027-01-02 18:10: prior session run 53275304938 head d53a7c63 was a c
 <!-- retrigger 2: session 53283430122 cancelled by concurrency -->
 
 <!-- retrigger 3: run 53284150657 verdict red but patch.diff 0B files[] empty; must create non-empty *_test.go patch freezing S1-S8, list failure names -->
+
+<!-- retrigger 4: session cancelled by concurrency; non-empty test patch required -->
