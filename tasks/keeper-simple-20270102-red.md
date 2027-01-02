@@ -47,5 +47,4 @@ scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路�
 | S7 | lifecycle | g | w | 空表REPORT无残留行 |
 | S8 | presentation | g | w | 空态中性禁Error |
 
-<!-- rerun 1798881297: prior session runs cancelled by concurrency -->
-<!-- retrigger-1711 keeper-simple red -->
+<!-- rerun 1798881642: prior session runs cancelled by concurrency -->
