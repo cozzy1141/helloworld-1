@@ -15,7 +15,6 @@ class TaskTableTruth:
 
     def __init__(self, rows, epoch=1):
         rows = copy.deepcopy(rows or {})
-        self.epoch = epoch
         self._epoch = epoch
         self._file_rows = copy.deepcopy(rows)
         self._db_rows = copy.deepcopy(rows)
@@ -29,9 +28,6 @@ class TaskTableTruth:
         self._events = []
         self._writers = {}
         self._overlimit = {"alert": False, "db_bytes": 0, "df_pct": 0}
-        self._registered_by = None
-        self._removed_by = None
-        self._degraded_presentation = None
 
     # -- helpers ---------------------------------------------------------
     def _rows_for_source(self):
@@ -45,26 +41,24 @@ class TaskTableTruth:
         self._events.append(event)
         return event
 
-    # -- truth source / epoch -------------------------------------------
-    def truth_source(self):
-        if self._degraded:
-            return "snapshot"
-        return self._source
-
-    def switch_to_db(self, epoch):
-        self.epoch = epoch
+    def _settle_epoch(self, epoch):
         self._epoch = epoch
         self._source = "db"
         self._degraded = False
         self.db_status = "OK"
+
+    # -- truth source / epoch -------------------------------------------
+    def truth_source(self):
+        return "snapshot" if self._degraded else self._source
+
+    def switch_to_db(self, epoch):
+        self._settle_epoch(epoch)
         event = self._emit(
             {
                 "event": "tasktable_epoch_fence",
-                "keyword": "tasktable_epoch_fence tasktable_db_truth",
-                "evidence": "tasktable_epoch_fence tasktable_db_truth",
                 "epoch": epoch,
-                "new_epoch": epoch,
                 "truth_source": "db",
+                "keywords": "tasktable_epoch_fence tasktable_db_truth",
             }
         )
         return {
@@ -79,7 +73,6 @@ class TaskTableTruth:
         }
 
     def rollback(self, epoch):
-        self.epoch = epoch
         self._epoch = epoch
         self._source = "file"
         self._degraded = False
@@ -120,35 +113,35 @@ class TaskTableTruth:
         current = target.get(row_id, {})
         incoming = copy.deepcopy(row or {})
 
-        if "base_version" in incoming:
-            base_version = incoming.get("base_version")
-            current_version = current.get("version")
-            if base_version != current_version:
-                entry = {
+        if (
+            "base_version" in incoming
+            and incoming.get("base_version") != current.get("version")
+        ):
+            entry = {
+                "row_id": row_id,
+                "base_version": incoming.get("base_version"),
+                "current_version": current.get("version"),
+                "incoming": copy.deepcopy(incoming),
+                "current": copy.deepcopy(current),
+                "base": copy.deepcopy(current),
+                "status": "unresolved",
+            }
+            self._conflict_queue.append(entry)
+            self._emit(
+                {
+                    "event": "conflict_queued",
                     "row_id": row_id,
-                    "base_version": base_version,
-                    "current_version": current_version,
-                    "incoming": copy.deepcopy(incoming),
-                    "current": copy.deepcopy(current),
-                    "base": copy.deepcopy(current),
-                    "status": "unresolved",
+                    "base_version": entry["base_version"],
+                    "current_version": entry["current_version"],
                 }
-                self._conflict_queue.append(entry)
-                self._emit(
-                    {
-                        "event": "conflict_queued",
-                        "row_id": row_id,
-                        "base_version": base_version,
-                        "current_version": current_version,
-                    }
-                )
-                return {
-                    "accepted": False,
-                    "ok": False,
-                    "conflict": True,
-                    "reason": "conflict: base_version mismatch queued for CAS",
-                    "entry": entry,
-                }
+            )
+            return {
+                "accepted": False,
+                "ok": False,
+                "conflict": True,
+                "reason": "conflict: base_version mismatch queued for CAS",
+                "entry": entry,
+            }
 
         persisted = copy.deepcopy(incoming)
         persisted.pop("base_version", None)
@@ -157,7 +150,6 @@ class TaskTableTruth:
             self._file_history[self._epoch] = copy.deepcopy(self._file_rows)
         else:
             self._snapshot[row_id] = copy.deepcopy(persisted)
-
         return {
             "accepted": True,
             "ok": True,
@@ -176,12 +168,7 @@ class TaskTableTruth:
             "db_bytes": db_bytes,
             "df_pct": df_pct,
         }
-        reason = ""
         if triggered:
-            reason = (
-                "overlimit alert: db_bytes=%s df_pct=%s (limit db_bytes>%s or df_pct>%s)"
-                % (db_bytes, df_pct, DB_SIZE_LIMIT, DF_PCT_LIMIT)
-            )
             self._emit(
                 {
                     "event": "overlimit_alert",
@@ -189,6 +176,12 @@ class TaskTableTruth:
                     "df_pct": df_pct,
                 }
             )
+        reason = (
+            "overlimit alert: db_bytes=%s df_pct=%s (limit db_bytes>%s or df_pct>%s)"
+            % (db_bytes, df_pct, DB_SIZE_LIMIT, DF_PCT_LIMIT)
+            if triggered
+            else ""
+        )
         return {
             "alert": triggered,
             "triggered": triggered,
@@ -220,7 +213,8 @@ class TaskTableTruth:
                 "snapshot_degraded": True,
                 "rows": len(self._snapshot),
             }
-        self.db_status = "OK" if not self._degraded else self.db_status
+        if not self._degraded:
+            self.db_status = "OK"
         return {
             "ok": True,
             "db_status": self.db_status,
@@ -230,12 +224,11 @@ class TaskTableTruth:
 
     def keeper_tick(self, broker_down=False):
         self.tick(broker_down=broker_down)
-        line = self.render_line()
         return {
             "ok": not broker_down,
             "epoch": self._epoch,
             "truth_source": self.truth_source(),
-            "line": line,
+            "line": self.render_line(),
         }
 
     def read(self, row_id=None):
@@ -248,11 +241,7 @@ class TaskTableTruth:
 
     def recover(self, epoch=None):
         rec = self.reconcile()
-        diffs = []
-        if isinstance(rec, dict):
-            diffs = rec.get("diffs", [])
-        elif isinstance(rec, list):
-            diffs = rec
+        diffs = rec.get("diffs", []) if isinstance(rec, dict) else rec
         if diffs:
             return {
                 "accepted": False,
@@ -263,11 +252,11 @@ class TaskTableTruth:
                 "truth_source": self.truth_source(),
             }
         if epoch is not None:
-            self.epoch = epoch
-            self._epoch = epoch
-        self._source = "db"
-        self._degraded = False
-        self.db_status = "OK"
+            self._settle_epoch(epoch)
+        else:
+            self._source = "db"
+            self._degraded = False
+            self.db_status = "OK"
         self._snapshot = copy.deepcopy(self._db_rows)
         return {
             "accepted": True,
@@ -279,21 +268,18 @@ class TaskTableTruth:
 
     # -- reconcile / snapshot -------------------------------------------
     def reconcile(self):
-        diffs = []
-        all_ids = sorted(set(self._snapshot) | set(self._db_rows))
-        for row_id in all_ids:
-            snap = self._snapshot.get(row_id)
-            db = self._db_rows.get(row_id)
-            if snap != db:
-                diffs.append(
-                    {
-                        "row_id": row_id,
-                        "reason": "snapshot_db_mismatch",
-                        "snapshot": copy.deepcopy(snap),
-                        "db": copy.deepcopy(db),
-                    }
-                )
-        total = len(all_ids)
+        row_ids = sorted(set(self._snapshot) | set(self._db_rows))
+        diffs = [
+            {
+                "row_id": row_id,
+                "reason": "snapshot_db_mismatch",
+                "snapshot": copy.deepcopy(self._snapshot.get(row_id)),
+                "db": copy.deepcopy(self._db_rows.get(row_id)),
+            }
+            for row_id in row_ids
+            if self._snapshot.get(row_id) != self._db_rows.get(row_id)
+        ]
+        total = len(row_ids)
         return {
             "diffs": diffs,
             "mismatches": len(diffs),
@@ -335,7 +321,6 @@ class TaskTableTruth:
     # -- lifecycle -------------------------------------------------------
     def register_writer(self, name):
         self._writers[name] = True
-        self._registered_by = name
         self._emit(
             {
                 "event": "writer_registered",
@@ -352,11 +337,9 @@ class TaskTableTruth:
 
     def unregister_writer(self, name):
         self._writers.pop(name, None)
-        self._removed_by = name
         self._degraded = True
         self._source = "snapshot"
         self.db_status = "UNKNOWN"
-        self._degraded_presentation = "snapshot_degraded"
         self._emit(
             {
                 "event": "writer_unregistered",
@@ -379,15 +362,11 @@ class TaskTableTruth:
         if self._degraded:
             db_part = "DB=UNKNOWN truth_source=snapshot_degraded snapshot_degraded"
         else:
-            db_part = "DB=%s truth_source=%s" % (
-                self.db_status,
-                self._source,
-            )
-        row_count = len(self._rows_for_source())
+            db_part = "DB=%s truth_source=%s" % (self.db_status, self._source)
         parts = [
             db_part,
             "epoch=%s" % self._epoch,
-            "rows=%s" % row_count,
+            "rows=%s" % len(self._rows_for_source()),
             "candidate=%s" % rec.get("candidate", 0),
             "applied=%s" % rec.get("applied", 0),
             "unknown=%s" % rec.get("unknown", 0),
