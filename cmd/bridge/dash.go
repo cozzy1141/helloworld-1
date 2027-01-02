@@ -64,6 +64,19 @@ type dashCollectWiring struct {
 	ProviderStatusDir string
 }
 
+// evidenceDBDefault is the dash evidence-events writer path: explicit env
+// wins; otherwise the unified DB when a DB domain is enabled for dash.
+// Empty keeps evidence writes off (socket/recorder paths unaffected).
+func evidenceDBDefault() string {
+	if v := strings.TrimSpace(os.Getenv("BRIDGE_EVIDENCE_DB")); v != "" {
+		return v
+	}
+	if bridgedb.EnabledFor("dash") || bridgedb.EnabledFor("evidence") {
+		return bridgedb.DefaultPath()
+	}
+	return ""
+}
+
 func dashCollectOptions(w dashCollectWiring) dashcollect.Options {
 	var providerDirs []string
 	if strings.TrimSpace(w.ProviderStatusDir) != "" {
@@ -129,6 +142,7 @@ func cmdDash(args []string) {
 	backpressureDB := fs.String("backpressure-db", bridgedb.WriteConfiguredPath("backpressure"), "heavy-queue 背压样本统一 DB 写入路径（空=回退 bridge-db，两者皆空关闭；queue 状态文件始终权威，写失败不影响采集）")
 	laneLedgerFile := fs.String("lane-ledger-db", "", "lane 账本统一 DB 路径（/api/lane-ledger*；空=>bridge-db 或默认统一 DB）")
 	bridgeDBSocket := fs.String("bridge-db-socket", os.Getenv(stateowner.SocketEnv), "relay 状态单写者 Unix socket（空则读 legacy JSON）")
+	evidenceDB := fs.String("evidence-db", evidenceDBDefault(), "证据行统一 DB 写入路径（空=关闭直写，socket 配置时走 stateowner 端点；env BRIDGE_EVIDENCE_DB）")
 	collectInterval := fs.Duration("collect-interval", envDuration("BRIDGE_DASH_COLLECT_INTERVAL", 0), "dash 进程内 collect-dash 间隔（默认 0=关闭；生产调度走 deploy-ensure 外部命令，不得同时启用；仅手动诊断用；env BRIDGE_DASH_COLLECT_INTERVAL）")
 	collectTimeout := fs.Duration("collect-timeout", envDuration("BRIDGE_DASH_COLLECT_TIMEOUT", 50*time.Second), "dash 进程内 collect-dash 单轮超时（仅 -collect-interval>0 时生效；默认 50s；env BRIDGE_DASH_COLLECT_TIMEOUT）")
 	legacySQLiteReads := fs.Bool("legacy-sqlite-reads", false, "兼容读取 live SQLite；即便 mode=ro 也可能触碰 WAL/SHM，不满足纯读验收")
@@ -326,6 +340,7 @@ func cmdDash(args []string) {
 		LoginFlowDaemonURL:      *loginFlowDaemonURL,
 		LoginFlowDaemonToken:    os.Getenv("ACCOUNT_NODE_TOKEN"),
 		DashPassword:            os.Getenv(dash.DashPasswordEnv),
+		EvidenceDBPath:          *evidenceDB,
 		CredsStorePath:          *credsStore,
 		CredsKeyFile:            *credsKey,
 		CredsAuditPath:          *credsAudit,

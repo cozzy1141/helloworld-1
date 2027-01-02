@@ -93,6 +93,9 @@ func TestSchemaV9MigrationAndRollbackOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, q := range []string{
+		`DROP TABLE flag_audit`,
+		`DROP TABLE evidence_events`,
+		`DELETE FROM schema_migrations WHERE name='20270102084553_evidence_events'`,
 		`ALTER TABLE tasks DROP COLUMN action_kind`,
 		`ALTER TABLE tasks DROP COLUMN priority`,
 		`ALTER TABLE tasks DROP COLUMN frozen_reason`,

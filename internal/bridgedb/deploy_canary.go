@@ -251,7 +251,9 @@ func (s *Store) RecordDeployCanaryResult(ctx context.Context, in DeployCanaryRes
 				return ErrConflict
 			}
 			out = existing
-			return nil
+			// Evidence row in the same tx; dedupe makes replay a no-op.
+			_, err := appendEvidenceTx(ctx, tx, deployEvidenceEvent(in))
+			return err
 		case !errors.Is(err, sql.ErrNoRows):
 			return err
 		}
@@ -263,13 +265,28 @@ func (s *Store) RecordDeployCanaryResult(ctx context.Context, in DeployCanaryRes
 			in.Overall, checksJSON, rollbackJSON, alarmJSON); err != nil {
 			return err
 		}
+		if _, err := appendEvidenceTx(ctx, tx, deployEvidenceEvent(in)); err != nil {
+			return err
+		}
 		out = in
 		return nil
 	})
 	if err != nil {
 		return DeployCanaryResult{}, err
 	}
+	s.checkpointWALBestEffort(ctx)
 	return out, nil
+}
+
+// deployEvidenceEvent is the deploy entrance of evidence-events-table: the
+// canary verdict lands as a probe-visible evidence row in the same tx.
+func deployEvidenceEvent(in DeployCanaryResult) EvidenceEvent {
+	return EvidenceEvent{
+		RowID:     "deploy:" + in.RunID,
+		Keyword:   EvidenceKeywordWritten + ":deploy_canary",
+		Value:     in.Overall + " tag=" + in.Tag + " sha256=" + in.SHA256,
+		Component: "deploy", Revision: in.Tag, TS: in.ObservedAtMS,
+	}
 }
 
 // GetDeployCanaryResult returns one persisted canary run by id.

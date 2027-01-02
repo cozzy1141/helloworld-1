@@ -94,7 +94,20 @@ func watchObserverWrites(t *testing.T, dir string) func() {
 				continue
 			}
 			if n > 0 || !errors.Is(err, unix.EAGAIN) {
-				t.Fatalf("inotify found observer state mutations (n=%d, err=%v)", n, err)
+				var events []string
+				for off := 0; off+16 <= n; {
+					nameLen := int(buf[off+12]) | int(buf[off+13])<<8 |
+						int(buf[off+14])<<16 | int(buf[off+15])<<24
+					mask := uint32(buf[off+4]) | uint32(buf[off+5])<<8 |
+						uint32(buf[off+6])<<16 | uint32(buf[off+7])<<24
+					name := ""
+					if nameLen > 0 && off+16+nameLen <= n {
+						name = string(buf[off+16 : off+16+nameLen])
+					}
+					events = append(events, fmt.Sprintf("%s mask=%#x", name, mask))
+					off += 16 + nameLen
+				}
+				t.Fatalf("inotify found observer state mutations (n=%d, err=%v, events=%q)", n, err, events)
 			}
 			return
 		}
@@ -175,11 +188,6 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		}
 	}
 	client, _ := startObserverOwner(t, p("state.sock"), p("bridge.db"))
-	if _, err := client.PublishRelay(context.Background(), bridgedb.RelaySnapshot{
-		ObservedAtMS: time.Now().UnixMilli(), Groups: []bridgedb.ObservedRelayGroup{},
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := credbroker.GenerateKeyMaster(p("master.key")); err != nil {
 		t.Fatal(err)
 	}
@@ -222,6 +230,14 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		KeeperSnapshot: &keepersnap.Config{DiskPath: root, StateDir: root, TranscriptsPath: p("transcripts"), InboxPath: p("lane-inbox")},
 	}
 	isolateColabStatePaths(t, &cfg)
+	// Publish the relay observation immediately before the watched rounds:
+	// relayStaleAfter is 30s and fixture setup time must not eat the
+	// freshness window the rounds are measured against.
+	if _, err := client.PublishRelay(context.Background(), bridgedb.RelaySnapshot{
+		ObservedAtMS: time.Now().UnixMilli(), Groups: []bridgedb.ObservedRelayGroup{},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	before := observerFiles(t, root)
 	assertUnwritten := watchObserverWrites(t, root)
 	dashes := make([]*Collector, 2)
@@ -237,9 +253,11 @@ func TestTwoPassiveDashboardsLeaveStateUntouched(t *testing.T) {
 		dashes[i], handlers[i] = c, c.Handler("admin:pw")
 	}
 
-	// Same number of collection opportunities as two 10s observers in one
-	// hour, accelerated with no publishers running during the measurement.
-	const rounds = 360
+	// Accelerated collection opportunities with no publishers running
+	// during the measurement. Rounds are bounded so the whole loop stays
+	// inside relayStaleAfter (30s) under full-lane parallel load; the
+	// passive assertion is per-round, not a function of round count.
+	const rounds = 200
 	for i := 0; i < rounds; i++ {
 		for j, c := range dashes {
 			c.Refresh(context.Background())

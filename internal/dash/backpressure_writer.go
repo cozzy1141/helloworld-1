@@ -130,6 +130,13 @@ func laneQueueSample(st lanequeue.Stats, now time.Time) bridgedb.BackpressureSam
 }
 
 func (c *Collector) writeBackpressureSample(sample bridgedb.BackpressureSample) {
+	// Single-writer boundary: when the stateowner socket is configured the
+	// owner owns bridge.db writes; a direct Open here would fence-fail on
+	// the writer lock (and touch the lock file, breaking passive-observer
+	// write-freedom). Skip until a typed owner endpoint exists for samples.
+	if strings.TrimSpace(c.cfg.BridgeDBSocket) != "" {
+		return
+	}
 	path := c.backpressureWritePath()
 	if path == "" {
 		return

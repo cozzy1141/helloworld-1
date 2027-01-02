@@ -541,6 +541,12 @@ type Config struct {
 	// DashPassword 是 dash 登录密码（env BRIDGE_DASH_PASSWORD 注入）。
 	// 空=保持现状不设门；设置后全部页面/API 需登录，仅 /healthz 豁免。
 	DashPassword string
+	// EvidenceRecorder/EvidenceLister inject the evidence-events write/read
+	// path (tests); nil uses BridgeDBSocket stateowner endpoint, else the
+	// shared bridgedb writer at EvidenceDBPath. See evidence.go.
+	EvidenceRecorder func(ctx context.Context, ev bridgedb.EvidenceEvent) (bool, error)
+	EvidenceLister   func(ctx context.Context, limit int) ([]bridgedb.EvidenceEvent, error)
+	EvidenceDBPath   string
 	// CredsStorePath 是旧版直连密钥库目录（含 keys.json）。仅在未配置
 	// CredsBrokerSocket 的逃生期保留；与 CredsKeyFile 同时给出才启用。
 	CredsStorePath string
@@ -659,6 +665,10 @@ type Collector struct {
 	telemetryDBOnce sync.Once
 	telemetryDB     *bridgedb.Store
 
+	// evidenceDB 是证据行共享写句柄（惰性打开；见 evidence.go）。
+	evidenceDBOnce sync.Once
+	evidenceDB     *bridgedb.Store
+
 	// gate 是探活分级门（probe_tier.go）；nil 表示未启用分级。
 	gate *probeGate
 	// probeAudit 是逐目标探活对账账本（probe_audit.go）。
@@ -757,6 +767,7 @@ func New(rt *router.Router, cfg Config) *Collector {
 		}
 		c.ring[name] = h
 	})
+	c.recordStartupEvidence()
 	return c
 }
 
@@ -1639,6 +1650,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleLoginFlow(w, r)
 		case strings.Contains(p, "/api/actions/"):
 			c.handleActions(w, r)
+		case strings.HasSuffix(p, "/api/evidence-events"):
+			c.handleEvidenceEvents(w, r)
 		case strings.HasSuffix(p, "/api/creds/events"):
 			c.handleCredsEvents(w, r)
 		case strings.HasSuffix(p, "/api/creds/audit"):
@@ -1850,8 +1863,12 @@ func (c *Collector) requireAdmin(w http.ResponseWriter, r *http.Request, action,
 	return true
 }
 
-// audit 记一条审计。
+// audit 记一条审计。Actions 审计点同点双写证据行（evidence-events-table），
+// 证据写不依赖 AdminStore 是否配置。
 func (c *Collector) audit(r *http.Request, action, target string, ok bool, reason string) {
+	if strings.HasPrefix(action, "actions.") {
+		c.recordActionsEvidence(action, target, ok, reason)
+	}
 	if c.cfg.AdminStore == nil {
 		return
 	}
