@@ -1,6 +1,7 @@
 package dash
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -158,5 +159,92 @@ func TestFix2RemovedSourceHelpersMutation(t *testing.T) {
 	out := filterRemovedProviderCards(cards)
 	if len(out) != 2 || out[0].Name != "colab-a" || out[1].Name != "edge-1" {
 		t.Fatalf("filterRemovedProviderCards: %+v", out)
+	}
+}
+
+func TestFix2ReconcileSummaryMutation(t *testing.T) {
+	now := int64(1_800_000_000)
+	reg := &SessionRegistry{Known: true, Live: 0, LiveByPool: map[string]int64{OverviewPoolColab: 0}, UpdatedAt: now}
+	relay := &RelayState{Observed: true, Reported: true, Updated: now, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
+	disabled := &CodegConnections{Status: string(SourceModeDisabled), Detail: "停用·未接线"}
+	rc := buildSessionReconciliation(reg, "", relay, disabled, now)
+	if rc == nil || !rc.OK || rc.Mismatch || rc.Degraded {
+		t.Fatalf("idle + codeg disabled must be ok: %+v", rc)
+	}
+	if len(rc.Checks) != 1 || rc.Checks[0].Key != "registry_vs_relay" {
+		t.Fatalf("codeg disabled: only registry_vs_relay check: %+v", rc.Checks)
+	}
+	if strings.Contains(rc.Summary, "No Data") || strings.Contains(rc.Summary, "失配") {
+		t.Fatalf("summary must not red disabled/idle: %q", rc.Summary)
+	}
+	// registry error source degrades with Error label.
+	rc = buildSessionReconciliation(nil, "boom", relay, disabled, now)
+	if rc.OK || !rc.Degraded || !strings.Contains(rc.Summary, "Error") {
+		t.Fatalf("registry error summary: %+v", rc)
+	}
+	// occupied with no relay registration mismatches.
+	reg.Live = 2
+	relay.Groups[0].Agents = 0
+	rc = buildSessionReconciliation(reg, "", relay, disabled, now)
+	if !rc.Mismatch || rc.OK {
+		t.Fatalf("occupied no relay must mismatch: %+v", rc)
+	}
+	// codeg active numeric both-positive: degraded check, summary not degraded.
+	relay.Groups[0].Agents = 1
+	reg.Live = 2
+	three := int64(3)
+	codeg := &CodegConnections{Status: DataSourceStatusOK, Known: true, Count: &three, UpdatedAt: now}
+	rc = buildSessionReconciliation(reg, "", relay, codeg, now)
+	if rc.Mismatch || rc.Degraded || !rc.OK {
+		t.Fatalf("numeric diagnostic must not degrade summary: %+v", rc)
+	}
+	if len(rc.Checks) != 3 {
+		t.Fatalf("codeg active: 3 checks: %+v", rc.Checks)
+	}
+	// codeg zero with live sessions: mismatch.
+	zero := int64(0)
+	codeg.Count = &zero
+	rc = buildSessionReconciliation(reg, "", relay, codeg, now)
+	if !rc.Mismatch || rc.OK {
+		t.Fatalf("codeg zero occupied must mismatch: %+v", rc)
+	}
+}
+
+func TestFix2ThreePoolExpectedMutation(t *testing.T) {
+	dir := t.TempDir()
+	policy, leases := writeSchedBase(t, dir)
+	cfg := Config{
+		History:         5,
+		SchedPolicyPath: policy,
+		LeasesPath:      leases,
+		PoolModes:       DefaultPoolModes(),
+	}
+	isolateColabStatePaths(t, &cfg)
+	c := New(loadRouter(t, ""), cfg)
+	snap := c.Refresh(context.Background())
+	bySource := map[string]DataSourceEnvelope{}
+	for _, e := range snap.DataSources {
+		bySource[e.Source] = e
+		if strings.Contains(e.Source, removedProviderKey) {
+			t.Fatalf("removed envelope residual: %+v", e)
+		}
+	}
+	for _, src := range []string{"three_pool.modelscope-cn", "three_pool.modelscope-ai"} {
+		e, ok := bySource[src]
+		if !ok {
+			continue // source may be absent when unconfigured; absence is not red
+		}
+		if e.Expected {
+			t.Fatalf("%s disabled by default must not be expected: %+v", src, e)
+		}
+	}
+	if e, ok := bySource["codeg_connections"]; ok {
+		if e.Expected || e.Status != string(SourceModeDisabled) {
+			t.Fatalf("codeg default disabled envelope: %+v", e)
+		}
+	}
+	if snap.CodegConnections == nil || snap.CodegConnections.Status != string(SourceModeDisabled) ||
+		!strings.Contains(snap.CodegConnections.Detail, "停用·未接线") {
+		t.Fatalf("codeg disabled synthesis: %+v", snap.CodegConnections)
 	}
 }
