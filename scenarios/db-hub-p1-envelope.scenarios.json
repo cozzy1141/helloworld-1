@@ -1,9 +1,8 @@
 {
  "row_id": "db-hub-p1-envelope",
  "scenario_author": "main-20270102",
- "then_hash": "071cbabb0e2406c818b05df4dc7f709625f855943b56f3b5099acfc28cf76298",
- "then_hash_algo": "sha256(json.dumps(scenarios,sort_keys=True,separators=(',',':'),ensure_ascii=False))",
- "table_anchor_truncated": "86dca280001f",
+ "then_hash": "86dca280001f9067a01a5902591222605ca3fb5a208671ed3d7e8053fc99ad12",
+ "then_hash_note": "keeper _kt_then_hash canonical full64, prefix matches table anchor 86dca280001f; table re-anchor keeper/main",
  "scenario_count": 8,
  "example_mapping": {
   "rules": [
