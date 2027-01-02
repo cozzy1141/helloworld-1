@@ -69,6 +69,7 @@ type actionsRequest struct {
 	Repo        string `json:"repo"`
 	AgentBranch string `json:"agent_branch"`
 	TokenRef    string `json:"token_ref"`
+	Token       string `json:"token"` // add-token only; never stored/logged/echoed
 	Concurrency *int   `json:"concurrency"`
 	Enabled     *bool  `json:"enabled"`
 	TaskID      string `json:"task_id"`
@@ -305,6 +306,8 @@ func (c *Collector) handleActionsPost(w http.ResponseWriter, r *http.Request, st
 		writeJSONStatus(w, status, map[string]any{"ok": false, "error": err.Error()})
 	}
 	switch req.Op {
+	case "add-token":
+		c.handleAddToken(w, r, store, req)
 	case "add":
 		conc := 0
 		if req.Concurrency != nil {

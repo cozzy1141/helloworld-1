@@ -1613,16 +1613,19 @@ body.modal-open .content{overflow:hidden}
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
-          <div class="panel-head"><div><h2>添加账号</h2><p>token 只填 cred ref（先在密钥库录入明文），这里不收、不存、不回显明文。提交后探活 branch / workflow / ref，失败不落库。</p></div></div>
+          <div class="panel-head"><div><h2>添加账号</h2><p>只填 token，代码自动识别账号、定位 agent 仓与分支并入库；token 只进密钥库密文，不回显。重复添加同账号即更新 token。</p></div></div>
           <div class="panel-body">
             <div class="act-form">
-              <label>账号名<input class="input" id="actName" placeholder="cozzy1141" autocomplete="off"></label>
-              <label>owner<input class="input" id="actOwner" placeholder="cozzy1141" autocomplete="off"></label>
-              <label>仓名<input class="input" id="actRepo" placeholder="helloworld-1" autocomplete="off"></label>
-              <label>agent 分支<input class="input" id="actBranch" placeholder="feature-agent-test" autocomplete="off"></label>
-              <label>cred ref<input class="input" id="actTokenRef" placeholder="cred://git/cozzy1141" autocomplete="off" spellcheck="false"></label>
-              <label>并发上限（0 = 不限）<input class="input" id="actConcurrency" type="number" min="0" step="1" value="0"></label>
+              <label>GitHub token<input class="input" id="actToken" type="password" placeholder="粘贴 token" autocomplete="off" spellcheck="false"></label>
             </div>
+            <details id="actAdvanced" style="margin-top:10px">
+              <summary>高级选项</summary>
+              <div class="act-form" style="margin-top:10px">
+                <label>仓名覆盖<input class="input" id="actRepoOverride" placeholder="自动识别" autocomplete="off"></label>
+                <label>agent 分支覆盖<input class="input" id="actBranchOverride" placeholder="自动识别" autocomplete="off"></label>
+                <label>并发上限（0 = 不限）<input class="input" id="actConcurrency" type="number" min="0" step="1" value="0"></label>
+              </div>
+            </details>
             <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
               <button class="btn primary" id="actAddBtn" type="button">添加账号</button>
             </div>
@@ -4788,23 +4791,23 @@ body.modal-open .content{overflow:hidden}
     return bits.length?'探活：'+bits.join(' · '):'';
   }
   async function actAdd(){
-    var body={
-      name:($('#actName')&&$('#actName').value.trim())||'',
-      owner:($('#actOwner')&&$('#actOwner').value.trim())||'',
-      repo:($('#actRepo')&&$('#actRepo').value.trim())||'',
-      agent_branch:($('#actBranch')&&$('#actBranch').value.trim())||'',
-      token_ref:($('#actTokenRef')&&$('#actTokenRef').value.trim())||'',
-      concurrency:parseInt(($('#actConcurrency')&&$('#actConcurrency').value)||'0',10)
-    };
-    if(!body.name||!body.owner||!body.repo||!body.agent_branch){ actionsNotice('账号名 / owner / 仓名 / agent 分支必填','danger'); return; }
-    if(body.token_ref.indexOf('cred://')!==0||/\s/.test(body.token_ref)){ actionsNotice('cred ref 须形如 cred://git/cozzy1141 — 只填 cred ref，不要粘贴明文 token','danger'); return; }
-    if(isNaN(body.concurrency)||body.concurrency<0){ actionsNotice('并发上限须为 ≥0 整数（0 = 不限）','danger'); return; }
+    var token=($('#actToken')&&$('#actToken').value.trim())||'';
+    if(!token){ actionsNotice('只填 token：粘贴 GitHub token 后点添加账号','danger'); return; }
+    var conc=parseInt(($('#actConcurrency')&&$('#actConcurrency').value)||'0',10);
+    if(isNaN(conc)||conc<0){ actionsNotice('并发上限须为 ≥0 整数（0 = 不限）','danger'); return; }
+    var body={op:'add-token',token:token,concurrency:conc};
+    var repo=($('#actRepoOverride')&&$('#actRepoOverride').value.trim())||'';
+    var branch=($('#actBranchOverride')&&$('#actBranchOverride').value.trim())||'';
+    if(repo) body.repo=repo;
+    if(branch) body.agent_branch=branch;
     try{
       var r=await actFetch('POST','api/actions/accounts',body);
+      $('#actToken').value='';
       if(!r.ok||r.v.ok===false){ actionsNotice(((r.v&&r.v.error)||('添加失败 HTTP '+r.status))+' '+actProbeText(r.v),'danger'); return; }
-      actionsNotice('已添加 '+body.name+' '+actProbeText(r.v),'success');
+      var a=r.v.account||{};
+      actionsNotice((r.v.rotated?'已更新 token ':'已添加 ')+((a.owner||'')+'/'+(a.repo||'')+' '+(a.agent_branch||''))+' '+actProbeText(r.v),'success');
       if(r.v.accounts) renderActions(r.v); else loadActions();
-    }catch(e){ actionsNotice('添加失败：'+(e&&e.message?e.message:e),'danger'); }
+    }catch(e){ $('#actToken').value=''; actionsNotice('添加失败：'+(e&&e.message?e.message:e),'danger'); }
   }
   function actStatusEl(id){
     var card=document.querySelector('[data-act-card="'+CSS.escape(String(id))+'"]');

@@ -520,6 +520,9 @@ type Config struct {
 	// ActionsTokenResolver 可注入 token 解析（测试用）；nil 时经 cred-broker
 	// 0600 admin socket resolve（kind=github-actions 白名单+policy+审计）。
 	ActionsTokenResolver func(ctx context.Context, ref, repo, branch string) (string, error)
+	// ActionsTokenPutter 可注入 token 入 vault（测试用）；nil 时经 cred-broker
+	// 0600 admin socket put（kind=github-actions，replace=rotate）。
+	ActionsTokenPutter func(ctx context.Context, name, owner, repo, token string) error
 	// LoginFlowAccountsPath 是登录账号注册表 JSON（只存邮箱/quota/auth_state/
 	// cred ref，cookie 只进 broker vault 密文）。空表示关闭登录账号区块。
 	LoginFlowAccountsPath string

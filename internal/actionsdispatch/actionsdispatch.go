@@ -538,10 +538,59 @@ func (d *Dispatcher) pushTask(ctx context.Context, token string, acct Account, d
 
 type workflowRun struct {
 	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Path       string `json:"path"`
 	Status     string `json:"status"`
 	Conclusion string `json:"conclusion"`
 	HeadSHA    string `json:"head_sha"`
 	HTMLURL    string `json:"html_url"`
+}
+
+// isSessionRun identifies the session workflow run. A push to the agent
+// branch also triggers ci runs on the same head_sha (2027-01-02 实测:
+// ci completed first, no artifact, envelope falsely missing), so only
+// session runs may be picked. Runs with neither path nor name (legacy
+// fakes) are unknown, not non-session.
+func (r workflowRun) isSessionRun() (session, known bool) {
+	if strings.HasSuffix(r.Path, ".github/workflows/session.yml") || strings.EqualFold(r.Name, "session") {
+		return true, true
+	}
+	return false, r.Path != "" || r.Name != ""
+}
+
+// pickSessionRun returns the completed session run for headSHA. It waits
+// (ok=false) while a session run is still running or only identified
+// non-session runs (ci) have appeared; an unknown-identity completed run
+// is accepted only when no identified run exists at all.
+func pickSessionRun(runs []workflowRun, headSHA string) (workflowRun, bool) {
+	var unknown *workflowRun
+	identified := false
+	for i := range runs {
+		run := runs[i]
+		if run.HeadSHA != headSHA {
+			continue
+		}
+		session, known := run.isSessionRun()
+		if session {
+			if run.Status == "completed" {
+				return run, true
+			}
+			identified = true
+			continue
+		}
+		if known {
+			identified = true
+			continue
+		}
+		if run.Status == "completed" && unknown == nil {
+			cp := run
+			unknown = &cp
+		}
+	}
+	if unknown != nil && !identified {
+		return *unknown, true
+	}
+	return workflowRun{}, false
 }
 
 func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, headSHA string) (workflowRun, error) {
@@ -561,10 +610,8 @@ func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, he
 		if err := d.gh(ctx, token, http.MethodGet, path, nil, &out); err != nil {
 			return workflowRun{}, err
 		}
-		for _, run := range out.Runs {
-			if run.HeadSHA == headSHA && run.Status == "completed" {
-				return run, nil
-			}
+		if run, ok := pickSessionRun(out.Runs, headSHA); ok {
+			return run, nil
 		}
 		select {
 		case <-ctx.Done():
