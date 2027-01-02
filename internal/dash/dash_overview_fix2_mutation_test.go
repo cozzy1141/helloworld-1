@@ -167,7 +167,7 @@ func TestFix2RemovedSourceHelpersMutation(t *testing.T) {
 func TestFix2ReconcileSummaryMutation(t *testing.T) {
 	now := int64(1_800_000_000)
 	reg := &SessionRegistry{Known: true, Live: 0, LiveByPool: map[string]int64{OverviewPoolColab: 0}, UpdatedAt: now}
-	relay := &RelayState{Observed: true, Reported: true, Updated: now, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
+	relay := &RelayState{Observed: true, Reported: true, Updated: now, Stale: true, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
 	disabled := &CodegConnections{Status: string(SourceModeDisabled), Detail: "停用·未接线"}
 	rc := buildSessionReconciliation(reg, "", relay, disabled, now)
 	if rc == nil || !rc.OK || rc.Mismatch || rc.Degraded {
@@ -285,11 +285,11 @@ func TestFix2ReconcileStaleNoDataSummaryMutation(t *testing.T) {
 		t.Fatalf("disabled codeg must not appear in summary: %q", rc.Summary)
 	}
 	// Stale registry (old UpdatedAt) degrades with 过期 label.
-	reg := &SessionRegistry{Known: true, Live: 1, LiveByPool: map[string]int64{OverviewPoolColab: 1}, UpdatedAt: now - 100000}
-	relay := &RelayState{Observed: true, Reported: true, Updated: now, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
+	reg := &SessionRegistry{Known: true, Live: 1, LiveByPool: map[string]int64{OverviewPoolColab: 1}, UpdatedAt: now}
+	relay := &RelayState{Observed: true, Reported: true, Updated: now, Stale: true, Groups: []RelayGroup{{ID: "g", Enabled: true, Agents: 1, Members: []string{"colab-a"}}}}
 	rc = buildSessionReconciliation(reg, "", relay, disabled, now)
 	if rc.OK || !rc.Degraded {
-		t.Fatalf("stale registry degraded: %+v", rc)
+		t.Fatalf("stale relay degraded: %+v", rc)
 	}
 	if !strings.Contains(rc.Summary, "过期") && !strings.Contains(rc.Summary, "No Data") && !strings.Contains(rc.Summary, "Error") {
 		t.Fatalf("stale summary label: %q", rc.Summary)
