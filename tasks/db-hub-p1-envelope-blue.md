@@ -33,3 +33,4 @@ rgb: red run 53282248115 verdict=红 9 failures; green run 53282865248 verdict=�
 | S8 | presentation | 暂无新 envelope(预期)与日增>500(故障) | 打开 keeper 一行 | 预期无数据中性禁Error;仅超限/对账差红并带数值 |
 
 重触发2: pending槽替换, 任务不变。
+<!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
