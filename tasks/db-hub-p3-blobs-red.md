@@ -54,3 +54,5 @@ python3 -m unittest discover -s scripts/db_hub_p3_blobs -v
 不要改其他文件。envelope 全字段：phase/then_hash/change_kind/test_types/
 coverage{scenarios,diff_pct,mutation,property,true_row_keywords}/delta/successor/
 run_id/head_sha/ci.ok/ci.verdict，红阶段 verdict=red（失败名单齐），不标绿/蓝。
+
+重跑注: 首run 53275437503 被并发cancel, retrigger 1。
