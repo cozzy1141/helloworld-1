@@ -145,6 +145,8 @@ func cmdDash(args []string) {
 	agentStatus := fs.String("agent-status", agents.DefaultStatusPath(), "agent 状态文件（reconcile 写、面板读）")
 	executorConfig := fs.String("executor-config", dash.ExecutorConfigDirFromEnv(), "执行端安装配置目录（executor.yaml + manifests/ overlay；env BRIDGE_EXECUTOR_CONFIG_DIR）")
 	actionsAccounts := fs.String("actions-accounts", os.Getenv("BRIDGE_ACTIONS_ACCOUNTS"), "GitHub Actions 派发账号表 JSON（只存 cred ref；空表示关闭 Actions 区块；env BRIDGE_ACTIONS_ACCOUNTS）")
+	loginFlowAccounts := fs.String("loginflow-accounts", os.Getenv("BRIDGE_LOGINFLOW_ACCOUNTS"), "登录账号注册表 JSON（只存邮箱/quota/cred ref，cookie 入 broker vault；空表示关闭登录账号区块；env BRIDGE_LOGINFLOW_ACCOUNTS）")
+	loginFlowDaemonURL := fs.String("loginflow-daemon-url", envOr("BRIDGE_LOGINFLOW_DAEMON_URL", "http://127.0.0.1:19733"), "account-node daemon 回环地址（env BRIDGE_LOGINFLOW_DAEMON_URL）")
 	credsBrokerSocket := fs.String("creds-broker-socket", firstNonEmpty(os.Getenv("BRIDGE_CREDS_BROKER_SOCKET"), os.Getenv("BRIDGE_CRED_ADMIN_SOCKET")), "cred-broker 管理面 unix socket；配置后 dash 不持有 master.key，密钥库操作全部经 broker")
 	credsStore := fs.String("creds-store", "", "旧版直连凭据密钥库目录（逃生期保留；配置 -creds-broker-socket 时不使用）")
 	credsKey := fs.String("creds-key-file", "", "旧版直连密钥库主密钥文件（32 字节，0600；配置 -creds-broker-socket 时不读取）")
@@ -322,6 +324,9 @@ func cmdDash(args []string) {
 		ExecutorConfigDir:       *executorConfig,
 		CredsBrokerSocket:       *credsBrokerSocket,
 		ActionsAccountsPath:     *actionsAccounts,
+		LoginFlowAccountsPath:   *loginFlowAccounts,
+		LoginFlowDaemonURL:      *loginFlowDaemonURL,
+		LoginFlowDaemonToken:    os.Getenv("ACCOUNT_NODE_TOKEN"),
 		DashPassword:            os.Getenv(dash.DashPasswordEnv),
 		CredsStorePath:          *credsStore,
 		CredsKeyFile:            *credsKey,
