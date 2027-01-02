@@ -502,7 +502,7 @@ func TestWireBoundaryCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "-p|8080:80/tcp|-p|8443:443/tcp|-p|10.0.0.1:9443:443/tcp|--entrypoint|/only"
+	want := "-p|8443:443/tcp|-p|10.0.0.1:9443:443/tcp|-p|8080:80/tcp|--entrypoint|/only"
 	if got := strings.Join(copied.Args, "|"); got != want {
 		t.Fatalf("ports/entrypoint args=%q want %q", got, want)
 	}
