@@ -134,5 +134,42 @@ class DockerRunScriptTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
+class GoMemLimitEnvTest(unittest.TestCase):
+    """dash-broker-memory-opt ① S1/S4: compose env 为生产权威口径，
+    dash/dash-tasks 96MiB、broker 64MiB、GOGC=50，插值默认值与 Go 侧
+    memtune Defaults 字面相等防漂移；回滚 = env 设 off/100 重启。"""
+
+    def _env(self, doc, service):
+        env = doc["services"][service].get("environment") or {}
+        self.assertIsInstance(env, dict, service)
+        return env
+
+    def test_control_dash_broker_gomemlimit_gogc(self):
+        doc = _load_yaml("deploy/docker/compose.control.yml")
+        for service, limit in (("dash", "96MiB"), ("dash-tasks", "96MiB"),
+                               ("cred-broker", "64MiB")):
+            env = self._env(doc, service)
+            self.assertIn("GOMEMLIMIT", env, service)
+            self.assertIn("GOGC", env, service)
+            _, limit_default = _interp(env["GOMEMLIMIT"])
+            _, gogc_default = _interp(env["GOGC"])
+            self.assertEqual(limit_default, limit, service)
+            self.assertEqual(gogc_default, "50", service)
+
+    def test_minimal_compose_broker_gomemlimit_gogc(self):
+        doc = _load_yaml("deploy/docker-compose.yml")
+        env = self._env(doc, "broker")
+        _, limit_default = _interp(env["GOMEMLIMIT"])
+        _, gogc_default = _interp(env["GOGC"])
+        self.assertEqual(limit_default, "64MiB")
+        self.assertEqual(gogc_default, "50")
+
+    def test_go_defaults_match_compose(self):
+        dash_go = (_REPO / "cmd/bridge/dash_memtune.go").read_text(encoding="utf-8")
+        broker_go = (_REPO / "cmd/cred-broker/memopt.go").read_text(encoding="utf-8")
+        self.assertIn('"96MiB"', dash_go)
+        self.assertIn('"64MiB"', broker_go)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

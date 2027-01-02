@@ -592,6 +592,9 @@ type Collector struct {
 	rt  *router.Router
 	cfg Config
 
+	// startedAt backs /metrics uptime_s (zero in bare test Collectors).
+	startedAt time.Time
+
 	hist *historyStore
 
 	mu   sync.RWMutex
@@ -717,6 +720,7 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
+		startedAt:     time.Now(),
 		rt:            rt,
 		cfg:           cfg,
 		hist:          newHistoryStore(cfg.StatePath),
@@ -1539,6 +1543,9 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+		case strings.HasSuffix(p, "/metrics"):
+			// 内存快照：在 switch 内即过 auth+passwordGate，不免签。
+			c.handleMetrics(w, r)
 		case strings.HasSuffix(p, "/api/keeper/inbox-wake"):
 			c.handleKeeperInboxWake(w, r)
 		case strings.HasSuffix(p, "/api/keeper/snapshot") || strings.HasSuffix(p, "/api/snapshot"):

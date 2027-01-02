@@ -90,6 +90,8 @@ func dashCollectOptions(w dashCollectWiring) dashcollect.Options {
 // 它与 serve 是两种东西：serve 在执行端提供能力，dash 在控制面只看不干。
 // 所以 dash 不需要 token，只认自己的 -auth；采集走各后端的 HMAC 客户端。
 func cmdDash(args []string) {
+	// 内存帽先于 flag 解析与长-lived 状态分配（dash_memtune.go）。
+	applyDashMemtune()
 	fs := flag.NewFlagSet("dash", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:8765", "监听地址（默认仅回环）")
 	auth := fs.String("auth", "", "HTTP Basic 认证 user:pass（已废弃：口令会出现在 ps/argv，请改用 -auth-file）")
