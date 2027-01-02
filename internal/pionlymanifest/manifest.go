@@ -24,7 +24,7 @@ func Judge(m map[string]Entry, name, sha string) string {
 	if e.SHA256 != "" && sha != e.SHA256 {
 		return "pi_only_distributor=reject_sha256"
 	}
-	if !e.Enabled && sha == "" {
+	if !e.Enabled && (sha == "" || e.SHA256 == "") {
 		return "pi_only_distributor=reject_sha256"
 	}
 	return "pi_only_distributor=ok"
