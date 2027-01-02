@@ -377,3 +377,51 @@ func TestRebuildAndLimitExactStrings(t *testing.T) {
 		t.Fatalf("unknown watchdog fields: %+v", d)
 	}
 }
+
+func TestRelayRemainingBoundaries(t *testing.T) {
+	now := time.Unix(1799000000, 0).UTC()
+	cp := Checkpoint{TaskID: "t-1", Phase: "red", Next: make([]string, 100), UpdatedAt: now}
+	for i := range cp.Next {
+		cp.Next[i] = "n"
+	}
+	if err := cp.Validate(); err != nil {
+		t.Fatalf("100 entries: %v", err)
+	}
+	ctx, err := relayCP().RebuildContext("BOOK\n")
+	if err != nil || strings.HasSuffix(ctx, "BOOK\n\n") || !strings.HasSuffix(ctx, "BOOK\n") {
+		t.Fatalf("trailing newline rebuild: %q %v", ctx[len(ctx)-10:], err)
+	}
+	// DispatchSuccessor 全链: envelope 缺失时 relay NextAttempt=checkpoint.attempt+1,
+	// 且账号投影 relay attempt 与 runner total/cores 精确落盘。
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodPut:
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"commit":{"sha":"abc123head"}}`)
+		case strings.Contains(p, "/actions/runs") && !strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, `{"workflow_runs":[{"id":4242,"status":"completed","conclusion":"success","head_sha":"abc123head","html_url":"https://example/run/4242"}]}`)
+		case strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, `{"artifacts":[]}`)
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	store := NewStore(filepath.Join(t.TempDir(), "a.json"))
+	if _, err := store.Add(testAccount("cozzy1141")); err != nil {
+		t.Fatal(err)
+	}
+	d := &Dispatcher{Store: store, GitHubBase: srv.URL, PollInterval: time.Millisecond, MaxPolls: 5,
+		ResolveToken: func(ctx context.Context, ref, repo, branch string) (string, error) { return "tok", nil }}
+	res, err := d.DispatchSuccessor(context.Background(), "relay-1", "book", *relayCP())
+	if err != nil || res.Relay == nil || res.Relay.Action != "successor" || res.Relay.NextAttempt != 2 {
+		t.Fatalf("successor envelope missing: %+v err=%v", res, err)
+	}
+	list, _ := store.List()
+	if list[0].LastRelayAction != "successor" || list[0].LastRelayAttempt != 1 || list[0].LastRelayReason == "" {
+		t.Fatalf("relay projection exact: %+v", list[0])
+	}
+}
