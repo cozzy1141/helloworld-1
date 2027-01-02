@@ -179,3 +179,20 @@ func TestFix3QueueUnobservedDisabled(t *testing.T) {
 		t.Fatal("已移除源配置 active 不应复活")
 	}
 }
+
+// S8 回归（生产实测 2027-01-02）：normalize 多次调用须幂等——
+// Snapshot 出口与 overview 聚合各规范化一次，第二次不得把 mode 写回 active
+// （status=disabled/expected=false/mode=active 三元不一致）。
+func TestFix3QueueNormalizeIdempotent(t *testing.T) {
+	envs := []DataSourceEnvelope{
+		{Source: "queue", Expected: true, Status: DataSourceStatusNoData},
+		{Source: "lane_queue", Expected: true, Status: DataSourceStatusNoData},
+	}
+	once := normalizeDataSourceModes(envs, DefaultPoolModes())
+	twice := normalizeDataSourceModes(once, DefaultPoolModes())
+	for _, e := range twice {
+		if e.Mode != string(SourceModeDisabled) || e.Expected || e.Status != string(SourceModeDisabled) {
+			t.Fatalf("%s 二次规范化应保持 disabled/expected=false: %+v", e.Source, e)
+		}
+	}
+}
