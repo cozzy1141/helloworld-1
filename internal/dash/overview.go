@@ -137,6 +137,10 @@ type OverviewSummary struct {
 	SupplyObservedAt *int64             `json:"supply_observed_at_ms,omitempty"`
 	SupplyError      string             `json:"supply_error,omitempty"`
 	SupplyAlerts     []supplyread.Alert `json:"supply_alerts,omitempty"`
+
+	// DeployBadge 是部署徽标（deploy-agent state.json + 最近回执）：
+	// digest 短码 + canary + 回执 status；无记录中性空态禁 Error (S6/S8)。
+	DeployBadge *DeployBadge `json:"deploy_badge,omitempty"`
 }
 
 // aggregateOverview 从 Snapshot 的最终卡片列表计算概览。
