@@ -1,0 +1,162 @@
+package dash
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Mutation-strengthening for fix2 branches (slow-lane gremlins gate).
+// Then unchanged: assertions only pin frozen S1-S8 semantics.
+
+func TestFix2NormalizeLaneQueueAndTranscriptsMutation(t *testing.T) {
+	one := func(e DataSourceEnvelope, modes PoolModes) DataSourceEnvelope {
+		out := normalizeDataSourceModes([]DataSourceEnvelope{e}, modes)
+		if len(out) != 1 {
+			t.Fatalf("want 1 envelope, got %+v", out)
+		}
+		return out[0]
+	}
+	lq := DataSourceEnvelope{Source: "lane_queue", Expected: true, Status: DataSourceStatusNoData, Detail: "lane_queue 尚未初始化"}
+	if got := one(lq, DefaultPoolModes()); got.Status != string(SourceModeDisabled) || got.Expected {
+		t.Fatalf("uninitialized lane_queue must be disabled: %+v", got)
+	}
+	lqObs := lq
+	lqObs.Observed = true
+	if got := one(lqObs, DefaultPoolModes()); got.Status != DataSourceStatusNoData || !got.Expected {
+		t.Fatalf("observed lane_queue must stay: %+v", got)
+	}
+	lqOther := lq
+	lqOther.Detail = "读取失败"
+	if got := one(lqOther, DefaultPoolModes()); got.Status != DataSourceStatusNoData || !got.Expected {
+		t.Fatalf("lane_queue other detail must stay: %+v", got)
+	}
+	if got := one(lq, PoolModes{"lane_queue": SourceModeActive}); got.Status != DataSourceStatusNoData || !got.Expected {
+		t.Fatalf("explicit active lane_queue must stay: %+v", got)
+	}
+	lqErr := lq
+	lqErr.Status = DataSourceStatusError
+	if got := one(lqErr, DefaultPoolModes()); got.Status != DataSourceStatusError || !got.Expected {
+		t.Fatalf("lane_queue error must stay red: %+v", got)
+	}
+	tr := DataSourceEnvelope{Source: "session_transcripts", Expected: true, Status: DataSourceStatusError, Error: "perm"}
+	if got := one(tr, DefaultPoolModes()); got.Status != DataSourceStatusError || !got.Expected {
+		t.Fatalf("transcripts true error must stay: %+v", got)
+	}
+	trObs := DataSourceEnvelope{Source: "session_transcripts", Expected: true, Observed: true, Status: DataSourceStatusNoData}
+	if got := one(trObs, DefaultPoolModes()); got.Status != DataSourceStatusNoData || !got.Expected {
+		t.Fatalf("observed transcripts must stay: %+v", got)
+	}
+	agg := DataSourceEnvelope{Source: "provider_status", Expected: true, Status: DataSourceStatusNoData}
+	if got := one(agg, PoolModes{"colab": SourceModeActive}); got.Status != DataSourceStatusNoData || !got.Expected {
+		t.Fatalf("provider_status colab active must stay: %+v", got)
+	}
+	if got := one(agg, PoolModes{"colab": SourceModeDisabled}); got.Status != string(SourceModeDisabled) || got.Expected {
+		t.Fatalf("provider_status colab disabled: %+v", got)
+	}
+}
+
+func TestFix2PresenceMessagesMutation(t *testing.T) {
+	src := func(key string, n int64) ReconcileSource {
+		return ReconcileSource{Key: key, Label: key, Status: DataSourceStatusOK, Count: &n}
+	}
+	c := buildCheck("k", src("reg", 0), src("relay", 1), "presence_left")
+	if c.Status != "ok" || !strings.Contains(c.Message, "执行端空闲") || c.Kind != "presence" {
+		t.Fatalf("idle presence: %+v", c)
+	}
+	c = buildCheck("k", src("reg", 1), src("relay", 1), "presence_left")
+	if c.Status != "ok" || !strings.Contains(c.Message, "存在性一致") {
+		t.Fatalf("both present: %+v", c)
+	}
+	c = buildCheck("k", src("reg", 0), src("relay", 0), "presence_left")
+	if c.Status != "ok" || !strings.Contains(c.Message, "存在性一致") {
+		t.Fatalf("both zero: %+v", c)
+	}
+	c = buildCheck("k", src("reg", 2), src("relay", 0), "presence_left")
+	if c.Status != "mismatch" || !strings.Contains(c.Message, "有占用无执行端注册") {
+		t.Fatalf("occupied no registry: %+v", c)
+	}
+	c = buildCheck("k", src("relay", 0), src("codeg", 1), "presence_right")
+	if c.Status != "mismatch" {
+		t.Fatalf("presence_right occupied: %+v", c)
+	}
+	c = buildCheck("k", src("relay", 1), src("codeg", 0), "presence_right")
+	if c.Status != "ok" || !strings.Contains(c.Message, "执行端空闲") {
+		t.Fatalf("presence_right idle: %+v", c)
+	}
+	// numeric: both-positive delta degraded diagnostic; left>0 right=0 mismatch; equal ok.
+	c = buildCheck("k", src("reg", 2), src("codeg", 3), "numeric")
+	if c.Status != "degraded" || !strings.Contains(c.Message, "仅诊断") {
+		t.Fatalf("numeric delta: %+v", c)
+	}
+	c = buildCheck("k", src("reg", 2), src("codeg", 0), "numeric")
+	if c.Status != "mismatch" {
+		t.Fatalf("numeric right zero: %+v", c)
+	}
+	c = buildCheck("k", src("reg", 0), src("codeg", 3), "numeric")
+	if c.Status != "degraded" {
+		t.Fatalf("numeric left zero right positive is diagnostic: %+v", c)
+	}
+	c = buildCheck("k", src("reg", 3), src("codeg", 3), "numeric")
+	if c.Status != "ok" {
+		t.Fatalf("numeric equal: %+v", c)
+	}
+}
+
+func TestFix2SentinelMarkerPathMutation(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("COLAB_LAB_SENTINEL_STATE", "")
+	dir := filepath.Join(home, ".local", "state", "colab-lab")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cur := filepath.Join(dir, "leased-sentinel.json")
+	if got := sentinelMarkerPath(); got != cur {
+		t.Fatalf("default path=%q want %q", got, cur)
+	}
+	legacy := filepath.Join(dir, removedProviderKey+"-sentinel.json")
+	if err := os.WriteFile(legacy, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentinelMarkerPath(); got != legacy {
+		t.Fatalf("legacy fallback=%q want %q", got, legacy)
+	}
+	if err := os.WriteFile(cur, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := sentinelMarkerPath(); got != cur {
+		t.Fatalf("new name wins=%q want %q", got, cur)
+	}
+	t.Setenv("COLAB_LAB_SENTINEL_STATE", "/tmp/custom-sentinel.json")
+	if got := sentinelMarkerPath(); got != "/tmp/custom-sentinel.json" {
+		t.Fatalf("env override=%q", got)
+	}
+}
+
+func TestFix2RemovedSourceHelpersMutation(t *testing.T) {
+	if sourceBaseKey("provider_status.colab") != "colab" ||
+		sourceBaseKey("three_pool.modelscope-cn") != "modelscope-cn" ||
+		sourceBaseKey(" COLAB ") != "colab" ||
+		sourceBaseKey("provider_status.three_pool.colab") != "colab" {
+		t.Fatal("sourceBaseKey prefix stripping")
+	}
+	if !isRemovedSource("provider_status."+removedProviderKey) ||
+		!isRemovedSource("three_pool."+removedProviderKey) ||
+		!isRemovedSource(removedProviderKey) ||
+		isRemovedSource("provider_status.colab") || isRemovedSource("") {
+		t.Fatal("isRemovedSource")
+	}
+	cards := []Backend{
+		{Name: "colab-a", Kind: "colab"},
+		{Name: removedProviderKey + "-a"},
+		{Name: "gpu-y", Provider: removedProviderKey},
+		{Name: "gpu-z", RuntimeKind: removedProviderKey},
+		{Name: "edge-1", Kind: "server"},
+	}
+	out := filterRemovedProviderCards(cards)
+	if len(out) != 2 || out[0].Name != "colab-a" || out[1].Name != "edge-1" {
+		t.Fatalf("filterRemovedProviderCards: %+v", out)
+	}
+}
