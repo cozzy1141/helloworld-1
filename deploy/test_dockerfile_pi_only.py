@@ -84,6 +84,19 @@ class PiOnlyTest(unittest.TestCase):
     def test_s5_no_old_base_digest_pin(self):
         self.assertNotIn("stickland1101/bridge-acp-base", self.docker_yml)
 
+    def test_s6_s8_presentation_and_evidence_keywords(self):
+        # S6/S8/S10 contract surface: operator-visible wording + evidence
+        # keywords are frozen in design doc and loader logs; dash rendering
+        # itself is the S10 deploy true-row, not this contract test.
+        doc = read("docs/image-pi-only-distributor.md")
+        for kw in ("image_pi_only_shell_pull_mb", "image_pi_only_loader_applied",
+                   "未装载", "Keep-2"):
+            self.assertIn(kw, doc, kw)
+        loader = read("deploy/docker/executor_loader.py")
+        for kw in ("image_pi_only_loader_applied", "image_pi_only_loader_removed",
+                   "image_pi_only_loader_reject"):
+            self.assertIn(kw, loader, kw)
+
     def test_s9_zstd_not_enabled_unverified(self):
         self.assertNotIn("compression=zstd", self.docker_yml)
 

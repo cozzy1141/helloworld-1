@@ -77,7 +77,8 @@ prune Keep-2：deploy 同轮只删无引用且超 Keep-2 的旧 tag，白名单
 
 新端空壳部署 healthz200 + pull 增量十几MB（vnstat/eth0 字节差）+ 真装
 一个 manifest agent 并调用成功 + 卸载回默认 pi + evidence_events
-image_pi_only_loader_applied。PR merge/镜像体积/pi session verdict=done
+image_pi_only_loader_applied；keeper/dash 一行镜像段文案
+image_pi_only_shell_pull_mb（S6 截图可指认）。PR merge/镜像体积/pi session verdict=done
 只是蓝，L2+L3 真行才 done。
 
 ## grep 全量补充（402 文件：deploy/.github/internal-agents/a2a/actionsdispatch）
