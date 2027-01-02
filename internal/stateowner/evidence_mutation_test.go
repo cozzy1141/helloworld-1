@@ -92,3 +92,17 @@ func TestOwnerEvidenceClientOversizeRejected(t *testing.T) {
 		t.Fatal("limit 201 must be rejected client-side")
 	}
 }
+
+func TestOwnerClientOversizeRejectedBeforeDial(t *testing.T) {
+	dir := testOwnerSocketDir(t)
+	c := NewClient(filepath.Join(dir, "dead.sock"))
+	big := bridgedb.EvidenceEvent{RowID: "r", Keyword: "k", Value: strings.Repeat("v", 70000),
+		Component: "dash", Revision: "rev"}
+	if _, err := c.RecordEvidenceEvent(context.Background(), big); err != bridgedb.ErrInvalid {
+		t.Fatalf("oversize evidence err=%v want ErrInvalid before dial", err)
+	}
+	if _, err := c.RecordDeployCanary(context.Background(), bridgedb.DeployCanaryResult{
+		RunID: strings.Repeat("r", 70000)}); err != bridgedb.ErrInvalid {
+		t.Fatalf("oversize canary err=%v want ErrInvalid before dial", err)
+	}
+}

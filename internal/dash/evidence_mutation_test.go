@@ -126,3 +126,67 @@ func TestDashEvidenceRecordTruncationAndSocketFallback(t *testing.T) {
 		t.Fatalf("backpressure direct write should create DB: %v", err)
 	}
 }
+
+func TestDashEvidenceHandleBranches(t *testing.T) {
+	dir := t.TempDir()
+	// Lister error -> 503 证据故障, never empty-state.
+	c := New(loadRouter(t, ""), Config{EvidenceLister: func(context.Context, int) ([]bridgedb.EvidenceEvent, error) {
+		return nil, context.DeadlineExceeded
+	}})
+	rec := httptest.NewRecorder()
+	c.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events", nil))
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "证据故障") {
+		t.Fatalf("lister error=%d %s", rec.Code, rec.Body)
+	}
+	// Lister empty -> neutral 暂无证据.
+	c = New(loadRouter(t, ""), Config{EvidenceLister: func(context.Context, int) ([]bridgedb.EvidenceEvent, error) {
+		return nil, nil
+	}})
+	rec = httptest.NewRecorder()
+	c.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events?limit=5", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "暂无证据") {
+		t.Fatalf("lister empty=%d %s", rec.Code, rec.Body)
+	}
+	// Missing DB file -> empty, not error, and handle must not create it.
+	missing := filepath.Join(dir, "missing.db")
+	c = New(loadRouter(t, ""), Config{EvidenceDBPath: missing})
+	// New() startup evidence creates the DB; remove to exercise missing path
+	// with a fresh collector whose startup is recorder-gated off.
+	_ = os.Remove(missing)
+	_ = os.Remove(missing + "-wal")
+	_ = os.Remove(missing + "-shm")
+	c2 := &Collector{cfg: Config{EvidenceDBPath: missing}}
+	rec = httptest.NewRecorder()
+	c2.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "暂无证据") {
+		t.Fatalf("missing db=%d %s", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(missing); !os.IsNotExist(err) {
+		t.Fatalf("handle created DB: %v", err)
+	}
+	// Unreachable socket -> 503.
+	c3 := &Collector{cfg: Config{BridgeDBSocket: filepath.Join(dir, "nope.sock")}}
+	rec = httptest.NewRecorder()
+	c3.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("socket handle=%d %s", rec.Code, rec.Body)
+	}
+	// Actions audit dual-write keyword mapping; non-actions audit no evidence.
+	var got []bridgedb.EvidenceEvent
+	c4 := New(loadRouter(t, ""), Config{EvidenceRecorder: func(_ context.Context, ev bridgedb.EvidenceEvent) (bool, error) {
+		got = append(got, ev)
+		return true, nil
+	}})
+	base := len(got)
+	req := httptest.NewRequest(http.MethodPost, "/api/actions/accounts", nil)
+	c4.audit(req, "actions.account.add", "acct-1", true, "added")
+	c4.audit(req, "login", "admin", true, "ok")
+	if len(got) != base+1 {
+		t.Fatalf("audit evidence rows=%+v", got[base:])
+	}
+	last := got[len(got)-1]
+	if last.Keyword != "evidence_event_written:actions_account_add" ||
+		!strings.Contains(last.Value, "ok=true") || !strings.Contains(last.RowID, "actions:actions.account.add:acct-1:") {
+		t.Fatalf("audit evidence=%+v", last)
+	}
+}
