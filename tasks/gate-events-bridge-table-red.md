@@ -61,3 +61,5 @@ scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路�
 | S6 | behavior | keeper一行 | 用户看汇报 | 一行可指认gate-events-bridge-table样本/差分/分期 |
 | S7 | lifecycle | 状态文件->DB->指针化 | 移除旧真相/恢复 | 四问齐:keeper注册/主会话移除/移除后中性降级/epoch恢复零差 |
 | S8 | presentation | 样本0/bridge不可达与差分>0 | 读一行 | 预期降级中性禁Error,差分>0才红带数值 |
+
+<!-- rerun 1798884657: prior session run 53282741964 cancelled by concurrency -->
