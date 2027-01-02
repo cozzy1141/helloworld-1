@@ -49,6 +49,15 @@ func TestDashActionsRelayCheckpointDispatch(t *testing.T) {
 	if w := doReq(h, "POST", "/api/actions/accounts", "admin", "apw", bad); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad checkpoint=%d want 400 body=%s", w.Code, w.Body.String())
 	}
+	for _, badCP := range []string{
+		`{"op":"dispatch","task_id":"relay-1","task_book":"book","checkpoint":{}}`,
+		`{"op":"dispatch","task_id":"relay-1","task_book":"book","checkpoint":null}`,
+		`{"op":"dispatch","task_id":"other","task_book":"book","checkpoint":{"task_id":"relay-1","phase":"green","next":["n"],"attempt":1,"updated_at":"2027-01-02T08:00:00Z"}}`,
+	} {
+		if w := doReq(h, "POST", "/api/actions/accounts", "admin", "apw", badCP); w.Code != http.StatusBadRequest {
+			t.Fatalf("bad checkpoint %s =%d want 400 body=%s", badCP, w.Code, w.Body.String())
+		}
+	}
 	good := `{"op":"dispatch","task_id":"relay-1","task_book":"book","checkpoint":{"task_id":"relay-1","phase":"green","done":["a"],"next":["n"],"attempt":1,"updated_at":"2027-01-02T08:00:00Z"}}`
 	if w := doReq(h, "POST", "/api/actions/accounts", "admin", "apw", good); w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("good checkpoint no account=%d want 503 body=%s", w.Code, w.Body.String())
