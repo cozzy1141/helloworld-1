@@ -224,3 +224,62 @@ func TestAddTokenViewerForbidden(t *testing.T) {
 		t.Fatalf("viewer=%d puts=%v", w.Code, *puts)
 	}
 }
+
+func TestPickAgentBranchAndHelpers(t *testing.T) {
+	cases := map[string][]string{
+		"feature-agent-pi":   {"feature-agent-test", "feature-agent-pi", "main"},
+		"feature-agent-test": {"feature-agent-z", "feature-agent-test"},
+		"feature-agent-a":    {"feature-agent-b", "feature-agent-a"},
+		"":                   {"main", "feat/x"},
+	}
+	for want, in := range cases {
+		if got := pickAgentBranch(in); got != want {
+			t.Errorf("pickAgentBranch(%v)=%q want %q", in, got, want)
+		}
+	}
+	if stepStatus(fmt.Errorf("x")) != 502 || stepStatus(stepErr(400, "y")) != 400 {
+		t.Errorf("stepStatus mapping wrong")
+	}
+	checks := actionsTokenChecks("o", "r", "feature-agent-pi", "cred://github/o")
+	if len(checks) != 5 || checks[0]["detail"] != "o" || checks[1]["detail"] != "o/r" ||
+		checks[4]["detail"] != "cred://github/o" {
+		t.Errorf("checks=%v", checks)
+	}
+	for _, c := range checks {
+		if c["ok"] != true || c["status"] != "ok" {
+			t.Errorf("check not ok: %v", c)
+		}
+	}
+}
+
+func TestAddTokenOwnerPrefixAndForeignRepos(t *testing.T) {
+	gh := happyGH()
+	h, _, _ := tokenDash(t, gh, nil)
+	w := doReq(h, "POST", "/api/actions/accounts", "admin", "apw",
+		`{"op":"add-token","token":"tok","repo":"cozzy1141/other"}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"repo":"other"`) ||
+		!strings.Contains(w.Body.String(), `"agent_branch":"feature-agent-x"`) {
+		t.Fatalf("owner-prefix override=%d %s", w.Code, w.Body.String())
+	}
+	// same owner, different repo: second account, not rotate of first.
+	w = doReq(h, "POST", "/api/actions/accounts", "admin", "apw", `{"op":"add-token","token":"tok2"}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"rotated":false`) ||
+		!strings.Contains(w.Body.String(), `"repo":"helloworld-1"`) {
+		t.Fatalf("second repo=%d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestAddTokenNoLoginAndServerError(t *testing.T) {
+	gh := &fakeGH{login: "", repos: nil}
+	h, _, puts := tokenDash(t, gh, nil)
+	w := doReq(h, "POST", "/api/actions/accounts", "admin", "apw", `{"op":"add-token","token":"tok"}`)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), "login") || len(*puts) != 0 {
+		t.Fatalf("no-login=%d %s puts=%v", w.Code, w.Body.String(), *puts)
+	}
+	gh2 := &fakeGH{login: "x", userCode: 500}
+	h2, _, _ := tokenDash(t, gh2, nil)
+	w = doReq(h2, "POST", "/api/actions/accounts", "admin", "apw", `{"op":"add-token","token":"tok"}`)
+	if w.Code != 502 || !strings.Contains(w.Body.String(), "500") {
+		t.Fatalf("gh500=%d %s", w.Code, w.Body.String())
+	}
+}

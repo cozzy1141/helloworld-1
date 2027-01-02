@@ -67,3 +67,35 @@ func TestPollPicksSessionRunOverCIRunSameHead(t *testing.T) {
 		t.Fatalf("polls=%d: returned ci run before session completed", polls.Load())
 	}
 }
+
+func TestPickSessionRunTable(t *testing.T) {
+	ci := workflowRun{ID: 1, Name: "ci", Path: ".github/workflows/ci.yml", Status: "completed", HeadSHA: "h"}
+	sessDone := workflowRun{ID: 2, Name: "session", Path: ".github/workflows/session.yml", Status: "completed", HeadSHA: "h"}
+	sessRun := sessDone
+	sessRun.Status = "in_progress"
+	unknown := workflowRun{ID: 3, Status: "completed", HeadSHA: "h"}
+	byName := workflowRun{ID: 4, Name: "session", Status: "completed", HeadSHA: "h"}
+	wrong := sessDone
+	wrong.HeadSHA = "other"
+	cases := []struct {
+		runs []workflowRun
+		want int64
+		ok   bool
+	}{
+		{[]workflowRun{ci}, 0, false},
+		{[]workflowRun{ci, sessRun}, 0, false},
+		{[]workflowRun{ci, sessDone}, 2, true},
+		{[]workflowRun{sessDone, ci}, 2, true},
+		{[]workflowRun{unknown}, 3, true},
+		{[]workflowRun{ci, unknown}, 0, false},
+		{[]workflowRun{byName}, 4, true},
+		{[]workflowRun{wrong}, 0, false},
+		{nil, 0, false},
+	}
+	for i, tc := range cases {
+		got, ok := pickSessionRun(tc.runs, "h")
+		if ok != tc.ok || (ok && got.ID != tc.want) {
+			t.Errorf("case %d: got %+v ok=%v want id=%d ok=%v", i, got, ok, tc.want, tc.ok)
+		}
+	}
+}
