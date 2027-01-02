@@ -6,10 +6,37 @@ import secrets
 import shutil
 import sqlite3
 import time
+from contextlib import closing, contextmanager
 
 MAX_BATCH = 100
 MAX_BATCH_BYTES = 512000
 DATA_TABLES = ("keeper_tasks", "envelopes", "handles", "blobs")
+METRIC_KEYS = (
+    "append_total",
+    "append_latency",
+    "backpressure_429_total",
+    "queue_depth",
+    "sqlite_full_total",
+    "restore_total",
+)
+
+_DATA_TABLE_DDL = (
+    "CREATE TABLE IF NOT EXISTS {table} ("
+    "key TEXT PRIMARY KEY, body TEXT, updated_at REAL)"
+)
+_SCHEMA = tuple(_DATA_TABLE_DDL.format(table=t) for t in DATA_TABLES) + (
+    "CREATE TABLE IF NOT EXISTS evidence_events ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, "
+    "detail TEXT, created_at REAL)",
+    "CREATE TABLE IF NOT EXISTS _db_hub_cursors ("
+    "cursor TEXT PRIMARY KEY, applied INTEGER, created_at REAL)",
+)
+
+_INSERT_EVENT_SQL = (
+    "INSERT INTO evidence_events(kind, detail, created_at) VALUES (?,?,?)"
+)
+_GRANT_RE = re.compile(r"cbd_[A-Za-z0-9_\-]+")
+_BODY_RE = re.compile(r"(body=)\S+")
 
 
 class Denied(Exception):
@@ -46,32 +73,34 @@ def issue_grant(op):
 
 def open_dialect(name):
     if name == "sqlite":
-        return "sqlite"
+        return name
     raise DialectRejected(f"dialect not supported: {name}")
 
 
 def redact(text):
-    text = str(text)
-    text = re.sub(r"cbd_[A-Za-z0-9_\-]+", "cbd_***", text)
-    text = re.sub(r"(body=)\S+", r"\1***", text)
-    return text
+    text = _GRANT_RE.sub("cbd_***", str(text))
+    return _BODY_RE.sub(r"\1***", text)
+
+
+def _existing_grant(path):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = fh.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw
+    if isinstance(parsed, dict):
+        return parsed.get("grant") or parsed.get("token") or raw
+    return raw
 
 
 def renew_grant_file(path, op):
-    old = None
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                raw = fh.read().strip()
-            old = raw
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    old = parsed.get("grant") or parsed.get("token") or raw
-            except Exception:
-                pass
-        except OSError:
-            old = None
+    old = _existing_grant(path)
     if old:
         _GRANTS.pop(old, None)
     token = issue_grant(op)
@@ -84,24 +113,33 @@ def renew_grant_file(path, op):
     return token
 
 
+def _insert_event(conn, kind, detail=""):
+    conn.execute(_INSERT_EVENT_SQL, (kind, detail, time.time()))
+
+
+def _batch_bytes(items):
+    total = 0
+    for item in items:
+        body = item.get("body", "") if isinstance(item, dict) else ""
+        if isinstance(body, str):
+            total += len(body.encode("utf-8"))
+        else:
+            total += len(body or b"")
+    return total
+
+
 class Hub:
     def __init__(self, db_path):
         self.db_path = db_path
         parent = os.path.dirname(os.path.abspath(db_path))
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
+        os.makedirs(parent, exist_ok=True)
         self._conn = sqlite3.connect(db_path)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self.fail_audit = False
         self._writers = set()
         self._blobcas_enabled = False
         self._metrics = {
-            "append_total": 0,
-            "append_latency": 0.0,
-            "backpressure_429_total": 0,
-            "queue_depth": 0,
-            "sqlite_full_total": 0,
-            "restore_total": 0,
+            k: (0.0 if k == "append_latency" else 0) for k in METRIC_KEYS
         }
 
     def _require(self, grant, op):
@@ -113,35 +151,40 @@ class Hub:
 
     def _record_event(self, kind, detail=""):
         with self._conn:
-            self._conn.execute(
-                "INSERT INTO evidence_events(kind, detail, created_at) VALUES (?,?,?)",
-                (kind, detail, time.time()),
-            )
+            _insert_event(self._conn, kind, detail)
+
+    @contextmanager
+    def _transaction(self):
+        try:
+            with self._conn:
+                yield self._conn
+        except sqlite3.OperationalError as exc:
+            if "full" in str(exc).lower():
+                self._metrics["sqlite_full_total"] += 1
+                raise SqliteFull("SQLITE_FULL") from exc
+            raise
 
     def migrate(self):
         with self._conn:
-            for table in DATA_TABLES:
-                self._conn.execute(
-                    f"CREATE TABLE IF NOT EXISTS {table} ("
-                    "key TEXT PRIMARY KEY, body TEXT, updated_at REAL)"
-                )
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS evidence_events ("
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, "
-                "detail TEXT, created_at REAL)"
-            )
-            self._conn.execute(
-                "CREATE TABLE IF NOT EXISTS _db_hub_cursors ("
-                "cursor TEXT PRIMARY KEY, applied INTEGER, created_at REAL)"
-            )
+            for ddl in _SCHEMA:
+                self._conn.execute(ddl)
             exists = self._conn.execute(
                 "SELECT 1 FROM evidence_events WHERE kind='db_hub_migrated' LIMIT 1"
             ).fetchone()
             if not exists:
-                self._conn.execute(
-                    "INSERT INTO evidence_events(kind, detail, created_at) VALUES (?,?,?)",
-                    ("db_hub_migrated", "five tables migrated", time.time()),
-                )
+                _insert_event(self._conn, "db_hub_migrated", "five tables migrated")
+
+    @staticmethod
+    def _normalize_item(item):
+        if not isinstance(item, dict):
+            raise Denied("malformed batch item")
+        table = item.get("table")
+        if table not in DATA_TABLES:
+            raise Denied(f"table denied: {table}")
+        body = item.get("body", "")
+        if not isinstance(body, str):
+            body = json.dumps(body, ensure_ascii=False)
+        return table, item.get("key"), body
 
     def append_batch(self, grant, items, cursor=None):
         self._require(grant, "append")
@@ -150,64 +193,41 @@ class Hub:
             self._record_event("data_backpressure_429", f"items={len(items)}")
             self._metrics["backpressure_429_total"] += 1
             raise Backpressure(status=429, retry_after=1)
-
-        total_bytes = 0
-        for item in items:
-            body = item.get("body", "") if isinstance(item, dict) else ""
-            if isinstance(body, str):
-                total_bytes += len(body.encode("utf-8"))
-            else:
-                total_bytes += len(body or b"")
-        if total_bytes > MAX_BATCH_BYTES:
+        if _batch_bytes(items) > MAX_BATCH_BYTES:
             self._metrics["sqlite_full_total"] += 1
             raise SqliteFull("SQLITE_FULL: batch body quota exceeded")
 
-        t0 = time.time()
-        try:
-            with self._conn:
-                if cursor is not None:
-                    seen = self._conn.execute(
-                        "SELECT 1 FROM _db_hub_cursors WHERE cursor=?", (cursor,)
-                    ).fetchone()
-                    if seen:
-                        return {"applied": 0, "cursor": cursor}
-                applied = 0
-                for item in items:
-                    if not isinstance(item, dict):
-                        raise Denied("malformed batch item")
-                    table = item.get("table")
-                    if table not in DATA_TABLES:
-                        raise Denied(f"table denied: {table}")
-                    key = item.get("key")
-                    body = item.get("body", "")
-                    if not isinstance(body, str):
-                        body = json.dumps(body, ensure_ascii=False)
-                    self._conn.execute(
-                        f"INSERT OR REPLACE INTO {table}(key, body, updated_at) VALUES (?,?,?)",
-                        (key, body, time.time()),
-                    )
-                    applied += 1
-                self._conn.execute(
-                    "INSERT INTO evidence_events(kind, detail, created_at) VALUES (?,?,?)",
-                    ("data_append_ok", f"cursor={cursor} applied={applied}", time.time()),
+        started = time.time()
+        with self._transaction() as conn:
+            if cursor is not None:
+                seen = conn.execute(
+                    "SELECT 1 FROM _db_hub_cursors WHERE cursor=?", (cursor,)
+                ).fetchone()
+                if seen:
+                    return {"applied": 0, "cursor": cursor}
+            rows = [self._normalize_item(item) for item in items]
+            now = time.time()
+            for table, key, body in rows:
+                conn.execute(
+                    f"INSERT OR REPLACE INTO {table}(key, body, updated_at) "
+                    "VALUES (?,?,?)",
+                    (key, body, now),
                 )
-                if cursor is not None:
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO _db_hub_cursors(cursor, applied, created_at) VALUES (?,?,?)",
-                        (cursor, applied, time.time()),
-                    )
-                if self.fail_audit:
-                    raise AuditFailed("audit write failed")
-        except AuditFailed:
-            raise
-        except sqlite3.OperationalError as exc:
-            if "full" in str(exc).lower():
-                self._metrics["sqlite_full_total"] += 1
-                raise SqliteFull("SQLITE_FULL") from exc
-            raise
+            applied = len(rows)
+            _insert_event(
+                conn, "data_append_ok", f"cursor={cursor} applied={applied}"
+            )
+            if cursor is not None:
+                conn.execute(
+                    "INSERT OR REPLACE INTO _db_hub_cursors"
+                    "(cursor, applied, created_at) VALUES (?,?,?)",
+                    (cursor, applied, now),
+                )
+            if self.fail_audit:
+                raise AuditFailed("audit write failed")
 
         self._metrics["append_total"] += 1
-        self._metrics["append_latency"] = max(0.0, (time.time() - t0) * 1000.0)
+        self._metrics["append_latency"] = max(0.0, (time.time() - started) * 1000.0)
         return {"applied": applied, "cursor": cursor}
 
     def read(self, grant, table):
@@ -215,7 +235,7 @@ class Hub:
         if table not in DATA_TABLES:
             raise Denied(f"table denied: {table}")
         rows = self._conn.execute(f"SELECT key, body FROM {table}").fetchall()
-        return [{"key": row[0], "body": row[1]} for row in rows]
+        return [{"key": key, "body": body} for key, body in rows]
 
     def metrics(self):
         return dict(self._metrics)
@@ -225,39 +245,34 @@ class Hub:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.Error:
             pass
-        dst = sqlite3.connect(path)
-        try:
+        with closing(sqlite3.connect(path)) as dst:
             self._conn.backup(dst)
-        finally:
-            dst.close()
 
     def card(self):
-        counts = {}
-        for table in DATA_TABLES:
-            counts[table] = self._conn.execute(
+        counts = {
+            table: self._conn.execute(
                 f"SELECT count(*) FROM {table}"
             ).fetchone()[0]
+            for table in DATA_TABLES
+        }
         row = self._conn.execute(
             "SELECT created_at FROM evidence_events WHERE kind='data_append_ok' "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         last = str(row[0]) if row else "暂无"
-        return (
-            f"DB中枢 已迁移 keeper_tasks={counts['keeper_tasks']} "
-            f"envelopes={counts['envelopes']} handles={counts['handles']} "
-            f"blobs={counts['blobs']} 最近data_append_ok={last}"
-        )
+        count_text = " ".join(f"{table}={counts[table]}" for table in DATA_TABLES)
+        return f"DB中枢 已迁移 {count_text} 最近data_append_ok={last}"
 
     def presentation(self, fault=None):
         if fault:
             return f"DB中枢故障 {fault}，请处理"
-        row = self._conn.execute(
+        count = self._conn.execute(
             "SELECT count(*) FROM evidence_events WHERE kind LIKE 'data_%' "
             "OR kind='litestream_restore_ok'"
-        ).fetchone()
-        if not row or row[0] == 0:
+        ).fetchone()[0]
+        if count == 0:
             return "DB中枢：暂无证据行"
-        return f"DB中枢：证据行 {row[0]} 条"
+        return f"DB中枢：证据行 {count} 条"
 
     def register_writer(self, name):
         self._writers.add(name)
@@ -285,10 +300,6 @@ def restore(bak, db):
             pass
     shutil.copyfile(bak, db)
     hub = Hub(db)
-    with hub._conn:
-        hub._conn.execute(
-            "INSERT INTO evidence_events(kind, detail, created_at) VALUES (?,?,?)",
-            ("litestream_restore_ok", f"backup={bak}", time.time()),
-        )
+    hub._record_event("litestream_restore_ok", f"backup={bak}")
     hub._metrics["restore_total"] += 1
     return hub
