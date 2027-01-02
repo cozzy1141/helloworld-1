@@ -70,7 +70,7 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 		}
 	}
 	checkOverviewSums(t, ov)
-	if ov.Online != 4 || ov.Offline != 0 || ov.Total != 4 {
+	if ov.Online != 3 || ov.Offline != 0 || ov.Total != 3 {
 		t.Fatalf("在线/总计不对: %+v", ov)
 	}
 	if ov.Active != 3 || ov.Sessions != 6 {
@@ -87,9 +87,8 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 	if local.Online != 1 || local.Sessions != 1 || local.MaxSessions != 8 {
 		t.Fatalf("local 池拆分不对: %+v", local)
 	}
-	// 已移除源旧卡归 device（卡片面过滤在快照组装，聚合不复活旧池）。
 	dev := overviewPoolByName(t, ov, OverviewPoolDevice)
-	if dev.Online != 2 || dev.Sessions != 2 || dev.MaxSessions != 8 {
+	if dev.Online != 1 || dev.Sessions != 2 || dev.MaxSessions != 6 {
 		t.Fatalf("设备池拆分不对: %+v", dev)
 	}
 	if ov.Incomplete || ov.SessionScope == "" {
@@ -99,8 +98,8 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 
 func TestOverviewDedupesAliasURLs(t *testing.T) {
 	cards := []Backend{
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19020/", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
-		{Name: "kaggle-alias", Provider: "kaggle", URL: "HTTP://127.0.0.1:19020", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
+		{Name: "colab-a", RuntimeKind: "colab", URL: "http://127.0.0.1:19020/", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
+		{Name: "colab-alias", Provider: "colab", URL: "HTTP://127.0.0.1:19020", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
 	}
 	ov := aggregateOverview(cards)
 	checkOverviewSums(t, ov)
@@ -110,9 +109,9 @@ func TestOverviewDedupesAliasURLs(t *testing.T) {
 	if ov.Sessions != 1 || ov.MaxSessions != 4 || ov.Active != 1 || ov.MaxJobs != 2 {
 		t.Fatalf("别名卡片的容量/会话不应重复累加: %+v", ov)
 	}
-	p := overviewPoolByName(t, ov, OverviewPoolDevice)
+	p := overviewPoolByName(t, ov, OverviewPoolColab)
 	if p.Deduplicated != 1 || p.Total != 1 {
-		t.Fatalf("device 池去重计数不对: %+v", p)
+		t.Fatalf("colab 池去重计数不对: %+v", p)
 	}
 }
 
@@ -167,7 +166,7 @@ func TestOverviewMarksIncompleteOnProbeFailure(t *testing.T) {
 
 func TestOverviewAllFailedPoolIncompleteNotSilentZero(t *testing.T) {
 	cards := []Backend{
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: false, Sessions: 2, MaxSessions: 2},
+		{Name: "edge-1", Kind: "server", URL: "http://127.0.0.1:19018", OK: false, Sessions: 2, MaxSessions: 2},
 	}
 	ov := aggregateOverview(cards)
 	checkOverviewSums(t, ov)

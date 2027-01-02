@@ -243,11 +243,11 @@ func TestOverviewTranscriptOnlyRegistryKeepsCardSessions(t *testing.T) {
 		t.Fatalf("转录已知时应得到 known registry: %+v", reg)
 	}
 	cards := []Backend{
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: true, Sessions: 5, MaxSessions: 10},
+		{Name: "edge-1", Kind: "server", URL: "http://127.0.0.1:19018", OK: true, Sessions: 5, MaxSessions: 10},
 	}
 	ov := aggregateOverviewWith(cards, overviewSources{Registry: reg})
 	checkOverviewSums(t, ov)
-	// 已移除源旧卡归 device：转录口径不得把卡片 5 覆盖成 0。
+	// device 卡：转录口径不得把卡片 5 覆盖成 0。
 	dev := overviewPoolByName(t, ov, OverviewPoolDevice)
 	if dev.Sessions != 5 {
 		t.Fatalf("事件源不可读时不得用仅转录口径把卡片 5 覆盖成 %d: %+v", dev.Sessions, dev)
