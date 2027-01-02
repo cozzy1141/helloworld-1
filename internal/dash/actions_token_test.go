@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// change_kind=api+ui; scenarios S1-S8 frozen then_hash=d56ed88ee493c75134aaf82d6b3ecb1de5b3379db33b0a049b82f61f47dc1aae
+// change_kind=api+ui; scenarios S1-S8 frozen then_hash=1b90d9e3a6ccbed734725141a2a84720e78069b3f1c4084d8d8fe66e5a8b16e7
 // S1 happy derive, S2 boundary, S3 error steps, S4 wiring+rotate, S5 regression in actions_test.go.
 
 type fakeGH struct {
