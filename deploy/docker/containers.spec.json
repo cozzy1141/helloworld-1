@@ -103,7 +103,7 @@
       ]
     },
     "cred-broker": {
-      "container_hash": "d773505d8c28f41b3fde33043d4a3ea5c1b9b3088be7d3abb1e4823afb8b2439",
+      "container_hash": "472fae9404eac22567f5e0d5a25abfc07bacc5ca991af8b5e459ef500ac90a1a",
       "container_name": "bridge-cred-broker",
       "default_enabled": false,
       "definition": {
@@ -120,6 +120,8 @@
         "environment": {
           "BRIDGE_CRED_SECRETS_DUALWRITE": "${BRIDGE_CRED_SECRETS_DUALWRITE:-on}",
           "BRIDGE_CRED_SECRETS_SOURCE": "${BRIDGE_CRED_SECRETS_SOURCE:-db}",
+          "GOGC": "${BRIDGE_CRED_BROKER_GOGC:-50}",
+          "GOMEMLIMIT": "${BRIDGE_CRED_BROKER_GOMEMLIMIT:-64MiB}",
           "HOME": "/home/bridge"
         },
         "healthcheck": {
@@ -132,7 +134,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -162,9 +164,11 @@
       "environment_keys": [
         "BRIDGE_CRED_SECRETS_DUALWRITE",
         "BRIDGE_CRED_SECRETS_SOURCE",
+        "GOGC",
+        "GOMEMLIMIT",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [
         "cred-broker"
       ],
@@ -175,7 +179,7 @@
       ]
     },
     "cred-lease": {
-      "container_hash": "5469cd1a377f1bf2f1da762f13a84ea31372b336b3a564c7780f9eb0d740f34b",
+      "container_hash": "92de1b4c4c9b6706d56d655a61f369b1f177821b6d56862da199d005fdf555ee",
       "container_name": "bridge-cred-lease",
       "default_enabled": false,
       "definition": {
@@ -215,7 +219,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -252,7 +256,7 @@
         "BRIDGE_CRED_URL",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [
         "cred-lease"
       ],
@@ -263,7 +267,7 @@
       ]
     },
     "dash": {
-      "container_hash": "cd2db884069a5f8f9e11a776c0e4d7f1a0f9c24014095e4fcaa6c6a5477ab730",
+      "container_hash": "c9fbc5cc8eee42c793c61161c57561b5b7035b719920590c3a5b223bcf8180d2",
       "container_name": "bridge-dash",
       "default_enabled": true,
       "definition": {
@@ -286,6 +290,8 @@
           "BRIDGE_DB_ENABLE": "${BRIDGE_DB_ENABLE:-backpressure}",
           "BRIDGE_OS_RELEASE": "/host-os-release",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
+          "GOGC": "${BRIDGE_DASH_GOGC:-50}",
+          "GOMEMLIMIT": "${BRIDGE_DASH_GOMEMLIMIT:-96MiB}",
           "HOME": "/home/bridge"
         },
         "healthcheck": {
@@ -300,7 +306,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -347,9 +353,11 @@
         "BRIDGE_DB_ENABLE",
         "BRIDGE_OS_RELEASE",
         "CODEG_ACP_TRANSCRIPTS",
+        "GOGC",
+        "GOMEMLIMIT",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "dash",
       "volumes": [
@@ -365,7 +373,7 @@
       ]
     },
     "dash-tasks": {
-      "container_hash": "88d4f43885ea30f983ff1feed9a90c9d756383e5fc437f84ab932ea153277e2e",
+      "container_hash": "ae384acad80ec7be805a544da3163cf9bdbfe38672f6a631d966e9fa6a55866c",
       "container_name": "bridge-dash-tasks",
       "default_enabled": true,
       "definition": {
@@ -382,6 +390,8 @@
           "BRIDGE_DASH_DB_READ_SHADOW_LEDGER": "/tmp/dash-db-read-shadow.jsonl",
           "BRIDGE_DASH_POOL_MODES": "${BRIDGE_DASH_POOL_MODES:-kaggle:disabled,colab:cold_standby,device:disabled}",
           "CODEG_ACP_TRANSCRIPTS": "${BRIDGE_DASH_TRANSCRIPTS:-/home/bridge/.local/share/codeg/acp-transcripts}",
+          "GOGC": "${BRIDGE_DASH_GOGC:-50}",
+          "GOMEMLIMIT": "${BRIDGE_DASH_GOMEMLIMIT:-96MiB}",
           "HOME": "/home/bridge"
         },
         "healthcheck": {
@@ -396,7 +406,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -430,9 +440,11 @@
         "BRIDGE_DASH_DB_READ_SHADOW_LEDGER",
         "BRIDGE_DASH_POOL_MODES",
         "CODEG_ACP_TRANSCRIPTS",
+        "GOGC",
+        "GOMEMLIMIT",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "dash-tasks",
       "volumes": [
@@ -442,7 +454,7 @@
       ]
     },
     "executor-link": {
-      "container_hash": "be201e259ce5cd148bbcd8884f6a65758e3ef98558b916f89f9114eb61b03256",
+      "container_hash": "1cf171012bff9da99700148d4a2a84900ccb6ad5344dc5f89b4d5f55f638a53c",
       "container_name": "bridge-executor-link",
       "default_enabled": true,
       "definition": {
@@ -467,7 +479,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -495,7 +507,7 @@
       "environment_keys": [
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "executor-link",
       "volumes": [
@@ -503,7 +515,7 @@
       ]
     },
     "laneq-owner": {
-      "container_hash": "1afd0c0408caf55c8ad2594cb0f68656cea8e658fbf57a543cf484200b4ff7af",
+      "container_hash": "a12ab0b952f01646fda69fa18645bbcc769a04fb12376e6b2f27a366499395e2",
       "container_name": "bridge-laneq-owner",
       "default_enabled": false,
       "definition": {
@@ -530,7 +542,7 @@
           ],
           "timeout": "5s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -562,7 +574,7 @@
         "BRIDGE_LANE_SINK_MODE",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [
         "laneq"
       ],
@@ -574,7 +586,7 @@
       ]
     },
     "mcp-bridge": {
-      "container_hash": "d5b4060c52c841025e1d316f9b5ca1c0e2fde9dbcc74e21e35fe573834e66804",
+      "container_hash": "94938f0f50898449da8b1b28afbcd8e761ad4648e9d648983a4b0833a253f81c",
       "container_name": "bridge-mcp-bridge",
       "default_enabled": true,
       "definition": {
@@ -605,7 +617,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -633,7 +645,7 @@
       "environment_keys": [
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "mcp-bridge",
       "volumes": [
@@ -641,7 +653,7 @@
       ]
     },
     "mcp-relay": {
-      "container_hash": "d93f366860f983f7f0d2cfe8ff8c1a026b4c003bff5ed32de6350e1150122021",
+      "container_hash": "a5faf6acbf171d59cc44936654a740753ef1814cd0cf04527c7d05f20ca617d2",
       "container_name": "bridge-mcp-relay",
       "default_enabled": true,
       "definition": {
@@ -678,7 +690,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -736,7 +748,7 @@
         "CODEG_MCP_RELAY_SECRET_FILE",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "mcp-relay",
       "volumes": [
@@ -765,7 +777,7 @@
       ]
     },
     "reconciler-owner": {
-      "container_hash": "f71237497ded888cf1fa15748bde8c7b77a7e97c7ea55445fc348cf9ec7b73c0",
+      "container_hash": "1c146393e2acb7e22cf4c939654a20be5185b784b60fc92178b1a3593c41f044",
       "container_name": "bridge-reconciler-owner",
       "default_enabled": true,
       "definition": {
@@ -803,7 +815,7 @@
           ],
           "timeout": "5s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -845,7 +857,7 @@
         "CODEG_DB",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "reconciler-owner",
       "volumes": [
@@ -854,7 +866,7 @@
       ]
     },
     "relay": {
-      "container_hash": "5adcd1d5a400d3503c3dc4e61a7ce0dea9a9ac9c17cc696b42c72ec97f5d1946",
+      "container_hash": "40d5d79aaa34e80b7109a4f28c43f24297d4510865da67fabba9d26d6fb8aac0",
       "container_name": "bridge-relay",
       "default_enabled": true,
       "definition": {
@@ -883,7 +895,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -917,7 +929,7 @@
         "RELAY_HEALTH_PORTS",
         "RELAY_POLICY_DIR"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "relay",
       "volumes": [
@@ -926,7 +938,7 @@
       ]
     },
     "transcript-sync": {
-      "container_hash": "8020edde2fc07e37b3d1d8e9ad1d5b62d7a5042b90ac44df76b8f8cf886d0587",
+      "container_hash": "718ed9d167d223c85b941ce0ab73db701ee15d1b0f9c5a87e6ff275bf683e56e",
       "container_name": "bridge-transcript-sync",
       "default_enabled": true,
       "definition": {
@@ -952,7 +964,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -986,7 +998,7 @@
         "BRIDGE_EXECUTOR_LINK",
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "transcript-sync",
       "volumes": [
@@ -998,7 +1010,7 @@
       ]
     },
     "ui-proxy": {
-      "container_hash": "d6c3e96e4ddc276c45ef6993d4c5393fd5924219cf53473722f58d63f3bdb27e",
+      "container_hash": "a594a55ceb933aedb670eb4544370842cda660bd6aad6a07d29905a1844f2433",
       "container_name": "bridge-ui-proxy",
       "default_enabled": true,
       "definition": {
@@ -1023,7 +1035,7 @@
           ],
           "timeout": "3s"
         },
-        "image": "${BRIDGE_CONTROL_IMAGE:-bridge-control:local}",
+        "image": "${BRIDGE_CONTROL_SLIM_IMAGE:-bridge-control-slim:local}",
         "init": true,
         "logging": {
           "driver": "json-file",
@@ -1051,7 +1063,7 @@
       "environment_keys": [
         "HOME"
       ],
-      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control",
+      "image_repo": "ghcr.io/cozzy1141/helloworld-bridge-control-slim",
       "profiles": [],
       "service": "ui-proxy",
       "volumes": [
