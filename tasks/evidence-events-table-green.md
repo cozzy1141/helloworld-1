@@ -58,3 +58,5 @@ artifact envelope), patch.diff 83442B。绿以该patch落测为冻结基线,
 
 <!-- retrigger 2: green run 53280820507 verdict green but patch.diff 0B files[] empty, impl absent on feature-bridge; must produce non-empty impl patch internal/bridgedb, tests unchanged -->
 <!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
+
+<!-- retrigger 3: session 53282649926 cancelled by concurrency; non-empty impl patch required -->
