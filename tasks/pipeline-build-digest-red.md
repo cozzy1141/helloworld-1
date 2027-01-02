@@ -55,3 +55,5 @@ scenarios全文 (runner 任务书门要求随包; 指针见上):
 | S8 | presentation | 无build记录预期空态 | 打开呈现面 | 中性文案禁Error红字 |
 
 retrigger: 2027-01-02 red run cancelled by concurrency, rerun same frozen task
+
+retrigger2: 10:33:49
