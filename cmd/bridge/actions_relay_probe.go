@@ -29,12 +29,22 @@ func actionsRelayProbeReport(now time.Time) string {
 	watchdog := actionsdispatch.DecideWatchdog(actionsdispatch.WatchdogInput{
 		TaskID: cp.TaskID, Status: "in_progress", Now: now,
 		LastCheckpointAt: now.Add(-time.Hour), Threshold: 30 * time.Minute})
-	ok := checkpointOK && successor.Action == "successor" &&
-		attempt3.Action == "blocked_escalate" && empty.Action == "blocked_escalate" &&
-		switch429.Action == "switch_account_successor" &&
-		watchdog.Action == "cancel_then_relay"
+	checks := []struct{ got, want string }{
+		{successor.Action, "successor"},
+		{watchdog.Action, "cancel_then_relay"},
+		{attempt3.Action, "blocked_escalate"},
+		{empty.Action, "blocked_escalate"},
+		{switch429.Action, "switch_account_successor"},
+	}
+	ok := checkpointOK
+	for _, c := range checks {
+		ok = ok && c.got == c.want
+	}
+	checkpointState := "fail"
+	if checkpointOK {
+		checkpointState = "ok"
+	}
 	return fmt.Sprintf("actions-relay-probe relay_checkpoint=%s relay_successor_dispatch=%s relay_watchdog_cancel=%s attempt3=%s empty=%s switch429=%s ok=%t",
-		map[bool]string{true: "ok", false: "fail"}[checkpointOK],
-		successor.Action, watchdog.Action, attempt3.Action, empty.Action,
-		switch429.Action, ok)
+		checkpointState, successor.Action, watchdog.Action,
+		attempt3.Action, empty.Action, switch429.Action, ok)
 }
