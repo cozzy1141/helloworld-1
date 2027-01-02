@@ -124,9 +124,9 @@ func TestLoadSessionMetricsFromLifecycleEvents(t *testing.T) {
 		{TS: 1700000070, ID: "a", Kind: sessionlog.KindDisconnect, Backend: "colab-a"},
 		{TS: 1700000090, ID: "a", Kind: sessionlog.KindResume, Backend: "colab-a"},
 		{TS: 1700000150, ID: "a", Kind: sessionlog.KindEnd, Backend: "colab-a"},
-		{TS: 1700000200, ID: "b", Kind: sessionlog.KindStart, Backend: "kaggle-a"},
-		{TS: 1700000210, ID: "b", Kind: sessionlog.KindConnect, Backend: "kaggle-a"},
-		{TS: 1700000270, ID: "b", Kind: sessionlog.KindEnd, Backend: "kaggle-a", Fail: true, Code: 1},
+		{TS: 1700000200, ID: "b", Kind: sessionlog.KindStart, Backend: "modelscope-a"},
+		{TS: 1700000210, ID: "b", Kind: sessionlog.KindConnect, Backend: "modelscope-a"},
+		{TS: 1700000270, ID: "b", Kind: sessionlog.KindEnd, Backend: "modelscope-a", Fail: true, Code: 1},
 	}
 	f, err := os.Create(path)
 	if err != nil {
@@ -148,8 +148,8 @@ func TestLoadSessionMetricsFromLifecycleEvents(t *testing.T) {
 	if got["colab"].Minutes != 2 || got["colab"].LossMin != 1/3.0 {
 		t.Fatalf("colab durations = %+v", got["colab"])
 	}
-	if got["kaggle"].Completed != 0 || got["kaggle"].Minutes != 1 {
-		t.Fatalf("kaggle failure = %+v", got["kaggle"])
+	if got["modelscope"].Completed != 0 || got["modelscope"].Minutes != 1 {
+		t.Fatalf("modelscope failure = %+v", got["modelscope"])
 	}
 }
 
