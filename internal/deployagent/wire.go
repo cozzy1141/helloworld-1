@@ -90,24 +90,31 @@ func imageTag(image string) (repo, tag string, ok bool) {
 	return image[:i], image[i+1:], true
 }
 
-// resolveTagDigest pulls image:tag and resolves its RepoDigest so the
-// deploy itself stays digest-pinned. No matching RepoDigest (locally
-// built image, other repo, malformed output) is an error: the ticket
-// is rejected rather than deploying a moving tag.
+// resolveTagDigest pulls the ticket image:tag and resolves its
+// RepoDigest (legacy single-image entry; per-component resolution
+// uses resolveImageTagDigest with each component's own image).
 func (a *Agent) resolveTagDigest(ctx context.Context, t ClaimTicket) (string, error) {
-	if _, err := a.Runner.Run(ctx, "docker", "pull", t.Image); err != nil {
-		return "", fmt.Errorf("pull %s: %w", t.Image, err)
+	return a.resolveImageTagDigest(ctx, t.Image)
+}
+
+// resolveImageTagDigest pulls image:tag and resolves its RepoDigest
+// so the deploy itself stays digest-pinned. No matching RepoDigest
+// (locally built image, other repo, malformed output) is an error:
+// the ticket is rejected rather than deploying a moving tag.
+func (a *Agent) resolveImageTagDigest(ctx context.Context, image string) (string, error) {
+	if _, err := a.Runner.Run(ctx, "docker", "pull", image); err != nil {
+		return "", fmt.Errorf("pull %s: %w", image, err)
 	}
 	out, err := a.Runner.Run(ctx, "docker", "image", "inspect",
-		"--format", "{{json .RepoDigests}}", t.Image)
+		"--format", "{{json .RepoDigests}}", image)
 	if err != nil {
-		return "", fmt.Errorf("image inspect %s: %w", t.Image, err)
+		return "", fmt.Errorf("image inspect %s: %w", image, err)
 	}
 	var digests []string
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &digests); err != nil {
-		return "", fmt.Errorf("parse RepoDigests for %s: %w", t.Image, err)
+		return "", fmt.Errorf("parse RepoDigests for %s: %w", image, err)
 	}
-	repo := imageRepo(t.Image)
+	repo := imageRepo(image)
 	for _, d := range digests {
 		if strings.HasPrefix(d, repo+"@") {
 			digest := strings.TrimPrefix(d, repo+"@")
