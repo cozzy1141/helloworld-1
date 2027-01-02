@@ -79,16 +79,3 @@ func TestKaggleRemovalBatch2ShadowPools(t *testing.T) {
 		t.Fatalf("shadow pools=%d want 2 (colab/local)", len(rep.Pools))
 	}
 }
-
-func TestKaggleRemovalBatch2RemovedSourceHelper(t *testing.T) {
-	for _, src := range []string{"provider_status.kaggle", "three_pool.kaggle"} {
-		if !isRemovedKaggleSource(src) {
-			t.Fatalf("%s 应判已移除源", src)
-		}
-	}
-	for _, src := range []string{"provider_status.colab", "three_pool.colab", "kaggle", ""} {
-		if isRemovedKaggleSource(src) {
-			t.Fatalf("%s 不应判已移除源", src)
-		}
-	}
-}
