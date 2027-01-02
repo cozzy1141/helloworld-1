@@ -1,0 +1,244 @@
+package deployagent
+
+// deploy-agent-wire 红测 (change_kind=deploy+ui, 必需 集成/验收/回归+快照,
+// deploy 免 mutation/property, ui 快照在 dash deploy_badge_test)。
+// S1 happy 无 run_args 时 inspect 现有容器复制全参重建 + dash 双 env-file
+// S2 boundary run_args 覆盖不复制 / 无现有容器默认参 / inspect 不可解析回退
+// S3 error image:tag 票 RepoDigest 解析失败拒绝且零 run 副作用
+// S4 wiring tag 票 pull->image inspect->digest-pin run 全链, 回执/state 填 digest
+// S5 regression digest 票不变 (既有测) / env-file 键不被旧 env 覆盖 / HOSTNAME 不复制
+// S6 behavior 徽标在 dash 侧; 本文件断言 run argv 可指认全参
+// S7 lifecycle bak 保留回滚路径不变 (既有测)
+// S8 presentation 无容器中性默认参不报错
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type wireRunner struct {
+	calls       [][]string
+	exists      map[string]bool
+	inspectJSON string
+	repoDigests string
+}
+
+func (f *wireRunner) Run(_ context.Context, name string, args ...string) (string, error) {
+	call := append([]string{name}, args...)
+	f.calls = append(f.calls, call)
+	if len(args) == 0 {
+		return "", nil
+	}
+	switch args[0] {
+	case "inspect":
+		if !f.exists[args[len(args)-1]] {
+			return "", fmt.Errorf("no such container")
+		}
+		if f.inspectJSON != "" {
+			return f.inspectJSON, nil
+		}
+		return "ok", nil
+	case "image":
+		return f.repoDigests, nil
+	case "rename":
+		delete(f.exists, args[1])
+		f.exists[args[2]] = true
+	case "rm":
+		delete(f.exists, args[len(args)-1])
+	case "run":
+		for i, a := range args {
+			if a == "--name" && i+1 < len(args) {
+				f.exists[args[i+1]] = true
+			}
+		}
+	}
+	return "ok", nil
+}
+
+func (f *wireRunner) joined() string {
+	var lines []string
+	for _, c := range f.calls {
+		lines = append(lines, strings.Join(c, " "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+const wireInspectJSON = `[{
+  "Name": "/bridge-dash",
+  "Config": {
+    "Env": ["BRIDGE_X=1", "HOSTNAME=abc123", "DASH_PASSWORD=old-secret", "PATH=/usr/bin"],
+    "Entrypoint": ["/entry", "--flag"],
+    "Cmd": ["serve", "--port", "8767"],
+    "User": "1000:1000",
+    "Healthcheck": {"Test": ["CMD", "curl", "-f", "http://127.0.0.1:8767/healthz"],
+      "Interval": 30000000000, "Timeout": 5000000000, "Retries": 3, "StartPeriod": 10000000000}
+  },
+  "HostConfig": {
+    "Binds": ["/host/data:/data:rw", "/host/cfg:/cfg:ro"],
+    "PortBindings": {"8767/tcp": [{"HostIp": "127.0.0.1", "HostPort": "8767"}]},
+    "NetworkMode": "bridge-net",
+    "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+    "Privileged": false,
+    "CapAdd": ["NET_ADMIN"],
+    "ExtraHosts": ["host.docker.internal:host-gateway"],
+    "Dns": ["1.1.1.1"]
+  },
+  "Mounts": [{"Type": "bind", "Source": "/host/data", "Destination": "/data", "RW": true}]
+}]`
+
+// S1+S5: 无 run_args 复制全参; dash 双 env-file; env-file 键与 HOSTNAME 不复制。
+func TestWireInspectCopyFullParams(t *testing.T) {
+	dir := t.TempDir()
+	dashEnv := filepath.Join(dir, "dash.env")
+	if err := os.WriteFile(dashEnv, []byte("DASH_PASSWORD=new-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &wireRunner{exists: map[string]bool{"bridge-dash": true}, inspectJSON: wireInspectJSON}
+	tk := ticket("dash")
+	tk.DashEnvFile = dashEnv
+	a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r, okFetch)
+	seedState(t, a, "dash", digestPrev)
+	receipts, err := a.RunOnce(context.Background())
+	if err != nil || receipts[0].Status != "deployed" {
+		t.Fatalf("receipts=%+v err=%v calls=\n%s", receipts, err, r.joined())
+	}
+	j := r.joined()
+	for _, want := range []string{
+		"--env-file " + dashEnv,
+		"--env-file " + filepath.Join(dir, "account-node.env"),
+		"-e BRIDGE_X=1",
+		"-v /host/data:/data:rw",
+		"-v /host/cfg:/cfg:ro",
+		"-p 127.0.0.1:8767:8767/tcp",
+		"--network bridge-net",
+		"--user 1000:1000",
+		"--entrypoint /entry",
+		"--cap-add NET_ADMIN",
+		"--add-host host.docker.internal:host-gateway",
+		"--dns 1.1.1.1",
+		"--health-cmd curl -f http://127.0.0.1:8767/healthz",
+		"--health-interval 30s",
+		"--health-timeout 5s",
+		"--health-retries 3",
+		"--health-start-period 10s",
+		"ghcr.io/cozzy1141/helloworld-bridge-control@" + digestNew + " --flag serve --port 8767",
+		"docker rename bridge-dash bridge-dash-bak",
+	} {
+		if !strings.Contains(j, want) {
+			t.Fatalf("missing %q in:\n%s", want, j)
+		}
+	}
+	for _, banned := range []string{"HOSTNAME=abc123", "DASH_PASSWORD=old-secret", "--mount"} {
+		if strings.Contains(j, banned) {
+			t.Fatalf("banned %q leaked in:\n%s", banned, j)
+		}
+	}
+}
+
+// S2: run_args 覆盖时不复制 inspect 全参, 但 dash 双 env-file 恒带。
+func TestWireRunArgsOverrideSkipsCopy(t *testing.T) {
+	r := &wireRunner{exists: map[string]bool{"bridge-dash": true}, inspectJSON: wireInspectJSON}
+	tk := ticket("dash")
+	tk.ComponentSpecs = map[string]ComponentSpec{
+		"dash": {RunArgs: []string{"-p", "9999:9999"}},
+	}
+	a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r, okFetch)
+	seedState(t, a, "dash", digestPrev)
+	receipts, _ := a.RunOnce(context.Background())
+	if receipts[0].Status != "deployed" {
+		t.Fatalf("receipt=%+v calls=\n%s", receipts[0], r.joined())
+	}
+	j := r.joined()
+	for _, want := range []string{"-p 9999:9999",
+		"--env-file /home/collin/.config/bridge/dash.env",
+		"--env-file /home/collin/.config/bridge/account-node.env"} {
+		if !strings.Contains(j, want) {
+			t.Fatalf("missing %q in:\n%s", want, j)
+		}
+	}
+	for _, banned := range []string{"/host/data", "BRIDGE_X=1", "--network bridge-net"} {
+		if strings.Contains(j, banned) {
+			t.Fatalf("run_args override must skip copy, found %q in:\n%s", banned, j)
+		}
+	}
+}
+
+// S2/S8: 无现有容器 + 无 run_args -> 默认参 + 双 env-file, 不报错。
+func TestWireNoContainerDefaults(t *testing.T) {
+	r := &wireRunner{exists: map[string]bool{}}
+	tk := ticket("dash")
+	tk.DashEnvFile = ""
+	a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r, okFetch)
+	seedState(t, a, "dash", digestPrev)
+	receipts, _ := a.RunOnce(context.Background())
+	if receipts[0].Status != "deployed" {
+		t.Fatalf("receipt=%+v calls=\n%s", receipts[0], r.joined())
+	}
+	j := r.joined()
+	for _, want := range []string{
+		"docker run -d --name bridge-dash --restart unless-stopped",
+		"--env-file /home/collin/.config/bridge/dash.env",
+		"--env-file /home/collin/.config/bridge/account-node.env",
+	} {
+		if !strings.Contains(j, want) {
+			t.Fatalf("missing %q in:\n%s", want, j)
+		}
+	}
+}
+
+// S4: image:tag 票 pull 后解析 RepoDigest 填 digest, run 仍 digest-pin。
+func TestWireTagTicketResolvesRepoDigest(t *testing.T) {
+	r := &wireRunner{exists: map[string]bool{"bridge-dash": true},
+		repoDigests: `["ghcr.io/cozzy1141/helloworld-bridge-control@` + digestNew + `"]`}
+	tk := ticket("dash")
+	tk.Image = "ghcr.io/cozzy1141/helloworld-bridge-control:v20270102"
+	tk.Digest = ""
+	a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r, okFetch)
+	seedState(t, a, "dash", digestPrev)
+	receipts, err := a.RunOnce(context.Background())
+	if err != nil || receipts[0].Status != "deployed" {
+		t.Fatalf("receipts=%+v err=%v calls=\n%s", receipts, err, r.joined())
+	}
+	if receipts[0].Digest != digestNew {
+		t.Fatalf("receipt digest=%q want resolved %q", receipts[0].Digest, digestNew)
+	}
+	if got := readState(t, a).Components["dash"].Digest; got != digestNew {
+		t.Fatalf("state digest=%q", got)
+	}
+	j := r.joined()
+	for _, want := range []string{
+		"docker pull ghcr.io/cozzy1141/helloworld-bridge-control:v20270102",
+		"docker image inspect",
+		"ghcr.io/cozzy1141/helloworld-bridge-control@" + digestNew,
+	} {
+		if !strings.Contains(j, want) {
+			t.Fatalf("missing %q in:\n%s", want, j)
+		}
+	}
+	if strings.Contains(j, "docker run") && strings.Contains(j, ":v20270102 --") {
+		t.Fatalf("run must be digest-pinned:\n%s", j)
+	}
+}
+
+// S3: tag 票 RepoDigest 无匹配 -> rejected, 零 docker run。
+func TestWireTagTicketUnresolvableRejected(t *testing.T) {
+	for _, digests := range []string{`[]`, `["ghcr.io/other/img@` + digestNew + `"]`, `not-json`} {
+		r := &wireRunner{exists: map[string]bool{"bridge-dash": true}, repoDigests: digests}
+		tk := ticket("dash")
+		tk.Image = "ghcr.io/cozzy1141/helloworld-bridge-control:v20270102"
+		tk.Digest = "latest"
+		a, _ := newAgent(t, &fakeSource{claims: []ClaimTicket{tk}}, r, okFetch)
+		seedState(t, a, "dash", digestPrev)
+		receipts, _ := a.RunOnce(context.Background())
+		if receipts[0].Status != "rejected" {
+			t.Fatalf("digests=%s receipt=%+v", digests, receipts[0])
+		}
+		if strings.Contains(r.joined(), "docker run") {
+			t.Fatalf("rejected tag ticket must not run:\n%s", r.joined())
+		}
+	}
+}
