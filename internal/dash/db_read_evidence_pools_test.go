@@ -20,7 +20,7 @@ func TestDBReadEvidencePoolCaliber(t *testing.T) {
 			Pools: []DBReadShadowPool{
 				{Pool: OverviewPoolColab, Status: colab, Metrics: map[string]DBReadShadowMetric{
 					"components_total": {Status: colab, Detail: "ensure off"}}},
-				{Pool: OverviewPoolKaggle, Status: kaggle, Metrics: map[string]DBReadShadowMetric{
+				{Pool: "kaggle", Status: kaggle, Metrics: map[string]DBReadShadowMetric{
 					"components_online": {Status: kaggle, Detail: "removed"}}},
 				{Pool: OverviewPoolLocal, Status: local},
 			},
@@ -35,7 +35,7 @@ func TestDBReadEvidencePoolCaliber(t *testing.T) {
 			ReadOnly: true, Status: DBReadShadowStatusUnknown, Freshness: "ok",
 			LegacySource: DBReadShadowLegacySource,
 			Pools: map[string]string{OverviewPoolColab: DBReadShadowStatusUnknown,
-				OverviewPoolKaggle: DBReadShadowStatusUnknown, OverviewPoolLocal: DBReadShadowStatusMatch},
+				"kaggle": DBReadShadowStatusUnknown, OverviewPoolLocal: DBReadShadowStatusMatch},
 			Residuals: []DBReadShadowResidual{
 				{Name: "colab/components_total", Pool: "colab", Metric: "components_total", Status: DBReadShadowStatusUnknown, Detail: "ensure off"},
 				{Name: "kaggle/components_online", Pool: "kaggle", Metric: "components_online", Status: DBReadShadowStatusUnknown, Detail: "removed"}}}

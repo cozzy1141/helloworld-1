@@ -116,14 +116,14 @@ func TestOverviewSupplyWatermarkPerPoolReconciliation(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if len(decoded.Pools) != 4 {
+	if len(decoded.Pools) != 3 {
 		t.Fatalf("pools=%d", len(decoded.Pools))
 	}
 	byPool := map[string]map[string]any{}
 	for _, p := range decoded.Pools {
 		byPool[p["pool"].(string)] = p
 	}
-	wantAgents := map[string]float64{"colab": 3, "kaggle": 1, "local": 2}
+	wantAgents := map[string]float64{"colab": 3, "local": 2}
 	for pool, want := range wantAgents {
 		p := byPool[pool]
 		if p["supply_status"] != "ok" {
@@ -216,7 +216,7 @@ func TestOverviewSupplyStaleAndMissingDB(t *testing.T) {
 	}
 	for _, p := range decoded.Pools {
 		pool, _ := p["pool"].(string)
-		if pool != OverviewPoolColab && pool != OverviewPoolKaggle && pool != OverviewPoolLocal {
+		if pool != OverviewPoolColab && pool != "kaggle" && pool != OverviewPoolLocal {
 			continue
 		}
 		if p["supply_status"] != "no_data" {

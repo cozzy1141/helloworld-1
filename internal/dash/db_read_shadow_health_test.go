@@ -18,13 +18,13 @@ func TestDBReadShadowOnlineUnknownWithoutHealthFact(t *testing.T) {
 	writeDBReadShadowFixture(t, dbPath, nowMS, true)
 	legacy := shadowTestLegacyOverview()
 	for i := range legacy.Pools {
-		if legacy.Pools[i].Pool == OverviewPoolKaggle {
+		if legacy.Pools[i].Pool == "kaggle" {
 			legacy.Pools[i].Online, legacy.Pools[i].Offline = 0, 1
 		}
 	}
 	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, nil, nil)
 	for _, p := range rep.Pools {
-		if p.Pool != OverviewPoolKaggle {
+		if p.Pool != "kaggle" {
 			continue
 		}
 		m := p.Metrics["components_online"]

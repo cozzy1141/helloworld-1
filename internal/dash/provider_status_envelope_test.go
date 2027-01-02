@@ -69,9 +69,9 @@ func TestProviderStatusEnvelopeMissingColabPoolNotOK(t *testing.T) {
 	if !strings.Contains(agg.Detail, "missing=colab") {
 		t.Fatalf("聚合明细应指出缺 colab 池: %q", agg.Detail)
 	}
-	// 已观测到的 kaggle 仍保留真实新鲜度，不能因缺池丢掉年龄口径。
-	if agg.AgeS == nil {
-		t.Fatalf("部分观测时聚合仍应带已观测源的新鲜度: %+v", agg)
+	// 已移除源旧文件不算观测：聚合无年龄，不伪造。
+	if agg.AgeS != nil || agg.Observed {
+		t.Fatalf("只有已移除源文件时聚合应未观测无年龄: %+v", agg)
 	}
 
 	colabEnv := envelopeBySource(t, snap.DataSources, "provider_status.colab")
@@ -91,9 +91,10 @@ func TestProviderStatusEnvelopeMissingColabPoolNotOK(t *testing.T) {
 		t.Fatalf("缺源明细应指明 colab.json: %q", colabEnv.Detail)
 	}
 
-	kaggleEnv := envelopeBySource(t, snap.DataSources, "provider_status.kaggle")
-	if kaggleEnv.Status != DataSourceStatusOK || !kaggleEnv.Observed || kaggleEnv.AgeS == nil {
-		t.Fatalf("在源 kaggle 条目应 ok 且带年龄: %+v", kaggleEnv)
+	for _, e := range snap.DataSources {
+		if strings.Contains(e.Source, removedProviderKey) {
+			t.Fatalf("已移除源信封残留: %+v", e)
+		}
 	}
 }
 
@@ -111,14 +112,18 @@ func TestProviderStatusEnvelopeAllPoolsPresentOK(t *testing.T) {
 	if strings.Contains(agg.Detail, "missing=") {
 		t.Fatalf("齐池聚合不应标缺池: %q", agg.Detail)
 	}
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
-		env := envelopeBySource(t, snap.DataSources, "provider_status."+pool)
-		if env.Status != DataSourceStatusOK || !env.Observed || env.AgeS == nil {
-			t.Fatalf("齐池时 %s 条目应 ok 且带年龄: %+v", pool, env)
-		}
-		p := overviewPoolByName(t, snap.Overview, pool)
-		if p.DataSourceMissing || p.SessionsStatus != DataSourceStatusOK {
-			t.Fatalf("齐池时概览 %s 不应标缺源: %+v", pool, p)
+	env := envelopeBySource(t, snap.DataSources, "provider_status.colab")
+	if env.Status != DataSourceStatusOK || !env.Observed || env.AgeS == nil {
+		t.Fatalf("齐池时 colab 条目应 ok 且带年龄: %+v", env)
+	}
+	p := overviewPoolByName(t, snap.Overview, OverviewPoolColab)
+	if p.DataSourceMissing || p.SessionsStatus != DataSourceStatusOK {
+		t.Fatalf("齐池时概览 colab 不应标缺源: %+v", p)
+	}
+	for _, e := range snap.DataSources {
+		if strings.Contains(e.Source, removedProviderKey) {
+			t.Fatalf("已移除源信封残留: %+v", e)
 		}
 	}
+	assertNoRemovedPool(t, snap.Overview)
 }

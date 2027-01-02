@@ -360,11 +360,10 @@ type Policy struct {
 	Remote   RemotePolicy   `json:"remote"`
 	Affinity AffinityPolicy `json:"affinity"`
 	Colab    ColabPolicy    `json:"colab"`
-	// Kaggle / ModelScope 是与 colab 同构的 leased-runtime 段：租约剩余门槛、
-	// load/mem 门槛、槽位保留等字段与 ColabPolicy 完全一致，只是作用于各自的
-	// 租约文件（kaggle-lease.json / modelscope-lease.json）。缺省时按 colab
-	// 同样的默认值补齐（见 normalize）。
-	Kaggle     ColabPolicy            `json:"kaggle"`
+	// ModelScope 是与 colab 同构的 leased-runtime 段：租约剩余门槛、
+	// load/mem 门槛、槽位保留等字段与 ColabPolicy 完全一致，作用于
+	// modelscope-lease.json。缺省时按 colab 同样的默认值补齐。
+	// 旧 sched.json 的已移除源段为未知字段，解析容忍忽略不报错。
 	ModelScope ColabPolicy            `json:"modelscope"`
 	Reap       ReapPolicy             `json:"reap"`
 	Agents     map[string]AgentPolicy `json:"agents,omitempty"`
@@ -387,7 +386,7 @@ type Policy struct {
 // FloorPolicy 是「服务容量地板」的计数口径。
 //
 // 默认只数 colab 租约，保持既有 floor 语义不变；打开 IncludeLeasedPools 后
-// 把 kaggle/modelscope 的活租约也计入跨池 serviceable（供 S5 启用门使用）。
+// 把 modelscope 的活租约也计入跨池 serviceable（供 S5 启用门使用）。
 type FloorPolicy struct {
 	IncludeLeasedPools *bool `json:"include_leased_pools,omitempty"`
 }
@@ -401,8 +400,6 @@ func (f FloorPolicy) IncludesLeasedPools() bool {
 // 未知/空 kind 回落到 colab（保持旧行为）。
 func (p Policy) LeasedRuntime(kind string) ColabPolicy {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "kaggle":
-		return p.Kaggle
 	case "modelscope":
 		return p.ModelScope
 	default:
@@ -443,7 +440,6 @@ func DefaultPolicy() Policy {
 			Strict: boolPtr(false),
 		},
 		Colab:      defaultLeasedPolicy(),
-		Kaggle:     defaultLeasedPolicy(),
 		ModelScope: defaultLeasedPolicy(),
 		Reap: ReapPolicy{
 			Enabled:           boolPtr(true),
@@ -670,7 +666,6 @@ func (p *Policy) normalize() {
 		p.Affinity.Strict = boolPtr(false)
 	}
 	normalizeLeasedPolicy(&p.Colab)
-	normalizeLeasedPolicy(&p.Kaggle)
 	normalizeLeasedPolicy(&p.ModelScope)
 	if p.Plateau != nil {
 		p.Plateau.normalize()

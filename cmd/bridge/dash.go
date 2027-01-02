@@ -56,7 +56,6 @@ type dashCollectWiring struct {
 	BackendsPath      string
 	LeasesPath        string
 	ColabLeasePath    string
-	KaggleLeasePath   string
 	ModelScopeCNLease string
 	ModelScopeLease   string
 	ModelScopeAILease string
@@ -77,7 +76,6 @@ func dashCollectOptions(w dashCollectWiring) dashcollect.Options {
 		BackendsPath:          w.BackendsPath,
 		LeasesPath:            w.LeasesPath,
 		ColabLeasePath:        w.ColabLeasePath,
-		KaggleLeasePath:       w.KaggleLeasePath,
 		ModelScopeLeasePath:   modelScopeCNLeasePath(w.ModelScopeCNLease, w.ModelScopeLease),
 		ModelScopeAILeasePath: w.ModelScopeAILease,
 		SessionsPath:          w.SessionsPath,
@@ -111,7 +109,6 @@ func cmdDash(args []string) {
 	schedFile := fs.String("sched", sched.DefaultPath(), "调度策略文件（空表示关闭调度视图）")
 	leasesFile := fs.String("leases", sched.DefaultLeasesPath(), "调度租约文件")
 	colabLease := fs.String("colab-lease", sched.DefaultColabLeasePath(), "Colab 生命周期租约文件（admin 发布）")
-	kaggleLease := fs.String("kaggle-lease", sched.DefaultKaggleLeasePath(), "Kaggle 生命周期租约文件（只读）")
 	modelScopeLease := fs.String("modelscope-lease", sched.DefaultModelScopeLeasePath(), "ModelScope 生命周期租约文件（只读）")
 	modelScopeCNLease := fs.String("modelscope-cn-lease", "", "ModelScope 国内租约文件（只读；空=沿用 -modelscope-lease）")
 	modelScopeAILease := fs.String("modelscope-ai-lease", "", "ModelScope 国际租约文件（只读；空表示无观测）")
@@ -160,7 +157,7 @@ func cmdDash(args []string) {
 	snapDisk := fs.String("snapshot-disk", "", "keeper 快照磁盘路径（空=默认 /）")
 	snapMeminfo := fs.String("snapshot-meminfo", "", "keeper 快照 meminfo 路径（空=默认 /proc/meminfo）")
 	snapStateDir := fs.String("snapshot-state-dir", "", "keeper 快照锁文件状态目录（空=BRIDGE_STATE_DIR 或 ~/.local/state/bridge）")
-	poolModes := fs.String("pool-modes", os.Getenv("BRIDGE_DASH_POOL_MODES"), "数据源运行模式单一配置 kaggle:disabled,colab:cold_standby,device:disabled（空=默认，off=全 active；env BRIDGE_DASH_POOL_MODES）")
+	poolModes := fs.String("pool-modes", os.Getenv("BRIDGE_DASH_POOL_MODES"), "数据源运行模式单一配置 colab:cold_standby,device:disabled,codeg_connections:disabled（空=默认，off=全 active；env BRIDGE_DASH_POOL_MODES）")
 	snapTranscripts := fs.String("snapshot-transcripts", "", "keeper 快照转录目录（空=CODEG_ACP_TRANSCRIPTS 或 ~/.local/share/codeg/acp-transcripts）")
 	snapInbox := fs.String("snapshot-inbox", "", "keeper 快照 lane inbox 目录（空=<state-dir>/lane-inbox）")
 	deviceStatePath := fs.String("device-state", envOr("BRIDGE_DEVICE_STATE", filepath.Join(bridgeConfigDir(), "devices.json")), "设备隐藏状态文件（0600；空表示不持久化隐藏）")
@@ -289,7 +286,6 @@ func cmdDash(args []string) {
 		SchedPolicyPath:         *schedFile,
 		LeasesPath:              *leasesFile,
 		ColabLeasePath:          *colabLease,
-		KaggleLeasePath:         *kaggleLease,
 		ModelScopeCNLeasePath:   modelScopeCNLeasePath(*modelScopeCNLease, *modelScopeLease),
 		ModelScopeAILeasePath:   *modelScopeAILease,
 		LeaseParamsPath:         *leaseParams,
@@ -371,7 +367,6 @@ func cmdDash(args []string) {
 			BackendsPath:      cfgPath,
 			LeasesPath:        *leasesFile,
 			ColabLeasePath:    *colabLease,
-			KaggleLeasePath:   *kaggleLease,
 			ModelScopeCNLease: *modelScopeCNLease,
 			ModelScopeLease:   *modelScopeLease,
 			ModelScopeAILease: *modelScopeAILease,

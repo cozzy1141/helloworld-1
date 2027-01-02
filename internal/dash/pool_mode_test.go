@@ -35,7 +35,7 @@ func poolByKey(ov *OverviewSummary, key string) *OverviewPool {
 
 func TestPoolModesDefaultOverviewClean(t *testing.T) {
 	modes := DefaultPoolModes()
-	if modes.Mode(OverviewPoolKaggle) != SourceModeDisabled ||
+	if modes.Mode("kaggle") != SourceModeDisabled ||
 		modes.Mode(OverviewPoolColab) != SourceModeColdStandby ||
 		modes.Mode(OverviewPoolDevice) != SourceModeDisabled ||
 		modes.Mode(OverviewPoolLocal) != SourceModeActive {
@@ -48,9 +48,9 @@ func TestPoolModesDefaultOverviewClean(t *testing.T) {
 		{Name: "dev-a", URL: "http://127.0.0.1:19030", OK: false},
 	}
 	ov := aggregateOverviewWith(backends, overviewSources{
-		PoolModes: modes, CheckColabProviderSource: true, CheckKaggleProviderSource: true, Now: 1000,
+		PoolModes: modes, CheckColabProviderSource: true, Now: 1000,
 	})
-	if poolByKey(ov, OverviewPoolKaggle) != nil {
+	if poolByKey(ov, "kaggle") != nil {
 		t.Fatalf("kaggle 已移除不得出池: %+v", ov.Pools)
 	}
 	colab := poolByKey(ov, OverviewPoolColab)
@@ -73,12 +73,13 @@ func TestPoolModesBoundaryAndParse(t *testing.T) {
 	if ParsePoolModes("").Mode(OverviewPoolColab) != SourceModeColdStandby {
 		t.Fatal("空配置应为默认 mode")
 	}
-	if ParsePoolModes("off").Mode(OverviewPoolKaggle) != SourceModeActive {
-		t.Fatal("off 应全 active")
+	if ParsePoolModes("off").Mode(OverviewPoolColab) != SourceModeActive ||
+		ParsePoolModes("off").Mode("kaggle") != SourceModeDisabled {
+		t.Fatal("off 应全 active（已移除源恒停用不复活）")
 	}
 	m := ParsePoolModes("colab:bogus, kaggle=active, junk")
-	if m.Mode(OverviewPoolColab) != SourceModeColdStandby || m.Mode(OverviewPoolKaggle) != SourceModeActive {
-		t.Fatalf("非法值忽略、合法覆盖: %v", m)
+	if m.Mode(OverviewPoolColab) != SourceModeColdStandby || m.Mode("kaggle") != SourceModeDisabled {
+		t.Fatalf("非法值忽略、已移除源配置容忍忽略: %v", m)
 	}
 	ov := aggregateOverviewWith([]Backend{
 		{Name: "local", Local: true, OK: true, SessionsObserved: true},
@@ -133,8 +134,8 @@ func TestPoolModesNilRegression(t *testing.T) {
 	ov := aggregateOverview([]Backend{
 		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: true, SessionsObserved: true},
 	})
-	if poolByKey(ov, OverviewPoolKaggle) == nil || len(ov.Pools) != 4 {
-		t.Fatalf("无 mode 旧四池口径不变: %+v", ov.Pools)
+	if poolByKey(ov, "kaggle") != nil || len(ov.Pools) != 3 {
+		t.Fatalf("无 mode 也不出已移除池（三池）: %+v", ov.Pools)
 	}
 }
 
@@ -172,12 +173,12 @@ func TestPoolModesWiringStatic(t *testing.T) {
 
 func TestPoolModesParseExhaustive(t *testing.T) {
 	for _, s := range []string{"off", "none", "OFF", " None ", "off\t"} {
-		if m := ParsePoolModes(s); len(m) != 0 || m.Mode(OverviewPoolKaggle) != SourceModeActive ||
+		if m := ParsePoolModes(s); len(m) != 0 || m.Mode("kaggle") != SourceModeDisabled ||
 			m.Mode(OverviewPoolColab) != SourceModeActive {
 			t.Fatalf("ParsePoolModes(%q) 应全 active 空表: %v", s, m)
 		}
 	}
-	if m := ParsePoolModes("offx"); m.Mode(OverviewPoolKaggle) != SourceModeDisabled {
+	if m := ParsePoolModes("offx"); m.Mode("kaggle") != SourceModeDisabled {
 		t.Fatalf("offx 不是回滚口，应走默认: %v", m)
 	}
 	for _, s := range []string{"", "   "} {
@@ -186,26 +187,26 @@ func TestPoolModesParseExhaustive(t *testing.T) {
 		}
 	}
 	if m := ParsePoolModes("none,colab:active"); m.Mode(OverviewPoolColab) != SourceModeActive ||
-		m.Mode(OverviewPoolKaggle) != SourceModeDisabled {
+		m.Mode("kaggle") != SourceModeDisabled {
 		t.Fatalf("none 只作整串回滚口，条目内忽略: %v", m)
 	}
 	m := ParsePoolModes("colab:active")
-	if len(m) != 3 || m.Mode(OverviewPoolColab) != SourceModeActive ||
-		m.Mode(OverviewPoolKaggle) != SourceModeDisabled || m.Mode(OverviewPoolDevice) != SourceModeDisabled {
+	if len(m) != 5 || m.Mode(OverviewPoolColab) != SourceModeActive ||
+		m.Mode("kaggle") != SourceModeDisabled || m.Mode(OverviewPoolDevice) != SourceModeDisabled {
 		t.Fatalf("合法条目覆盖默认、其余保留默认: %v", m)
 	}
 	m = ParsePoolModes("COLAB = Cold_Standby , Kaggle:ACTIVE")
-	if m.Mode(OverviewPoolColab) != SourceModeColdStandby || m.Mode(OverviewPoolKaggle) != SourceModeActive {
+	if m.Mode(OverviewPoolColab) != SourceModeColdStandby || m.Mode("kaggle") != SourceModeDisabled {
 		t.Fatalf("key/mode 大小写与空白不敏感、= 与 : 均认: %v", m)
 	}
 	for _, s := range []string{"colab-disabled", "colab:disabled:extra", "colab:", ":disabled",
 		"colab:bogus", "colab:actives", "junk", "colab"} {
-		if got := ParsePoolModes(s); got.Mode(OverviewPoolColab) != SourceModeColdStandby || len(got) != 3 {
+		if got := ParsePoolModes(s); got.Mode(OverviewPoolColab) != SourceModeColdStandby || len(got) != 5 {
 			t.Fatalf("非法条目 %q 应忽略不崩: %v", s, got)
 		}
 	}
 	m = ParsePoolModes("transcripts:disabled,colab:active,colab:disabled,")
-	if len(m) != 4 || m.Mode("transcripts") != SourceModeDisabled ||
+	if len(m) != 6 || m.Mode("transcripts") != SourceModeDisabled ||
 		m.Mode(OverviewPoolColab) != SourceModeDisabled {
 		t.Fatalf("新 key 入表、同 key 后者胜、尾逗号忽略: %v", m)
 	}
@@ -215,9 +216,11 @@ func TestPoolModesParseExhaustive(t *testing.T) {
 		t.Fatal("DefaultPoolModes 每次须返回新表，改一份不污染默认")
 	}
 	want := PoolModes{
-		OverviewPoolKaggle: SourceModeDisabled,
-		OverviewPoolColab:  SourceModeColdStandby,
-		OverviewPoolDevice: SourceModeDisabled,
+		OverviewPoolColab:   SourceModeColdStandby,
+		OverviewPoolDevice:  SourceModeDisabled,
+		"codeg_connections": SourceModeDisabled,
+		"modelscope-cn":     SourceModeDisabled,
+		"modelscope-ai":     SourceModeDisabled,
 	}
 	if !reflect.DeepEqual(DefaultPoolModes(), want) {
 		t.Fatalf("默认表精确值不对: %v", DefaultPoolModes())
@@ -226,19 +229,24 @@ func TestPoolModesParseExhaustive(t *testing.T) {
 
 func TestPoolModesModeLookupExhaustive(t *testing.T) {
 	var nilModes PoolModes
-	for _, key := range []string{OverviewPoolKaggle, OverviewPoolColab, "session_transcripts",
-		"provider_status.kaggle", "three_pool.colab", "", "whatever"} {
+	for _, key := range []string{OverviewPoolColab, "session_transcripts",
+		"three_pool.colab", "", "whatever"} {
 		if nilModes.Mode(key) != SourceModeActive || !nilModes.active(key) {
 			t.Fatalf("nil 表 %q 应 active", key)
 		}
 	}
 	empty := PoolModes{}
-	for _, key := range []string{OverviewPoolKaggle, "session_transcripts", "provider_status.colab"} {
+	for _, key := range []string{"session_transcripts", "provider_status.colab"} {
 		if empty.Mode(key) != SourceModeActive {
 			t.Fatalf("空表 %q 应 active", key)
 		}
 	}
-	m := PoolModes{OverviewPoolColab: SourceModeColdStandby, OverviewPoolKaggle: SourceModeDisabled}
+	for _, key := range []string{"kaggle", "provider_status.kaggle", "three_pool.kaggle"} {
+		if nilModes.Mode(key) != SourceModeDisabled || empty.Mode(key) != SourceModeDisabled {
+			t.Fatalf("已移除源 %q 恒 disabled", key)
+		}
+	}
+	m := PoolModes{OverviewPoolColab: SourceModeColdStandby, "kaggle": SourceModeDisabled}
 	if m.Mode(" COLAB ") != SourceModeColdStandby || m.Mode("Kaggle") != SourceModeDisabled ||
 		m.Mode(OverviewPoolLocal) != SourceModeActive || m.active(OverviewPoolColab) ||
 		!m.active(OverviewPoolLocal) {
@@ -327,22 +335,21 @@ func TestNormalizeDataSourceModesExhaustive(t *testing.T) {
 		t.Fatalf("device 停用信封改写不对: %+v", e)
 	}
 
-	// kaggle 非 disabled 不移除；其它源 disabled 保留。
+	// 已移除源信封恒移除（配置写冷备/active 也不复活）；其它源保留。
 	got = normalizeDataSourceModes([]DataSourceEnvelope{
 		{Source: "provider_status.kaggle", Expected: true, Status: DataSourceStatusStale, Error: "e"},
-	}, PoolModes{OverviewPoolKaggle: SourceModeColdStandby})
-	if len(got) != 1 || got[0].Status != string(SourceModeColdStandby) || got[0].Detail != "e" || got[0].Error != "" {
-		t.Fatalf("kaggle 冷备信封保留并改写: %+v", got)
+	}, PoolModes{"kaggle": SourceModeColdStandby})
+	if len(got) != 0 {
+		t.Fatalf("已移除源信封须移除: %+v", got)
 	}
 	got = normalizeDataSourceModes([]DataSourceEnvelope{
 		{Source: "provider_status.kaggle", Expected: true, Status: DataSourceStatusError, Error: "e"},
 		{Source: "provider_status.colab", Expected: true, Status: DataSourceStatusError, Error: "ce"},
-	}, PoolModes{OverviewPoolKaggle: SourceModeActive, OverviewPoolColab: SourceModeDisabled})
+	}, PoolModes{"kaggle": SourceModeActive, OverviewPoolColab: SourceModeDisabled})
 	by = envBySource(got)
-	if len(got) != 2 || by["provider_status.kaggle"].Status != DataSourceStatusError ||
-		!by["provider_status.kaggle"].Expected ||
+	if len(got) != 1 ||
 		by["provider_status.colab"].Status != string(SourceModeDisabled) {
-		t.Fatalf("kaggle active 保留、colab disabled 保留: %+v", got)
+		t.Fatalf("已移除源移除、colab disabled 保留: %+v", got)
 	}
 
 	// provider_status 聚合：两期望池全非 active 才随 colab，任一 active 原样。
@@ -352,14 +359,18 @@ func TestNormalizeDataSourceModesExhaustive(t *testing.T) {
 		}, modes)
 		return out[0]
 	}
-	if e := agg(PoolModes{OverviewPoolColab: SourceModeDisabled, OverviewPoolKaggle: SourceModeColdStandby},
+	if e := agg(PoolModes{OverviewPoolColab: SourceModeDisabled, "kaggle": SourceModeColdStandby},
 		DataSourceStatusNoData, ""); e.Mode != string(SourceModeDisabled) || e.Status != string(SourceModeDisabled) || e.Expected {
 		t.Fatalf("聚合随 colab disabled: %+v", e)
 	}
+	if e := agg(PoolModes{OverviewPoolColab: SourceModeColdStandby},
+		DataSourceStatusNoData, ""); e.Mode != string(SourceModeColdStandby) ||
+		e.Status != string(SourceModeColdStandby) || e.Expected {
+		t.Fatalf("聚合随 colab 冷备: %+v", e)
+	}
 	for _, modes := range []PoolModes{
-		{OverviewPoolColab: SourceModeColdStandby, OverviewPoolKaggle: SourceModeActive},
-		{OverviewPoolColab: SourceModeActive, OverviewPoolKaggle: SourceModeDisabled},
-		{OverviewPoolColab: SourceModeActive, OverviewPoolKaggle: SourceModeActive},
+		{OverviewPoolColab: SourceModeActive, "kaggle": SourceModeDisabled},
+		{OverviewPoolColab: SourceModeActive, "kaggle": SourceModeActive},
 		{},
 	} {
 		if e := agg(modes, DataSourceStatusNoData, ""); e.Mode != string(SourceModeActive) ||
@@ -431,7 +442,7 @@ func TestNormalizeDataSourceModesExhaustive(t *testing.T) {
 
 func TestApplyPoolModesExhaustive(t *testing.T) {
 	applyPoolModes(nil, DefaultPoolModes()) // nil 总览不崩
-	ov := &OverviewSummary{Online: 9, Pools: []OverviewPool{{Pool: OverviewPoolKaggle, Online: 3}}}
+	ov := &OverviewSummary{Online: 9, Pools: []OverviewPool{{Pool: "kaggle", Online: 3}}}
 	applyPoolModes(ov, nil)
 	if ov.Online != 9 || len(ov.Pools) != 1 || ov.Pools[0].Mode != "" {
 		t.Fatalf("nil modes 总览原样: %+v", ov)
@@ -459,7 +470,7 @@ func TestApplyPoolModesExhaustive(t *testing.T) {
 				MaxJobs: 100, Sessions: 100, MaxSessions: 100, Incomplete: true, IncompleteNote: "n",
 				DataSourceMissing: true, DataSourceStale: true, SessionsStatus: DataSourceStatusError,
 				SessionsError: "ce", SupplyStatus: DataSourceStatusError, SupplyError: "se"},
-			{Pool: OverviewPoolKaggle, Online: 100, Total: 100},
+			{Pool: "kaggle", Online: 100, Total: 100},
 			{Pool: OverviewPoolDevice, Label: "设备orig", Online: 4, Total: 4, Incomplete: true,
 				SessionsStatus: DataSourceStatusError, SessionsError: "de",
 				SupplyStatus: DataSourceStatusError, SupplyError: "dse"},
@@ -613,17 +624,14 @@ func TestApplyPoolModesColdOnlineBoundary(t *testing.T) {
 	if p := poolByKey(ov, OverviewPoolLocal); p.SessionsStatus != DataSourceStatusOK || p.SessionsError != "" || p.Label != "本机" {
 		t.Fatalf("非 colab 冷备 online>0 回 ok 且标签不变: %+v", p)
 	}
-	// kaggle 冷备保留不计总计、active 计总计。
-	ov = &OverviewSummary{Pools: []OverviewPool{{Pool: OverviewPoolKaggle, Online: 3, Total: 3}}}
-	applyPoolModes(ov, PoolModes{OverviewPoolKaggle: SourceModeColdStandby})
-	if len(ov.Pools) != 1 || ov.Total != 0 || ov.Pools[0].Mode != string(SourceModeColdStandby) {
-		t.Fatalf("kaggle 冷备保留不计总计: %+v", ov)
-	}
-	ov = &OverviewSummary{Pools: []OverviewPool{{Pool: OverviewPoolKaggle, Online: 3, Total: 3,
-		SessionsStatus: DataSourceStatusOK, SupplyStatus: DataSourceStatusOK}}}
-	applyPoolModes(ov, PoolModes{OverviewPoolKaggle: SourceModeActive})
-	if len(ov.Pools) != 1 || ov.Total != 3 || ov.Online != 3 {
-		t.Fatalf("kaggle active 计总计: %+v", ov)
+	// 已移除池恒摘除，配置写冷备/active 也不复活不计总计。
+	for _, mode := range []SourceMode{SourceModeColdStandby, SourceModeActive} {
+		ov = &OverviewSummary{Pools: []OverviewPool{{Pool: "kaggle", Online: 3, Total: 3,
+			SessionsStatus: DataSourceStatusOK, SupplyStatus: DataSourceStatusOK}}}
+		applyPoolModes(ov, PoolModes{"kaggle": mode})
+		if len(ov.Pools) != 0 || ov.Total != 0 || ov.Online != 0 {
+			t.Fatalf("已移除池 mode=%s 应摘除: %+v", mode, ov)
+		}
 	}
 }
 
@@ -647,13 +655,14 @@ func TestBuildDataSourcesPoolModes(t *testing.T) {
 	}
 	by := build(nil)
 	if e := by["provider_status"]; e.Status != DataSourceStatusNoData || e.Mode != "" || !e.Expected ||
-		!strings.Contains(e.Detail, "missing=colab,kaggle") {
-		t.Fatalf("nil modes 两期望池都查: %+v", e)
+		!strings.Contains(e.Detail, "missing=colab") || strings.Contains(e.Detail, "kaggle") {
+		t.Fatalf("nil modes 只查 colab 期望池: %+v", e)
 	}
-	for _, src := range []string{"provider_status.colab", "provider_status.kaggle"} {
-		if e, ok := by[src]; !ok || e.Status != DataSourceStatusNoData || e.Mode != "" {
-			t.Fatalf("nil modes 应有 %s 条目: %+v", src, by[src])
-		}
+	if e, ok := by["provider_status.colab"]; !ok || e.Status != DataSourceStatusNoData || e.Mode != "" {
+		t.Fatalf("nil modes 应有 provider_status.colab 条目: %+v", by["provider_status.colab"])
+	}
+	if _, ok := by["provider_status.kaggle"]; ok {
+		t.Fatal("已移除源不应有信封条目")
 	}
 	if e := by["session_transcripts"]; e.Status != DataSourceStatusNoData || e.Mode != "" {
 		t.Fatalf("nil modes 转录 no_data 原样: %+v", e)
@@ -674,7 +683,7 @@ func TestBuildDataSourcesPoolModes(t *testing.T) {
 		t.Fatalf("默认 mode 转录缺失标停用: %+v", e)
 	}
 
-	by = build(PoolModes{OverviewPoolColab: SourceModeActive, OverviewPoolKaggle: SourceModeDisabled})
+	by = build(PoolModes{OverviewPoolColab: SourceModeActive, "kaggle": SourceModeDisabled})
 	if e := by["provider_status"]; e.Status != DataSourceStatusNoData || e.Mode != string(SourceModeActive) ||
 		!e.Expected || !strings.Contains(e.Detail, "missing=colab") ||
 		strings.Contains(e.Detail, "missing=colab,kaggle") {
@@ -688,23 +697,22 @@ func TestBuildDataSourcesPoolModes(t *testing.T) {
 		t.Fatal("kaggle disabled 不应有条目")
 	}
 
-	by = build(PoolModes{OverviewPoolColab: SourceModeColdStandby, OverviewPoolKaggle: SourceModeActive})
-	if e := by["provider_status"]; e.Status != DataSourceStatusNoData || e.Mode != string(SourceModeActive) ||
-		!strings.Contains(e.Detail, "missing=kaggle") {
-		t.Fatalf("仅 kaggle active 时只查 kaggle: %+v", e)
+	by = build(PoolModes{OverviewPoolColab: SourceModeColdStandby, "kaggle": SourceModeActive})
+	if e := by["provider_status"]; e.Status != string(SourceModeColdStandby) ||
+		e.Mode != string(SourceModeColdStandby) || e.Expected {
+		t.Fatalf("colab 冷备聚合随冷备，已移除源 active 配置不复活: %+v", e)
 	}
-	if e, ok := by["provider_status.kaggle"]; !ok || e.Status != DataSourceStatusNoData ||
-		e.Mode != string(SourceModeActive) {
-		t.Fatalf("kaggle active 条目: %+v", by["provider_status.kaggle"])
+	if _, ok := by["provider_status.kaggle"]; ok {
+		t.Fatal("已移除源不应有条目")
 	}
 	if _, ok := by["provider_status.colab"]; ok {
 		t.Fatal("colab 冷备不应有条目")
 	}
 
-	by = build(PoolModes{OverviewPoolColab: SourceModeActive, OverviewPoolKaggle: SourceModeActive})
+	by = build(PoolModes{OverviewPoolColab: SourceModeActive, "kaggle": SourceModeActive})
 	if e := by["provider_status"]; e.Status != DataSourceStatusNoData ||
-		!strings.Contains(e.Detail, "missing=colab,kaggle") {
-		t.Fatalf("两池 active 都查: %+v", e)
+		!strings.Contains(e.Detail, "missing=colab") || strings.Contains(e.Detail, "kaggle") {
+		t.Fatalf("colab active 只查 colab: %+v", e)
 	}
 }
 
@@ -721,29 +729,27 @@ func TestSnapshotPoolModesProviderCheck(t *testing.T) {
 		p.SessionsStatus != DataSourceStatusNoData || p.Mode != "" {
 		t.Fatalf("nil modes colab 查缺源: %+v", p)
 	}
-	if p := poolByKey(ov, OverviewPoolKaggle); p == nil || !p.DataSourceMissing ||
-		p.SessionsStatus != DataSourceStatusNoData {
-		t.Fatalf("nil modes kaggle 查缺源: %+v", p)
+	if poolByKey(ov, "kaggle") != nil {
+		t.Fatal("nil modes 也不出已移除池")
 	}
-	ov = snap(PoolModes{OverviewPoolColab: SourceModeActive, OverviewPoolKaggle: SourceModeDisabled})
+	ov = snap(PoolModes{OverviewPoolColab: SourceModeActive, "kaggle": SourceModeDisabled})
 	if p := poolByKey(ov, OverviewPoolColab); p == nil || !p.DataSourceMissing ||
 		p.SessionsStatus != DataSourceStatusNoData || p.Mode != string(SourceModeActive) {
 		t.Fatalf("colab active 查缺源: %+v", p)
 	}
-	if poolByKey(ov, OverviewPoolKaggle) != nil {
+	if poolByKey(ov, "kaggle") != nil {
 		t.Fatal("kaggle disabled 不出池")
 	}
-	ov = snap(PoolModes{OverviewPoolColab: SourceModeDisabled, OverviewPoolKaggle: SourceModeActive})
+	ov = snap(PoolModes{OverviewPoolColab: SourceModeDisabled, "kaggle": SourceModeActive})
 	if p := poolByKey(ov, OverviewPoolColab); p == nil || p.DataSourceMissing ||
 		p.SessionsStatus != string(SourceModeDisabled) || p.SessionsError != "" {
 		t.Fatalf("colab disabled 不查缺源: %+v", p)
 	}
-	if p := poolByKey(ov, OverviewPoolKaggle); p == nil || !p.DataSourceMissing ||
-		p.SessionsStatus != DataSourceStatusNoData {
-		t.Fatalf("kaggle active 查缺源: %+v", p)
+	if poolByKey(ov, "kaggle") != nil {
+		t.Fatal("已移除池 active 配置不复活")
 	}
-	ov = snap(PoolModes{OverviewPoolColab: SourceModeColdStandby, OverviewPoolKaggle: SourceModeColdStandby})
-	for _, key := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	ov = snap(PoolModes{OverviewPoolColab: SourceModeColdStandby, "kaggle": SourceModeColdStandby})
+	for _, key := range []string{OverviewPoolColab} {
 		if p := poolByKey(ov, key); p == nil || p.DataSourceMissing ||
 			p.SessionsStatus != string(SourceModeColdStandby) || p.SessionsError != "" {
 			t.Fatalf("%s 冷备不查缺源: %+v", key, p)
@@ -754,7 +760,7 @@ func TestSnapshotPoolModesProviderCheck(t *testing.T) {
 		p.SessionsStatus != string(SourceModeColdStandby) || p.SessionsError != "" || p.Label != "脚本运行" {
 		t.Fatalf("默认 colab 冷备: %+v", p)
 	}
-	if poolByKey(ov, OverviewPoolKaggle) != nil {
+	if poolByKey(ov, "kaggle") != nil {
 		t.Fatal("默认 kaggle 不出池")
 	}
 	if p := poolByKey(ov, OverviewPoolDevice); p == nil ||

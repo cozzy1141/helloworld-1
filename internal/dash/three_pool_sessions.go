@@ -202,8 +202,6 @@ func sourceForBackend(backend string) string {
 	switch {
 	case strings.HasPrefix(b, "colab"):
 		return "colab"
-	case strings.HasPrefix(b, "kaggle"):
-		return "kaggle"
 	case strings.Contains(b, "modelscope-cn"), strings.HasPrefix(b, "ms-cn"):
 		return "modelscope-cn"
 	case strings.Contains(b, "modelscope-ai"), strings.HasPrefix(b, "ms-ai"):

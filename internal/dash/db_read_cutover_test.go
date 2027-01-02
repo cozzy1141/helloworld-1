@@ -20,7 +20,7 @@ func greenShadowReportForTest() *DBReadShadowReport {
 		Freshness:    DBReadShadowFreshness{Status: "ok"},
 		Pools: []DBReadShadowPool{
 			{Pool: OverviewPoolColab, Status: DBReadShadowStatusMatch},
-			{Pool: OverviewPoolKaggle, Status: DBReadShadowStatusMatch},
+			{Pool: "kaggle", Status: DBReadShadowStatusMatch},
 			{Pool: OverviewPoolLocal, Status: DBReadShadowStatusMatch},
 		},
 	}
@@ -137,7 +137,7 @@ func TestDBReadShadowLedgerAppendMonotonicAndObserveOnly(t *testing.T) {
 			Freshness:     DBReadShadowFreshness{Status: "ok"},
 			Pools: []DBReadShadowPool{
 				{Pool: OverviewPoolColab, Status: tc.status},
-				{Pool: OverviewPoolKaggle, Status: DBReadShadowStatusMatch},
+				{Pool: "kaggle", Status: DBReadShadowStatusMatch},
 				{Pool: OverviewPoolLocal, Status: DBReadShadowStatusMatch},
 			},
 		}

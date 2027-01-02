@@ -169,7 +169,6 @@ func TestCollectThreePoolWiresLeaseRuntimeMetrics(t *testing.T) {
 	}
 	state := collectThreePool(Config{
 		ColabLeasePath: lease, LeaseParamsPath: params,
-		KaggleLeasePath:       filepath.Join(dir, "missing-kaggle.json"),
 		ModelScopeCNLeasePath: filepath.Join(dir, "missing-ms-cn.json"),
 	}, policy, nil)
 	if len(state.Metrics) == 0 {
@@ -291,27 +290,6 @@ func TestHumanDuration(t *testing.T) {
 	}
 }
 
-func TestLoadKaggleBudget(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "budget.json")
-	os.WriteFile(p, []byte(`{"version":1,"day":"2026-12-05","accounts":{"acct-a":3}}`), 0o600)
-	b := loadKaggleBudget(p)
-	if b.State != "observed" || b.Day != "2026-12-05" || len(b.Accounts) != 1 {
-		t.Fatalf("budget parse: %+v", b)
-	}
-	a := b.Accounts[0]
-	if a.Used != 3 || a.Cap != 0 || a.Remaining != 0 {
-		t.Fatalf("budget account should expose observed used without invented cap: %+v", a)
-	}
-	if got := loadKaggleBudget(filepath.Join(dir, "nope.json")); got.State != SentinelMissing {
-		t.Fatalf("missing budget state = %q", got.State)
-	}
-	os.WriteFile(p, []byte(`{`), 0o600)
-	if got := loadKaggleBudget(p); got.State != SentinelInvalid {
-		t.Fatalf("corrupt budget state = %q", got.State)
-	}
-}
-
 func TestCollectThreePoolSentinelBadgeAndFloorExcludesSentinel(t *testing.T) {
 	dir := t.TempDir()
 	policy := filepath.Join(dir, "sched.json")
@@ -324,7 +302,6 @@ func TestCollectThreePoolSentinelBadgeAndFloorExcludesSentinel(t *testing.T) {
 	]}`), 0o600)
 	os.WriteFile(marker, []byte(`{"leases":{"L2":{"provider":"colab","slot":2,"mode":"busy","since":1}}}`), 0o600)
 	t.Setenv("COLAB_LAB_SENTINEL_STATE", marker)
-	t.Setenv("BRIDGE_KAGGLE_BUDGET", filepath.Join(dir, "no-budget.json"))
 	state := collectThreePool(Config{ColabLeasePath: lease}, policy, nil)
 	if state.Sentinel.Source != SentinelCurrent {
 		t.Fatalf("sentinel source = %q", state.Sentinel.Source)

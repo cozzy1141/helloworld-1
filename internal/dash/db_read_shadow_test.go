@@ -56,7 +56,7 @@ func shadowTestLegacyOverview() *OverviewSummary {
 		Online: 3, Offline: 1, Total: 4, Sessions: 3,
 		Pools: []OverviewPool{
 			{Pool: OverviewPoolColab, Label: "Colab", Online: 1, Offline: 0, Total: 1, Sessions: 2, LiveSessions: &liveColab},
-			{Pool: OverviewPoolKaggle, Label: "Kaggle", Online: 1, Offline: 0, Total: 1, Sessions: 0, LiveSessions: &liveKaggle},
+			{Pool: "kaggle", Label: "Kaggle", Online: 1, Offline: 0, Total: 1, Sessions: 0, LiveSessions: &liveKaggle},
 			{Pool: OverviewPoolLocal, Label: "Local", Online: 1, Offline: 1, Total: 2, Sessions: 1, LiveSessions: &liveLocal},
 		},
 	}
@@ -101,7 +101,7 @@ func TestDBReadShadowDiffFixtureAppliedFalse(t *testing.T) {
 	if colab.Metrics["components_total"].Status != DBReadShadowStatusMatch {
 		t.Fatalf("colab components_total should match: %+v", colab.Metrics["components_total"])
 	}
-	kaggle := byPool[OverviewPoolKaggle]
+	kaggle := byPool["kaggle"]
 	// Fixture rows carry no health fact: online is UNKNOWN, never a
 	// fabricated match/diff from state=active.
 	if kaggle.Status != DBReadShadowStatusUnknown ||
@@ -163,7 +163,7 @@ func TestDBReadShadowObservedEmptyMatchesZero(t *testing.T) {
 	zero := int64(0)
 	legacy := &OverviewSummary{Pools: []OverviewPool{
 		{Pool: OverviewPoolColab, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
-		{Pool: OverviewPoolKaggle, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
+		{Pool: "kaggle", Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
 		{Pool: OverviewPoolLocal, Online: 0, Total: 0, Sessions: 0, LiveSessions: &zero},
 	}}
 	rep := buildDBReadShadowReport(context.Background(), dbPath, legacy, nowMS, nil, nil)
@@ -255,7 +255,7 @@ func TestDBReadShadowProviderOverlayDoesNotMaskMissingDBHealth(t *testing.T) {
 	legacy := shadowTestLegacyOverview()
 	for i := range legacy.Pools {
 		switch legacy.Pools[i].Pool {
-		case OverviewPoolColab, OverviewPoolKaggle:
+		case OverviewPoolColab, "kaggle":
 			legacy.Pools[i].Online, legacy.Pools[i].Offline = 0, 1
 		}
 	}
@@ -270,7 +270,7 @@ func TestDBReadShadowProviderOverlayDoesNotMaskMissingDBHealth(t *testing.T) {
 	}
 	// E1: DB side stands alone. Live provider files must not mask a DB
 	// without health facts, or shadow can never prove the collector works.
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	for _, pool := range []string{OverviewPoolColab, "kaggle"} {
 		m := byPool[pool].Metrics["components_online"]
 		if m.Status != DBReadShadowStatusUnknown {
 			t.Fatalf("%s components_online without DB health fact should be UNKNOWN: %+v", pool, m)
@@ -291,7 +291,7 @@ func TestDBReadShadowAttributesUnverifiedOnline(t *testing.T) {
 		switch legacy.Pools[i].Pool {
 		case OverviewPoolColab:
 			legacy.Pools[i].Online, legacy.Pools[i].Offline = 1, 0
-		case OverviewPoolKaggle:
+		case "kaggle":
 			legacy.Pools[i].Online, legacy.Pools[i].Offline = 0, 1
 		}
 	}
@@ -306,7 +306,7 @@ func TestDBReadShadowAttributesUnverifiedOnline(t *testing.T) {
 	if m := byPool[OverviewPoolColab].Metrics["components_online"]; m.Status != DBReadShadowStatusUnknown {
 		t.Fatalf("colab components_online without DB health should be UNKNOWN: %+v", m)
 	}
-	kg := byPool[OverviewPoolKaggle].Metrics["components_online"]
+	kg := byPool["kaggle"].Metrics["components_online"]
 	if kg.Status != DBReadShadowStatusUnknown || kg.Legacy == nil || *kg.Legacy != 0 {
 		t.Fatalf("kaggle components_online should be UNKNOWN, not fabricated diff: %+v", kg)
 	}

@@ -68,7 +68,7 @@ func TestShadowSessionPoolAttribution(t *testing.T) {
 	if got, ok := shadowSessionPool("device-1", pools); !ok || got != OverviewPoolDevice {
 		t.Fatalf("configured device = (%q,%v)", got, ok)
 	}
-	if got, ok := shadowSessionPool("kaggle-x", pools); !ok || got != OverviewPoolKaggle {
+	if got, ok := shadowSessionPool("kaggle-x", pools); !ok || got != "kaggle" {
 		t.Fatalf("name fallback kaggle = (%q,%v)", got, ok)
 	}
 	if got, ok := shadowSessionPool("ghost", pools); ok || got != "" {

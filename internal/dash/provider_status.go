@@ -257,7 +257,7 @@ func providerStatusDirsForConfig(cfg Config) []string {
 		seen[dir] = true
 		dirs = append(dirs, dir)
 	}
-	for _, p := range []string{cfg.ColabLeasePath, cfg.KaggleLeasePath, cfg.ModelScopeCNLeasePath, cfg.ModelScopeAILeasePath, cfg.LeasesPath} {
+	for _, p := range []string{cfg.ColabLeasePath, cfg.ModelScopeCNLeasePath, cfg.ModelScopeAILeasePath, cfg.LeasesPath} {
 		if strings.TrimSpace(p) != "" {
 			add(filepath.Join(filepath.Dir(p), "provider-status"))
 		}
@@ -331,6 +331,9 @@ func loadProviderStatusesDirs(dirs []string) []ProviderStatus {
 			st.Provider = strings.TrimSpace(st.Provider)
 			if st.Provider == "" {
 				st.Provider = strings.TrimSuffix(name, filepath.Ext(name))
+			}
+			if isRemovedProviderKey(st.Provider) {
+				continue // 已移除源旧文件：不进 Providers/卡/信封
 			}
 			st.Kind = normalizeProviderKind(st.Kind, st.Backends)
 			st.Path = path
@@ -498,6 +501,9 @@ func providerCards(statuses []ProviderStatus, priorityByName map[string]int, now
 	var cards []Backend
 	nowUnix := now.Unix()
 	for _, st := range statuses {
+		if isRemovedProviderKey(st.Provider) {
+			continue // 已移除源旧文件不产生卡（明细零字样）
+		}
 		for _, b := range st.Backends {
 			if b.Name == "" {
 				continue

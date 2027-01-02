@@ -130,7 +130,7 @@ func TestOverviewSessionCountExcludesStaleSIDsFromSessionLog(t *testing.T) {
 	if ov.Sessions != 3 || ov.Sessions != reg.Live {
 		t.Fatalf("总 live 会话应为 3（colab 2 + local 1）: ov=%+v reg=%+v", ov, reg)
 	}
-	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	kaggle := overviewPoolByName(t, ov, "kaggle")
 	if kaggle.Sessions != 0 {
 		t.Fatalf("被 RETRY 淘汰的 kaggle SID 不得计入: %+v", kaggle)
 	}
@@ -152,7 +152,7 @@ func TestOverviewPerPoolAggregationUsesLiveRegistry(t *testing.T) {
 		Live:  10,
 		LiveByPool: map[string]int64{
 			OverviewPoolColab:  1,
-			OverviewPoolKaggle: 2,
+			"kaggle": 2,
 			OverviewPoolLocal:  3,
 			OverviewPoolDevice: 4,
 		},
@@ -160,7 +160,7 @@ func TestOverviewPerPoolAggregationUsesLiveRegistry(t *testing.T) {
 	ov := aggregateOverviewWith(cards, overviewSources{Registry: reg})
 	checkOverviewSums(t, ov)
 	for pool, want := range map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolKaggle: 2, OverviewPoolLocal: 3, OverviewPoolDevice: 4,
+		OverviewPoolColab: 1, "kaggle": 2, OverviewPoolLocal: 3, OverviewPoolDevice: 4,
 	} {
 		if got := overviewPoolByName(t, ov, pool).Sessions; got != want {
 			t.Fatalf("池 %s live 会话=%d 期望 %d", pool, got, want)
@@ -207,7 +207,7 @@ func TestOverviewMarksColabDataSourceMissing(t *testing.T) {
 	if !ov.DataSourceMissing || len(ov.DataSourceMissingPools) != 1 || ov.DataSourceMissingPools[0] != OverviewPoolColab {
 		t.Fatalf("总览应暴露缺源池: %+v", ov)
 	}
-	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	kaggle := overviewPoolByName(t, ov, "kaggle")
 	if kaggle.DataSourceMissing {
 		t.Fatalf("已有 kaggle.json 的池不应误标缺源: %+v", kaggle)
 	}
@@ -239,7 +239,7 @@ func TestOverviewTranscriptOnlyRegistryKeepsCardSessions(t *testing.T) {
 	tr := &SessionTranscripts{
 		Known: true, Status: DataSourceStatusOK, Live: 1,
 		LiveByPool: map[string]int64{
-			OverviewPoolColab: 0, OverviewPoolKaggle: 0, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+			OverviewPoolColab: 0, "kaggle": 0, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
 		},
 		LiveIDs:   []string{sid},
 		poolIDs:   map[string]string{strings.ToLower(sid): OverviewPoolLocal},
@@ -254,7 +254,7 @@ func TestOverviewTranscriptOnlyRegistryKeepsCardSessions(t *testing.T) {
 	}
 	ov := aggregateOverviewWith(cards, overviewSources{Registry: reg})
 	checkOverviewSums(t, ov)
-	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	kaggle := overviewPoolByName(t, ov, "kaggle")
 	if kaggle.Sessions != 5 {
 		t.Fatalf("事件源不可读时不得用仅转录口径把 Kaggle 卡片 5 覆盖成 %d: %+v", kaggle.Sessions, kaggle)
 	}

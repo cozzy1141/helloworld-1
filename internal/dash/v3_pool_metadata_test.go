@@ -89,7 +89,7 @@ func TestDashV3MetadataPoolAttributionRegistryTranscriptsOverview(t *testing.T) 
 		t.Fatalf("registry 应归并 3 条 live: %+v", reg)
 	}
 	want := map[string]int64{
-		OverviewPoolColab: 1, OverviewPoolKaggle: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+		OverviewPoolColab: 1, "kaggle": 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
 	}
 	for pool, n := range want {
 		if reg.LiveByPool[pool] != n {
@@ -151,7 +151,7 @@ func TestDashV3MetadataPoolMissingProviderSourceNoData(t *testing.T) {
 	}
 	ov := snap.Overview
 	checkOverviewSums(t, ov)
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	for _, pool := range []string{OverviewPoolColab, "kaggle"} {
 		p := overviewPoolByName(t, ov, pool)
 		if p.Online != 1 {
 			t.Fatalf("池 %s 应按元数据归入 1 张在线卡: %+v", pool, p)

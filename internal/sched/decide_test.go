@@ -32,7 +32,7 @@ func testPolicy() Policy {
 	p.Affinity.TTLHours = 168
 	p.Affinity.MaxEntries = 2000
 	p.Affinity.WaitS = 15
-	for _, cp := range []*ColabPolicy{&p.Colab, &p.Kaggle, &p.ModelScope} {
+	for _, cp := range []*ColabPolicy{&p.Colab, &p.ModelScope} {
 		cp.ReserveSlots = 1
 		cp.MaxLoadPerCPU = 1.0
 		cp.MaxMemUsedPct = 85

@@ -45,7 +45,7 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 	// 来自 components 表，且不带真实会话数字段。
 	statusDir := filepath.Join(dir, "provider-status")
 	now := time.Now().Unix()
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	for _, pool := range []string{OverviewPoolColab, "kaggle"} {
 		writeProviderStatus(t, statusDir, pool+".json", fmt.Sprintf(
 			`{"provider":%q,"kind":"leased","updated_at":%d,"backends":[],"events":[]}`, pool, now))
 	}
@@ -87,7 +87,7 @@ func TestReadSidePoolWithoutRegistryAndReportedSessionsIsNoData(t *testing.T) {
 	if len(payload.Backends) != 2 {
 		t.Fatalf("expected 2 component cards, got %+v", payload.Backends)
 	}
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	for _, pool := range []string{OverviewPoolColab, "kaggle"} {
 		p := overviewPoolByName(t, payload.Overview, pool)
 		if p.Online != 1 {
 			t.Fatalf("pool %s online=%d want 1", pool, p.Online)

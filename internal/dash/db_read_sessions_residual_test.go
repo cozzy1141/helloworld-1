@@ -69,7 +69,7 @@ func TestLedgerRowSessionsResidualWithMatchPoolCounts(t *testing.T) {
 		ReadOnly: true, LegacySource: DBReadShadowLegacySource, Freshness: "ok",
 		Pools: map[string]string{
 			OverviewPoolColab:  DBReadShadowStatusMatch,
-			OverviewPoolKaggle: DBReadShadowStatusMatch,
+			"kaggle": DBReadShadowStatusMatch,
 			OverviewPoolLocal:  DBReadShadowStatusMatch,
 		},
 		Residuals: []DBReadShadowResidual{
