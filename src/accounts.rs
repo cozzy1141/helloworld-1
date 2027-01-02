@@ -178,6 +178,7 @@ mod tests {
       uuid: uuid.into(),
       alias: "a".into(),
       cookie_header: "session=SECRET".into(),
+      cred_ref: None,
       proxy_url: None,
       auth_state: "online".into(),
       quota_percent: quota,
@@ -193,6 +194,24 @@ mod tests {
     assert!(!json.contains("SECRET") && !json.contains("cookie"));
     let list = serde_json::to_string(&store.list_public()).unwrap();
     assert!(!list.contains("SECRET"));
+  }
+
+  #[test]
+  fn persisted_file_never_contains_cookie() {
+    let (store, path) = tmp_store();
+    let mut a = acct("u1", Some(5));
+    a.cred_ref = Some("cred://login/muse/abc".into());
+    store.upsert(a).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("SECRET") && !raw.contains("cookie_header"));
+    assert!(raw.contains("cred://login/muse/abc"));
+    // ref-only upsert (LoginFlow inject) is accepted without a cookie.
+    let mut b = acct("u2", None);
+    b.cookie_header = String::new();
+    b.cred_ref = Some("cred://login/muse/def".into());
+    assert!(store.upsert(b).is_ok());
+    assert!(store.delete("u2"));
+    assert!(!store.delete("u2"));
   }
 
   #[test]
