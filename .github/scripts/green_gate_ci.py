@@ -229,6 +229,116 @@ def extra_gates(base, cmds):
     td = trunk_drills_gate(); cmds.append({"cmd": "trunk_drills_gate", "rc": td["rc"], "dur_s": 0})
     return py, sc, td
 
+# --- BDD trace-matrix 门 (actions-bdd-machine) ---
+# diff 含 scenarios/*.scenarios.json 或 ROW_ID 对应文件存在时触发:
+# 生成 trace-matrix.json (Then->断言), ci-envelope 带 scenario_count/
+# trace_coverage/then_hash, count=0 或 coverage<100 判 fail.
+# 无场景文件 absent 不拦存量 (S8 中性呈现).
+def then_hash(scenarios):
+    import hashlib
+    norm = [{"id": str(x.get("id") or ""), "kind": str(x.get("kind") or ""),
+             "then": str(x.get("then") or "").strip()}
+            for x in (scenarios or []) if isinstance(x, dict)]
+    return hashlib.sha256(json.dumps(
+        norm, ensure_ascii=False, sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest()
+
+def _bdd_files(base, row_id, root):
+    files = []
+    if base:
+        r = run(f"git diff --name-only --diff-filter=d {base}...HEAD",
+                cwd=str(root), timeout=120, stage="bdd-diff")
+        for f in r["out"].splitlines():
+            if re.search(r"(^|/)scenarios/[^/]+\.scenarios\.json$", f) \
+                    and (Path(root) / f).exists():
+                files.append(f)
+    if row_id:
+        cand = f"scenarios/{row_id}.scenarios.json"
+        if (Path(root) / cand).exists() and cand not in files:
+            files.append(cand)
+    return files
+
+def bdd_gate(base="", row_id="", root="."):
+    files = _bdd_files(base, row_id, root)
+    if not files:
+        return {"status": "absent", "scenario_count": 0, "trace_bound": 0,
+                "trace_total": 0, "trace_coverage": 0.0, "then_hash": "",
+                "scenario_ref": "", "failures": [], "matrix": []}
+    matrix, failures, hashes = [], [], []
+    bound = total = scen_count = 0
+    for rel in files:
+        try:
+            doc = json.loads((Path(root) / rel).read_text())
+        except Exception as e:
+            failures.append(f"bdd {rel} unreadable: {e}")
+            continue
+        scenarios = doc.get("scenarios") if isinstance(doc, dict) else []
+        scenarios = scenarios if isinstance(scenarios, list) else []
+        trace = doc.get("trace") if isinstance(doc, dict) else {}
+        trace = trace if isinstance(trace, dict) else {}
+        hashes.append(then_hash(scenarios))
+        scen_count += len([s for s in scenarios if isinstance(s, dict)])
+        for s in scenarios:
+            if not isinstance(s, dict):
+                continue
+            sid = str(s.get("id") or "")
+            names = trace.get(sid)
+            names = [str(x) for x in names if str(x).strip()] \
+                if isinstance(names, (list, tuple)) else []
+            examples = s.get("examples")
+            examples = examples if isinstance(examples, list) \
+                and examples else [None]
+            for i, example in enumerate(examples):
+                total += 1
+                is_bound = i < len(names)
+                bound += is_bound
+                matrix.append({"scenario_id": sid,
+                               "kind": s.get("kind", ""),
+                               "then": s.get("then", ""),
+                               "example": example,
+                               "assertions": names[i:i + 1],
+                               "bound": is_bound,
+                               "scenario_ref": rel})
+    coverage = round(bound / total * 100, 2) if total else 0.0
+    if total == 0:
+        failures.append("bdd scenario_count=0")
+    elif coverage < 100:
+        failures.append(f"bdd trace_coverage={coverage} <100 "
+                        f"bound={bound}/{total}")
+    gate = {"status": "fail" if failures else "pass",
+            "scenario_count": scen_count, "trace_bound": bound,
+            "trace_total": total, "trace_coverage": coverage,
+            "then_hash": hashes[0] if hashes else "",
+            "scenario_ref": files[0], "scenario_files": files,
+            "failures": failures, "matrix": matrix}
+    try:
+        (Path(root) / "trace-matrix.json").write_text(json.dumps(
+            {"scenario_count": scen_count, "trace_bound": bound,
+             "trace_total": total, "trace_coverage": coverage,
+             "then_hash": gate["then_hash"], "matrix": matrix},
+            ensure_ascii=False, indent=1))
+    except Exception as e:
+        print(f"[green-gate] trace-matrix write error: {e}", flush=True)
+    print(f"[green-gate] bdd status={gate['status']} "
+          f"count={scen_count} coverage={coverage}", flush=True)
+    return gate
+
+def _bdd_envelope_fields(gate):
+    return {"scenario_count": gate["scenario_count"],
+            "trace_bound": gate["trace_bound"],
+            "trace_total": gate["trace_total"],
+            "trace_coverage": gate["trace_coverage"],
+            "then_hash": gate["then_hash"],
+            "scenario_ref": gate["scenario_ref"],
+            "bdd": {"status": gate["status"],
+                    "scenario_count": gate["scenario_count"],
+                    "trace_bound": gate["trace_bound"],
+                    "trace_total": gate["trace_total"],
+                    "trace_coverage": gate["trace_coverage"],
+                    "then_hash": gate["then_hash"],
+                    "scenario_ref": gate["scenario_ref"]}}
+
+
 def emit(verdict, failures, extra=None):
     """静默结论出口: envelope ok/verdict+失败明细, VERDICT行, verdict文件, 恒rc0."""
     env = {"ok": verdict == "pass", "verdict": verdict, "failures": failures,
@@ -270,8 +380,12 @@ def main_inner():
         if not stage_valid(stage):
             return emit("error", [f"invalid GATE_STAGE={stage}"])
         rc = run_stage(stage, base)
-        return emit("pass" if rc == 0 else "fail",
-                    [] if rc == 0 else [f"stage {stage} rc={rc} (见日志FAIL/new行)"])
+        gate = bdd_gate(base=base, row_id=os.environ.get("ROW_ID", ""))
+        fails = ([] if rc == 0 else
+                 [f"stage {stage} rc={rc} (见日志FAIL/new行)"]) \
+            + gate["failures"]
+        return emit("pass" if not fails else "fail", fails,
+                    extra=_bdd_envelope_fields(gate))
     head = run("git rev-parse HEAD", timeout=120, stage="head")["out"].strip()
     cmds = []
     build = run("go build ./...", timeout=600, stage="build"); cmds.append(build)
@@ -307,6 +421,7 @@ def main_inner():
     cmds.append(prop)
     prop_status = property_status(prop["rc"], prop["out"])
     py, sc, td = extra_gates(base, cmds)
+    bdd = bdd_gate(base=base, row_id=os.environ.get("ROW_ID", ""))
     # 变异: gremlins 对改动包, 阈值门
     threshold = float(os.environ.get("MUTATION_THRESHOLD", "90"))
     explicit = [p for p in os.environ.get("MUTATION_PKGS", "").split(",") if p]
@@ -335,6 +450,7 @@ def main_inner():
                           "fail_context": cand_test.get("fail_context") or fail_context(cand_test["out"])},
            "property": {"status": prop_status, "rc": prop["rc"]},
            "mutation": mut, "python_tests": py, "skip_cover": sc,
+           **_bdd_envelope_fields(bdd),
            "trunk_gate_11": td, "wiring": _wiring(),
            "commands": [{k: c[k] for k in ("cmd", "rc", "dur_s")} for c in cmds],
            "ci": {"provider": "github-actions", "run_id": os.environ.get("GITHUB_RUN_ID"),
@@ -346,7 +462,8 @@ def main_inner():
         + [f"mutation {mut['status']} score={mut['score']}"] * (mut["status"] in ("fail", "timeout")) \
         + [f"python_tests {[t for t in py if t['rc']]}"] * any(t["rc"] for t in py) \
         + [f"skip_cover rc={sc['rc']}"] * bool(sc["rc"]) \
-        + [f"trunk_gate_11 rc={td['rc']}"] * bool(td["rc"])
+        + [f"trunk_gate_11 rc={td['rc']}"] * bool(td["rc"]) \
+        + bdd["failures"]
     return emit("pass" if not failures else "fail", failures, extra=env)
 
 if __name__ == "__main__":

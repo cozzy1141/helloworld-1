@@ -125,13 +125,14 @@ type brokerPutBody struct {
 	Refs            []string `json:"refs"`
 	Hosts           []string `json:"hosts"`
 	Models          []string `json:"models"`
+	Consumers       []string `json:"consumers,omitempty"`
 	ExpiresAt       string   `json:"expires_at,omitempty"`
 	RotateAfterDays int      `json:"rotate_after_days"`
 }
 
 func (c *Collector) credsBrokerViewList() credsView {
 	v := credsView{OK: true, Enabled: true,
-		Kinds:   []string{credbroker.KindGit, credbroker.KindAI, credbroker.KindAPI, credbroker.KeyKindSite, credbroker.KeyKindGitHubActions},
+		Kinds:   []string{credbroker.KindGit, credbroker.KindAI, credbroker.KindAPI, credbroker.KeyKindSite, credbroker.KeyKindGitHubActions, credbroker.KeyKindLoginSession},
 		Entries: []credsEntryView{}, Store: "cred-broker (bridge.db)"}
 	client := newBrokerKeystoreClient(c.credsBrokerSocket())
 	entries, err := client.list()

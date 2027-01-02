@@ -27,6 +27,7 @@ type keystorePutRequest struct {
 	Refs            []string `json:"refs"`
 	Hosts           []string `json:"hosts"`
 	Models          []string `json:"models"`
+	Consumers       []string `json:"consumers"`
 	ExpiresAt       string   `json:"expires_at"`
 	RotateAfterDays int      `json:"rotate_after_days"`
 }
@@ -78,7 +79,7 @@ func (s *Server) handleKeystorePut(w http.ResponseWriter, r *http.Request) {
 		Name: req.Name, Kind: req.Kind, Username: req.Username, Upstream: req.Upstream,
 		Secret: req.Secret,
 		Policy: KeyPolicy{Ops: req.Ops, Repos: req.Repos, Refs: req.Refs,
-			Hosts: req.Hosts, Models: req.Models},
+			Hosts: req.Hosts, Models: req.Models, Consumers: req.Consumers},
 		RotateAfterDays: req.RotateAfterDays,
 	}
 	if req.ExpiresAt != "" {
@@ -163,11 +164,13 @@ func keystoreErrMessage(err error) string {
 // keystoreResolveRequest is the decision-A resolve contract: only
 // kind=github-actions entries, only for a repo/ref inside the entry policy.
 type keystoreResolveRequest struct {
-	Actor string `json:"actor"`
-	Name  string `json:"name"`
-	Kind  string `json:"kind"`
-	Repo  string `json:"repo"`
-	Ref   string `json:"ref"`
+	Actor    string `json:"actor"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+	Repo     string `json:"repo"`
+	Ref      string `json:"ref"`
+	Consumer string `json:"consumer"`
+	Host     string `json:"host"`
 }
 
 // handleKeystoreResolve returns one github-actions token to the dash
@@ -194,7 +197,7 @@ func (s *Server) handleKeystoreResolve(w http.ResponseWriter, r *http.Request) {
 			Kind: req.Kind, Decision: "deny", Result: "denied", Code: code, Repo: req.Repo, Ref: req.Ref})
 		writeKeystoreJSON(w, status, map[string]any{"ok": false, "error": code})
 	}
-	if req.Kind != KeyKindGitHubActions {
+	if req.Kind != KeyKindGitHubActions && req.Kind != KeyKindLoginSession {
 		deny(http.StatusForbidden, "resolve-kind-not-allowed")
 		return
 	}
@@ -203,8 +206,28 @@ func (s *Server) handleKeystoreResolve(w http.ResponseWriter, r *http.Request) {
 		deny(http.StatusNotFound, "entry-not-found")
 		return
 	}
-	if entry.Kind != KeyKindGitHubActions {
-		deny(http.StatusForbidden, "entry-kind-not-github-actions")
+	if entry.Kind != req.Kind {
+		deny(http.StatusForbidden, "entry-kind-mismatch")
+		return
+	}
+	if req.Kind == KeyKindLoginSession {
+		// Cookie sessions resolve only to the policy-named consumer daemon,
+		// for a cookie domain inside the entry policy. Actor must be the
+		// consumer itself; dash can store but never read back.
+		if req.Actor != req.Consumer || !containsOp(entry.Policy.Consumers, req.Consumer) {
+			deny(http.StatusForbidden, "consumer-not-allowed")
+			return
+		}
+		if !containsOp(entry.Policy.Ops, OpInject) || !containsOp(entry.Policy.Hosts, req.Host) {
+			deny(http.StatusForbidden, "host-outside-policy")
+			return
+		}
+		secret, err := s.Keys.ResolveEntrySecret(req.Name)
+		if err != nil {
+			writeKeystoreJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": keystoreErrMessage(err)})
+			return
+		}
+		writeKeystoreJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name, "secret": secret})
 		return
 	}
 	if !containsOp(entry.Policy.Ops, OpDispatch) {
