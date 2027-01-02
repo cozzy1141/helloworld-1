@@ -8,7 +8,7 @@ S6 behavior ui/infra/deploy必填 Then写截图可指认物 PASS须snapshot/Play
 禁Error红字),diff_pct>=80,mutation>=90,property,true_row_keywords}
 (R13 门, infra/deploy 免 mutation/property);
 回执首行注明 test-writing 已读 + 本行 change_kind + 必需类清单。
-then_hash: cae123d4223f (scenarios/accept-bdd-scenario-20270102.scenarios.json)
+then_hash: cae123d4223fae887c9eb389b584cbb653a2d8cfe3f515751e493311a5838c25 (scenarios/accept-bdd-scenario-20270102.scenarios.json)
 true_row_keywords: accept_bdd_scenario
 bdd-trace: S1..S8, 未绑断言=UNKNOWN, 改Then回红, 禁改测。
 红卡=0。
@@ -20,3 +20,5 @@ scenarios: S1 happy逐条绑证据PASS / S2 boundary未绑UNKNOWN /
 S3 error then_hash不锚回红 / S4 wiring keeper ACCEPT真入口 /
 S5 regression旧验收不回归 / S6 behavior验收报告可指认 /
 S7 lifecycle场景注册移除恢复 / S8 presentation UNKNOWN中性呈现
+
+retrigger 2027-01-02 20:22 CST: blue run 53295883538 blocked P0-4 then_hash锚缺(仅12hex),补全64锚重触发,禁改测。
