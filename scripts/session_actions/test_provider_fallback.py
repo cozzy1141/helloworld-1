@@ -52,12 +52,16 @@ class TestChain(unittest.TestCase):
 
     def test_all_down_blocked_envelope(self):
         with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, "task.md"), "w") as f: f.write("hi")
+            book = ("phase: green\n写测必读 test-writing.md\n"
+                    "happy boundary error wiring regression\n"
+                    "then_hash: " + "a" * 64 + "\n任务\n")
+            with open(os.path.join(d, "task.md"), "w") as f: f.write(book)
             opener, _ = opener_factory([503, 429])
             env = {"SESSION_PI_API_KEY": "k1", "SESSION_PI_API_KEY_FALLBACK": "k2",
                    "SESSION_CPA_BASE_URL": "https://cpa.example/v1"}
             out = rs.run(task_id="pf-1", mode="pi", task_ref="task.md", workspace=d,
-                         out_dir=os.path.join(d, "out"), env=env, opener=opener)
+                         out_dir=os.path.join(d, "out"), env=env, opener=opener,
+                         phase="green")
             self.assertEqual(out["verdict"], "blocked")
             self.assertIn("provider_all_down", out["blocked_reason"])
             self.assertEqual(out["provider"]["primary"], "gptload")

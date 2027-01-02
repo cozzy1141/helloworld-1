@@ -390,6 +390,22 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
                                "finished_at": _now()})
     if mode != "pi":
         return _blocked(out_dir, base, "unknown mode: " + mode)
+    if not env.get("SESSION_PI_API_KEY") and \
+            not env.get("SESSION_PI_API_KEY_FALLBACK"):
+        provider = preflight_chain(provider_chain or DEFAULT_PROVIDER_CHAIN,
+                                   env, opener=opener)
+        return _blocked(out_dir, {**base, "provider": provider},
+                        "provider_all_down: missing secret "
+                        "SESSION_PI_API_KEY")
+    prompt = ""
+    if task_path and os.path.isfile(task_path):
+        with open(task_path, errors="replace") as f:
+            prompt = f.read(200_000)
+    if not prompt:
+        return _blocked(out_dir, base, "task_ref file missing or empty")
+    reason = validate_task_book(prompt, phase)
+    if reason:
+        return _blocked(out_dir, base, reason)
     provider = preflight_chain(provider_chain or DEFAULT_PROVIDER_CHAIN,
                                env, opener=opener)
     base = {**base, "provider": provider}
@@ -401,15 +417,6 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
         return _blocked(out_dir, base, reason)
     write_pi_provider_config(provider["effective"],
                              model or provider["effective_model"], env)
-    prompt = ""
-    if task_path and os.path.isfile(task_path):
-        with open(task_path, errors="replace") as f:
-            prompt = f.read(200_000)
-    if not prompt:
-        return _blocked(out_dir, base, "task_ref file missing or empty")
-    reason = validate_task_book(prompt, phase)
-    if reason:
-        return _blocked(out_dir, base, reason)
     prompt = phase_prompt(phase, prompt)
     os.makedirs(out_dir, exist_ok=True)
     cmd = ["pi", "-p", prompt, "--provider", provider["effective"],
