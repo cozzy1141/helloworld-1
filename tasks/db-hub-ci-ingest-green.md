@@ -53,3 +53,5 @@ scenarios全文:
 | S6 | behavior | dash Actions区块已部署 | 用户打开dash看一发run | 可指认run行verdict徽标+trace链接,Playwright文本断言命中 |
 | S7 | lifecycle | ci_probe/dispatcher注册态 | 停用ci_probe后恢复 | 四问齐:启动登记/keeper停用/中性空态历史保留/重登记增量补入库cursor续拉 |
 | S8 | presentation | 无新ci行预期态 | 打开dash Actions区块 | 中性空态禁Error红字,入库故障才红带原因 |
+
+<!-- retrigger 1: red harvested run 53279917399 artifact 18458367312 verdict red, 17 tests S1-S8 frozen, no phase violations; green impl only ci_ingest.py, test file as frozen -->
