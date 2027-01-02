@@ -123,12 +123,8 @@ func appendEvidenceTx(ctx context.Context, tx *sql.Tx, ev EvidenceEvent) (bool, 
 	return n > 0, nil
 }
 
-// checkpointWALBestEffort folds the WAL into the main DB file so immutable=1
-// readers (keeper probe) see just-committed rows. Failure is non-fatal: the
-// row is durable in the WAL and autocheckpoint will fold it later.
-func (s *Store) checkpointWALBestEffort(ctx context.Context) {
-	_, _ = s.db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
-}
+// checkpointWALBestEffort (dash_sources.go) folds the WAL after append so
+// immutable=1 readers (keeper probe) see just-committed rows.
 
 // AppendEvidenceEvent writes one evidence row (plus flag_audit when Flag is
 // set) in a single BEGIN IMMEDIATE transaction, then checkpoints the WAL.
