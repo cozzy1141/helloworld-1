@@ -10,8 +10,9 @@ import (
 
 // TestProviderStatusEnvelopeCanonicalPoolEntryWhenMatchedViaBackend 覆盖
 // “池被其它 provider 文件里的 backend 归属命中”的场景：聚合可以因真实观测
-// 为 ok，但必须同时输出规范的 provider_status.<pool> 明细条目，不能只有
-// provider_status.kaggle。缺失池仍按 no_data 输出（见 provider_status_envelope_test.go）。
+// 为 ok，但必须同时输出规范的 provider_status.<pool> 明细条目；历史
+// kaggle.json 本身不出 provider_status.kaggle 信封。缺失池仍按 no_data
+// 输出（见 provider_status_envelope_test.go）。
 func TestProviderStatusEnvelopeCanonicalPoolEntryWhenMatchedViaBackend(t *testing.T) {
 	c, _ := providerStatusEnvelopeFixture(t, false, true)
 	now := time.Now().Unix()
@@ -34,4 +35,5 @@ func TestProviderStatusEnvelopeCanonicalPoolEntryWhenMatchedViaBackend(t *testin
 	if colab.AgeS == nil {
 		t.Fatalf("命中条目应带真实新鲜度: %+v", colab)
 	}
+	requireNoEnvelope(t, snap.DataSources, "provider_status.kaggle")
 }
