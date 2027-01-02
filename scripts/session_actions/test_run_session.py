@@ -129,7 +129,7 @@ class TestSessionYmlConsistency(unittest.TestCase):
             y = f.read()
         self.assertIn("push:", y)
         self.assertIn("feature-agent-test", y)
-        self.assertIn("inputs.task_id || 'actions-lease-smoke'", y)
+        self.assertIn("group: session-${{ inputs.task_id || github.sha }}", y)
         self.assertIn("load.stickland.top/v1", y)
         self.assertIn('"apiKey":"SESSION_PI_API_KEY"', y)
 
