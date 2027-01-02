@@ -15,17 +15,18 @@ func TestDashActionsUISection(t *testing.T) {
 		"section":        `<section class="view" id="actions" hidden>`,
 		"标题":             `GitHub Actions`,
 		"账号卡片容器":         `id="actionsCards"`,
-		"添加表单账号名":        `id="actName"`,
-		"添加表单 owner":     `id="actOwner"`,
-		"添加表单 repo":      `id="actRepo"`,
-		"添加表单 agent 分支":  `id="actBranch"`,
-		"添加表单 cred ref":  `id="actTokenRef"`,
+		"单字段 token":       `id="actToken" type="password"`,
+		"高级选项折叠":         `id="actAdvanced"`,
+		"高级 repo 覆盖":     `id="actRepoOverride"`,
+		"高级分支覆盖":         `id="actBranchOverride"`,
 		"添加表单并发":         `id="actConcurrency"`,
+		"add-token op":   `op:'add-token'`,
+		"提交后清空":          `$('#actToken').value=''`,
 		"添加按钮":           `id="actAddBtn"`,
 		"刷新按钮":           `id="actionsReload"`,
 		"notice":         `id="actionsNotice"`,
-		"只收 ref 说明":      `只填 cred ref`,
-		"ref 占位":         `cred://git/cozzy1141`,
+		"只填 token 说明":    `只填 token`,
+		"自动派生说明":         `自动识别账号`,
 		"并发 0 不限":        `0 = 不限`,
 		"列表 API":         `api/actions/accounts`,
 		"派发测试 API":       `/dispatch-test`,
@@ -50,12 +51,15 @@ func TestDashActionsUISection(t *testing.T) {
 			t.Errorf("%s 缺失：Page 中找不到 %q", name, want)
 		}
 	}
-	// 表单绝不收明文 token：Actions 区块内不得有 password 型输入或 secret 字段名。
+	// 单字段表单：旧六字段不得残留；高级选项默认折叠（details 无 open）。
 	sec := pageSection(t, `id="actions"`, `id="creds"`)
-	for _, bad := range []string{`type="password"`, `actSecret`, `id="actToken"`} {
+	for _, bad := range []string{`id="actName"`, `id="actOwner"`, `id="actTokenRef"`, `<details id="actAdvanced" open`} {
 		if strings.Contains(sec, bad) {
-			t.Errorf("Actions 表单不应收明文，section 内出现 %q", bad)
+			t.Errorf("旧表单残留 %q", bad)
 		}
+	}
+	if !strings.Contains(sec, "尚无 Actions 账号") || strings.Contains(sec, ">Error<") {
+		t.Errorf("S8 空态须中性文案不显 Error")
 	}
 }
 
