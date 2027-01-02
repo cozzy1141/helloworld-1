@@ -197,7 +197,7 @@ def preflight_one(entry, env, opener=None, timeout=20):
     if not key:
         return "missing_secret"
     body = json.dumps({
-        "model": entry["model"], "max_tokens": 8,
+        "model": entry["model"], "max_tokens": 256,
         "messages": [{"role": "user", "content": "ping"}],
         "tools": [{"type": "function", "function": {
             "name": "ping", "description": "ping",
@@ -223,7 +223,7 @@ def preflight_one(entry, env, opener=None, timeout=20):
         msg = (data.get("choices") or [{}])[0].get("message") or {}
     except Exception:
         return "empty_response"
-    if msg.get("content") or msg.get("tool_calls"):
+    if msg.get("content") or msg.get("tool_calls") or msg.get("reasoning_content"):
         return "ok"
     return "empty_response"
 
