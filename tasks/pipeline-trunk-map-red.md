@@ -54,3 +54,5 @@ scenarios全文:
 | S6 | behavior | dash查trunk状态 | 打开概览 | 截图可指认双trunk各自head/digest,文本断言命中 |
 | S7 | lifecycle | trunk注册/移除/恢复 | 移除一映射后观察再恢复 | 四问齐:谁注册/谁移除/移除后该project停派无残留假活/恢复后继续路由 |
 | S8 | presentation | 无映射数据预期空态 | 打开呈现面 | 中性文案禁Error红字,真缺映射才红 |
+
+重触发注: 队列已排空 (2027-01-02 17:50 CST 核 queued=0 pending=0), 重跑红段。
