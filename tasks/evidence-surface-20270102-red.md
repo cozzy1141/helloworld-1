@@ -60,3 +60,5 @@ scenarios全文 (runner P0-4 任务书门要求随包):
 | S8 | presentation | UNKNOWN呈现 | 阅读successor | 中性补DB证据面不报FAIL |
 
 <!-- retrigger: session run 53274311002 cancelled by concurrency -->
+
+<!-- retrigger 2 -->
