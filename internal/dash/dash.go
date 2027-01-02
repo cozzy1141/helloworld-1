@@ -416,6 +416,9 @@ type Config struct {
 	LaneQueuePath string
 	// BridgeDBPath is the optional phase-1 (direct SQLite) compatibility path.
 	BridgeDBPath string
+	// DeployStateFile 是 deploy-agent state.json 路径（概览部署徽标）；
+	// 空则读 BRIDGE_DEPLOY_STATE_FILE，再空用 deploy-agent 默认路径。
+	DeployStateFile string
 	// DashDBReadEnable is the approved dash DB-read cutover flag (CLI flag
 	// default false; env BRIDGE_DASH_DB_READ_ENABLE; rollback wins via
 	// BRIDGE_DASH_DB_READ_DISABLED). Applied additionally requires the
@@ -911,6 +914,7 @@ func (c *Collector) Snapshot() Snapshot {
 		Supply:                    supplySnap,
 		SupplyErr:                 supplyErr,
 	})
+	out.Overview.DeployBadge = deployBadgeForConfig(c.cfg.DeployStateFile)
 	// Shadow DB read compare: computed from the same overview snapshot. It is
 	// observe-only unless the explicit cutover switch and the continuous
 	// ledger-evidence gate pass, and only then does a persisted marker allow

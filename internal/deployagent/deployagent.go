@@ -74,6 +74,7 @@ type ClaimTicket struct {
 	Components            []string                 `json:"components"`
 	UnsupportedComponents []string                 `json:"unsupported_components,omitempty"`
 	DashEnvFile           string                   `json:"dash_env_file,omitempty"`
+	AccountNodeEnvFile    string                   `json:"account_node_env_file,omitempty"`
 	CanaryChecks          []string                 `json:"canary_checks,omitempty"`
 	Rollback              string                   `json:"rollback,omitempty"`
 	ComponentSpecs        map[string]ComponentSpec `json:"component_specs,omitempty"`
@@ -129,7 +130,7 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) (string,
 	out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 	if err != nil {
 		return string(out), fmt.Errorf("%s %s: %w: %s",
-			name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+			name, redactArgs(args), err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
 }
@@ -520,9 +521,24 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 			stageEvent("trunk_mismatch", "fail", EventTrunkMismatch)})
 	}
 	if err := ValidateDigest(t.Digest); err != nil {
-		rc.Status, rc.Reason = "rejected", err.Error()
-		return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
-			stageEvent("rejected", "fail", EventRejected)})
+		// image:tag ticket without a digest: pull the tag, resolve
+		// RepoDigests, then deploy digest-pinned like a digest
+		// ticket. Untagged image + bad digest stays rejected with
+		// zero docker side effects.
+		if _, _, tagged := imageTag(t.Image); !tagged {
+			rc.Status, rc.Reason = "rejected", err.Error()
+			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+				stageEvent("rejected", "fail", EventRejected)})
+		}
+		resolved, rerr := a.resolveTagDigest(ctx, t)
+		if rerr != nil {
+			rc.Status, rc.Reason = "rejected", rerr.Error()
+			return a.finishWithEvents(rc, t, []pipelinedeploy.StageEvent{
+				stageEvent("rejected", "fail", EventRejected)})
+		}
+		t.Digest = resolved
+		t.Image = imageRepo(t.Image)
+		rc.Digest, rc.Image = t.Digest, t.Image
 	}
 	supported, unsupported := a.partition(t)
 	rc.Components = supported
@@ -641,14 +657,25 @@ func (a *Agent) recordDeployed(st *State, done []deployedComp, t ClaimTicket) {
 // container has been renamed, so the caller can roll back.
 func (a *Agent) deployOne(ctx context.Context, t ClaimTicket, comp string,
 	spec ComponentSpec) (*deployedComp, error) {
-	ref := spec.Image + "@" + t.Digest
+	ref := imageRepo(spec.Image) + "@" + t.Digest
 	if _, err := a.Runner.Run(ctx, "docker", "pull", ref); err != nil {
 		return nil, fmt.Errorf("pull %s: %w", ref, err)
 	}
 	dc := &deployedComp{comp: comp, spec: spec}
 	name := spec.Container
 	bak := name + "-bak"
-	if a.containerExists(ctx, name) {
+	exists := a.containerExists(ctx, name)
+	var copied *copiedRun
+	if exists && len(spec.RunArgs) == 0 {
+		// No run_args override: copy the live container's full
+		// run parameters before it is renamed to bak.
+		var skipEnv map[string]bool
+		if isDashComponent(comp, spec) {
+			skipEnv = envFileKeys(dashEnvFiles(t))
+		}
+		copied = a.inspectCopy(ctx, name, skipEnv)
+	}
+	if exists {
 		if a.containerExists(ctx, bak) {
 			_, _ = a.Runner.Run(ctx, "docker", "stop", bak)
 			if _, err := a.Runner.Run(ctx, "docker", "rm", bak); err != nil {
@@ -661,25 +688,44 @@ func (a *Agent) deployOne(ctx context.Context, t ClaimTicket, comp string,
 		}
 		dc.had = true
 	}
-	args := dockerRunArgs(t, comp, spec, ref)
+	args := dockerRunArgs(t, comp, spec, ref, copied)
 	if _, err := a.Runner.Run(ctx, "docker", args...); err != nil {
 		return dc, fmt.Errorf("run %s: %w", name, err)
 	}
 	return dc, nil
 }
 
-// dockerRunArgs builds the digest-pinned run argv; dash always carries
-// --env-file so the password gate survives container rebuilds.
-func dockerRunArgs(t ClaimTicket, comp string, spec ComponentSpec, ref string) []string {
-	args := []string{"run", "-d", "--name", spec.Container,
-		"--restart", "unless-stopped"}
-	if (comp == "dash" || strings.Contains(spec.Container, "dash")) &&
-		t.DashEnvFile != "" {
-		args = append(args, "--env-file", t.DashEnvFile)
+// dockerRunArgs builds the digest-pinned run argv. Dash always
+// carries both env files (dash.env password gate + account-node.env
+// login state) so rebuilds never lose them. copied (inspect-copy of
+// the live container) supplies full params when no run_args override
+// was given; an explicit spec.Command wins over the copied command.
+func dockerRunArgs(t ClaimTicket, comp string, spec ComponentSpec,
+	ref string, copied *copiedRun) []string {
+	restart := "unless-stopped"
+	if copied != nil && copied.Restart != "" {
+		restart = copied.Restart
 	}
-	args = append(args, spec.RunArgs...)
+	args := []string{"run", "-d", "--name", spec.Container,
+		"--restart", restart}
+	if isDashComponent(comp, spec) {
+		for _, f := range dashEnvFiles(t) {
+			args = append(args, "--env-file", f)
+		}
+	}
+	if copied != nil {
+		args = append(args, copied.Args...)
+	} else {
+		args = append(args, spec.RunArgs...)
+	}
 	args = append(args, ref)
-	return append(args, spec.Command...)
+	if spec.Command != nil {
+		return append(args, spec.Command...)
+	}
+	if copied != nil {
+		return append(args, copied.Command...)
+	}
+	return args
 }
 
 func (a *Agent) containerExists(ctx context.Context, name string) bool {
