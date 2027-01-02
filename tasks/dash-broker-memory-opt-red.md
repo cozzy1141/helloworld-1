@@ -32,3 +32,5 @@ red_cards: 0
 | S6 | behavior | 部署后用户打开dash概览并触发一轮派发 | 用户真实操作dash概览/派发 | 截图可指认:概览正常渲染无卡顿空白,派发延迟无回归;PASS须snapshot断言或Playwright文本断言命中概览渲染物,截图单独不算 |
 | S7 | lifecycle | caps生命周期:注册/过期/吊销/prune后呈现/恢复 | 注册cap->到期或吊销->prune->观察呈现->重新注册恢复 | 四问齐:谁注册(broker cap签发路径)/谁移除(过期吊销prune+OpenStore过滤)/移除后呈现(失效cap不可用且审计面保留,dash/metrics无残留假活)/恢复路径(重新签发即恢复可用),逐项探针证据 |
 | S8 | presentation | /metrics内存面与预期无数据态(如尚无prune发生/空caps) | 打开dash概览并请求/metrics | metrics内存数为真实数不假0;预期无数据中性呈现禁Error红字,真故障才红 |
+
+rerun: 2027-01-02T19:52 provider_all_down retry
