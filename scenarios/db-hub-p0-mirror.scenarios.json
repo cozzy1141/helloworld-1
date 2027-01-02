@@ -71,5 +71,31 @@
       "metrics缺失UNKNOWN不填0"
     ],
     "open_questions": []
+  },
+  "trace": {
+    "S1": [
+      "TestReconcileZeroDiffPass"
+    ],
+    "S2": [
+      "TestBoundaries"
+    ],
+    "S3": [
+      "TestReconcileDiffGoesToConflictQueue"
+    ],
+    "S4": [
+      "TestRunCLI"
+    ],
+    "S5": [
+      "TestReconcilePropertyTable"
+    ],
+    "S6": [
+      "TestReconcileZeroDiffPass"
+    ],
+    "S7": [
+      "TestRegistryLifecycle"
+    ],
+    "S8": [
+      "TestPresentation"
+    ]
   }
 }
