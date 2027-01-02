@@ -78,3 +78,42 @@ func TestGapDeleteVaultFailureRetainsRow(t *testing.T) {
 		t.Fatalf("registry row must be retained on vault failure, got %v", accts)
 	}
 }
+
+func TestGapCanaryFailureResponseCarriesAccounts(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := gapAdminStore(t, dir)
+	muse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"user":{"email":"cf@example.com"},"quota_percent":42}`))
+	}))
+	defer muse.Close()
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/canary" {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"needs_auth"}`))
+			return
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer daemon.Close()
+	vault := newGapVaultPut()
+	c := New(loadRouter(t, ""), Config{AdminStore: st,
+		LoginFlowAccountsPath: filepath.Join(dir, "loginflow-accounts.json"),
+		LoginFlowDaemonURL:    daemon.URL, LoginFlowMuseOrigin: muse.URL,
+		LoginFlowVaultPut:    vault.put,
+		LoginFlowVaultDelete: func(ctx context.Context, name string) error { return nil },
+	})
+	h := c.Handler("")
+	body := `{"provider":"muse","channel":"paste","paste":"[{\"name\":\"sess\",\"value\":\"FAKE_CF\",\"domain\":\".muse.ai\"},{\"name\":\"m\",\"value\":\"FAKE_META_CF\",\"domain\":\".meta.com\"}]"}`
+	w := doReq(h, "POST", "/api/loginflow/accounts", "admin", "apw", body)
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("canary failure status=%d body=%s want 502", w.Code, w.Body.String())
+	}
+	resp := w.Body.String()
+	if !strings.Contains(resp, `"accounts"`) || !strings.Contains(resp, `"auth_state":"needs_auth"`) {
+		t.Fatalf("canary failure response must carry accounts with needs_auth row: %s", resp)
+	}
+	if strings.Contains(resp, "FAKE_CF") || strings.Contains(resp, "FAKE_META_CF") {
+		t.Fatalf("canary failure response leaked cookie: %s", resp)
+	}
+}
