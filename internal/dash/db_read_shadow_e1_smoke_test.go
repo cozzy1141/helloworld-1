@@ -13,7 +13,8 @@ import (
 
 // E1 smoke: fixture files -> dashcollect.CollectOnce -> bridge.db ->
 // shadow判定. Legacy truth: colab total=2 (1 config + 1 provider dynamic),
-// online=2; kaggle total=1 online=0 (provider offline); local total=1
+// online=2; 历史 kaggle 卡/文件兼容读不崩，但 shadow 只剩 colab/local
+// 两池（无 kaggle 池）；local total=1
 // online=1 (legacy router.healthy synthesizes OK for local backends with
 // no probe; the collector mirrors that as health_source=local_synthetic,
 // so local converges to match instead of staying UNKNOWN forever).
@@ -99,9 +100,12 @@ func TestE1CollectToDBShadowSmoke(t *testing.T) {
 	if m := colab.Metrics["live_sessions"]; m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 1 {
 		t.Fatalf("colab live_sessions=%+v want match db=1", m)
 	}
-	// kaggle: provider offline fact in DB -> online match 0 (was虚高 1).
-	if m := byPool[OverviewPoolKaggle].Metrics["components_online"]; m.Status != DBReadShadowStatusMatch || m.DB == nil || *m.DB != 0 {
-		t.Fatalf("kaggle online=%+v want match db=0", m)
+	// kaggle 已移除：历史 legacy 池/卡/DB 行不产生 shadow 池。
+	if len(rep.Pools) != 2 {
+		t.Fatalf("shadow pools=%d want 2 (colab/local): %+v", len(rep.Pools), rep.Pools)
+	}
+	if _, ok := byPool[OverviewPoolKaggle]; ok {
+		t.Fatalf("kaggle shadow pool must be absent: %+v", rep.Pools)
 	}
 	// local: no provider health source, but legacy counts local online
 	// unconditionally (router.healthy local short-circuit); collector
