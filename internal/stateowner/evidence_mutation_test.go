@@ -106,3 +106,37 @@ func TestOwnerClientOversizeRejectedBeforeDial(t *testing.T) {
 		t.Fatalf("oversize canary err=%v want ErrInvalid before dial", err)
 	}
 }
+
+func TestOwnerEvidenceStoreErrorAndClientLimits(t *testing.T) {
+	st, err := bridgedb.Open(context.Background(), bridgedb.Options{
+		Path: filepath.Join(t.TempDir(), "bridge.db"), NoRegister: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &ownerHandler{store: st, writer: make(chan struct{}, 1)}
+	_ = st.Close()
+	req := httptest.NewRequest(http.MethodGet, "/v1/evidence-event?limit=1", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("closed store GET=%d want 503", rec.Code)
+	}
+	dir := testOwnerSocketDir(t)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := startOwner(t, filepath.Join(dir, "owner.sock"), filepath.Join(dir, "state.db"))
+	if _, err := c.ListEvidenceEvents(context.Background(), 200); err != nil {
+		t.Fatalf("client limit 200: %v", err)
+	}
+	ev := bridgedb.EvidenceEvent{RowID: "dup", Keyword: "evidence_event_written:x",
+		Value: "v", Component: "dash", Revision: "rev"}
+	ins, err := c.RecordEvidenceEvent(context.Background(), ev)
+	if err != nil || !ins {
+		t.Fatalf("first=%v,%v", ins, err)
+	}
+	ins, err = c.RecordEvidenceEvent(context.Background(), ev)
+	if err != nil || ins {
+		t.Fatalf("dup=%v,%v want false,nil", ins, err)
+	}
+}

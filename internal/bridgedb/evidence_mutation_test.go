@@ -107,3 +107,61 @@ func TestEvidenceRetentionExactCutoffAndStartupDefaults(t *testing.T) {
 		t.Fatal("blank component must be rejected")
 	}
 }
+
+func TestEvidenceListOrderAndFlagRetentionEdge(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openEvidenceStore(t)
+	now := time.Now().UnixMilli()
+	for _, row := range []string{"b-row", "a-row", "c-row"} {
+		ev := EvidenceEvent{RowID: row, Keyword: EvidenceKeywordWritten + ":order",
+			Value: "v", Component: "dash", Revision: "rev-order", TS: now,
+			Flag: &FlagAudit{FlagName: "F_" + row, OldValue: "off", NewValue: "on"}}
+		if row == "c-row" {
+			ev.TS = now - 1000
+		}
+		if _, err := st.AppendEvidenceEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := st.ListEvidenceEvents(ctx, 3)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("list=%v,%v", items, err)
+	}
+	if items[0].RowID != "b-row" || items[1].RowID != "a-row" || items[2].RowID != "c-row" {
+		t.Fatalf("order ts desc,row_id desc: %+v", items)
+	}
+	// Duplicate replay must not overwrite value or duplicate flag_audit.
+	dup := EvidenceEvent{RowID: "b-row", Keyword: EvidenceKeywordWritten + ":order",
+		Value: "changed", Component: "dash", Revision: "rev-order", TS: now + 5000,
+		Flag: &FlagAudit{FlagName: "F_b-row", OldValue: "x", NewValue: "y"}}
+	inserted, err := st.AppendEvidenceEvent(ctx, dup)
+	if err != nil || inserted {
+		t.Fatalf("dup=%v,%v", inserted, err)
+	}
+	var val, newVal string
+	var n int
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT value FROM evidence_events WHERE row_id='b-row'`).Scan(&val); err != nil || val != "v" {
+		t.Fatalf("dup overwrote value=%q err=%v", val, err)
+	}
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT COUNT(*),MAX(new_value) FROM flag_audit WHERE row_id='b-row'`).Scan(&n, &newVal); err != nil || n != 1 || newVal != "on" {
+		t.Fatalf("flag dup n=%d new=%q err=%v", n, newVal, err)
+	}
+	// Startup with multiple flags: one flag_audit per flag, replay dedupes.
+	flags := map[string]string{"BRIDGE_DB_ENABLE": "all", "BRIDGE_DB_WRITE": "off"}
+	if err := st.RecordStartupEvidence(ctx, "comp2", "rev-2", flags); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordStartupEvidence(ctx, "comp2", "rev-2", flags); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM flag_audit WHERE component='comp2' AND revision='rev-2'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("startup flag rows=%d err=%v want 2", n, err)
+	}
+	if err := st.SQL().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM evidence_events WHERE component='comp2' AND revision='rev-2'`).Scan(&n); err != nil || n != 3 {
+		t.Fatalf("startup evidence rows=%d err=%v want 3", n, err)
+	}
+}

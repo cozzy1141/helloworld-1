@@ -190,3 +190,40 @@ func TestDashEvidenceHandleBranches(t *testing.T) {
 		t.Fatalf("audit evidence=%+v", last)
 	}
 }
+
+func TestDashEvidenceNilAndExactBoundaries(t *testing.T) {
+	var nilCollector *Collector
+	nilCollector.recordEvidence("row", "suffix", "v", nil) // must not panic
+	var got []bridgedb.EvidenceEvent
+	c := New(loadRouter(t, ""), Config{Version: "   ",
+		EvidenceRecorder: func(_ context.Context, ev bridgedb.EvidenceEvent) (bool, error) {
+			got = append(got, ev)
+			return true, nil
+		}})
+	base := len(got)
+	c.recordEvidence("exact", "suffix", strings.Repeat("a", 512), nil)
+	c.recordEvidence("over", "suffix", strings.Repeat("b", 513), nil)
+	if len(got) != base+2 || len(got[base].Value) != 512 || len(got[base+1].Value) != 512 {
+		t.Fatalf("boundary values=%+v", got[base:])
+	}
+	if got[base].Revision != "dash" {
+		t.Fatalf("whitespace version revision=%q want dash", got[base].Revision)
+	}
+	// Empty lister result encodes evidence as [], never null.
+	c2 := New(loadRouter(t, ""), Config{EvidenceLister: func(context.Context, int) ([]bridgedb.EvidenceEvent, error) {
+		return nil, nil
+	}})
+	rec := httptest.NewRecorder()
+	c2.handleEvidenceEvents(rec, httptest.NewRequest(http.MethodGet, "/api/evidence-events", nil))
+	if !strings.Contains(rec.Body.String(), `"evidence":[]`) {
+		t.Fatalf("empty evidence encoding=%s", rec.Body)
+	}
+	// Socket-only collector: startup self-report stays off (passive).
+	dir := t.TempDir()
+	c3 := New(loadRouter(t, ""), Config{BridgeDBSocket: filepath.Join(dir, "state.sock"),
+		BridgeDBPath: filepath.Join(dir, "bridge.db"), DashPassword: "pw"})
+	_ = c3
+	if _, err := os.Stat(filepath.Join(dir, "bridge.db")); !os.IsNotExist(err) {
+		t.Fatalf("socket-only startup wrote DB: %v", err)
+	}
+}
