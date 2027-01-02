@@ -63,7 +63,7 @@ func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server 
 		Audit:     audit,
 		Git:       NewGitRelay(store, audit, entries),
 		AI:        NewAIRelay(store, audit, entries),
-		API:       NewAIRelay(store, audit, entries),
+		API:       NewAPIRelay(store, audit, entries),
 		entries:   entries,
 	}
 	s.DeleteMerged = newDeleteMerged(audit, entries, s.Git)
