@@ -56,3 +56,5 @@ scenarios全文 (runner P0-4 任务书门要求随包):
 | S6 | behavior | owner看evidence字段 | 阅读evidence | 可指认hits_sym候选+snapshot_source=db |
 | S7 | lifecycle | evidence_spec随行登记 | 入口门判定 | 特异性机器判,lifecycle行带spec |
 | S8 | presentation | UNKNOWN呈现 | 阅读successor | 中性补DB证据面不报FAIL |
+
+<!-- retrigger 1 -->
