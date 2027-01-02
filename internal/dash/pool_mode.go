@@ -163,9 +163,9 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 			mode = SourceModeDisabled
 		}
 		if (e.Source == "queue" || e.Source == "lane_queue") && !e.Observed &&
-			e.Status == DataSourceStatusNoData && mode == SourceModeActive &&
-			modes[e.Source] == "" {
-			// heavy-queue/lane 队列未部署或未观测：预期空态灰字停用，
+			(e.Status == DataSourceStatusNoData || e.Status == string(SourceModeDisabled)) &&
+			mode == SourceModeActive && modes[e.Source] == "" {
+			// heavy-queue/lane 队列未部署或未观测：预期空态灰字停用（幂等：已标 disabled 再规范化不写回 active），
 			// 不计 No Data/Error 源（S8）；真 error 上面已排除。
 			mode = SourceModeDisabled
 		}
