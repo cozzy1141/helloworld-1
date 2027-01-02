@@ -48,3 +48,13 @@ from bdd_machine import compute_then_hash, bdd_gate, migrate_exempt, pkg_pointer
 禁创建/修改任何实现文件。写完运行
 python3 -m unittest discover -s scripts/session_actions/bdd_machine
 预期失败 (bdd_machine.py 不存在), 在回复中列冻结清单+失败名单。不要改其他文件。
+
+scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路径):
+| S1 | happy | 行带scenario_ref+then_hash对锚+追溯8/8+count8+author!=owner | bdd_gate判定+派发 | 门过,包带指针不带全文 |
+| S2 | boundary | 存量行exempt至2027-01-05;过期2027-01-06 | bdd_gate判定 | 豁免期不卡在飞,过期拦派R13 |
+| S3 | error | Then无绑定/count=0/author=owner/锚不对 | bdd_gate判定 | R13/R11拦 |
+| S4 | wiring | keeper tick/harvest/validator | 真入口 | tick三数进一行,harvest同步bdd,validator R13 |
+| S5 | regression | 红卡门/缺类R13/基线4红 | 全套回归 | 口径保留,基线不变 |
+| S6 | behavior | owner看keeper一行 | 阅读一行 | 可指认BDD门三数 |
+| S7 | lifecycle | lifecycle自动建行 | tick扫描 | 带指针+author!=owner |
+| S8 | presentation | 派发包呈现 | 阅读包文 | 无scenarios全文散文 |
