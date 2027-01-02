@@ -1,0 +1,20 @@
+{
+ "row_id": "bdd-gate-true-blocked",
+ "author": "main-20270102",
+ "change_kind": "infra",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "g",
+   "when": "w",
+   "then": "done",
+   "red_cards": 0
+  }
+ ],
+ "trace": {
+  "S1": [
+   "test_done_full_coverage_envelope_fields"
+  ]
+ }
+}
