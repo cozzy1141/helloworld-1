@@ -216,13 +216,13 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 	}
 
 	// 2. provider-status discovery 聚合源。
-	// 期望池固定为 colab/kaggle（与概览 providerSourceChecked 同口径）：
+	// 期望池固定为 colab（kaggle 已移除）（与概览 providerSourceChecked 同口径）：
 	// 任一期望池缺失时聚合信封必须降级为 no_data，并为缺失池输出显式
 	// provider_status.<pool> 条目；池过期时聚合与条目显式 stale；不能因为
 	// 另一个池新鲜就报 ok。年龄取最旧期望池，未知时间戳不伪造 now。
 	{
 		requiredPools := []string{}
-		for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+		for _, pool := range []string{OverviewPoolColab} {
 			if c.cfg.PoolModes == nil || c.cfg.PoolModes.active(pool) {
 				requiredPools = append(requiredPools, pool)
 			}
@@ -300,7 +300,7 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 		}
 		aggEnv := newDataSourceEnvelope(
 			"provider_status", "provider 状态发现",
-			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab/kaggle 齐全且新鲜才算 ok，任一缺失=No Data、过期=Stale，不按 0",
+			"provider-status/<provider>.json 冻结契约：backends 是当前态、events 是历史流；期望池 colab 齐全且新鲜才算 ok，任一缺失=No Data、过期=Stale，不按 0",
 			true, observed, updated, now, nil, detail,
 		)
 		switch {
@@ -317,7 +317,10 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 				updated = fileUpdatedAt(st.Path)
 			}
 			key := strings.ToLower(st.Provider)
-			if key == OverviewPoolColab || key == OverviewPoolKaggle {
+			if key == OverviewPoolKaggle {
+				continue // 已移除 provider 不出信封
+			}
+			if key == OverviewPoolColab {
 				canonicalEmitted[key] = true
 			}
 			env := newDataSourceEnvelope(
@@ -337,8 +340,7 @@ func (c *Collector) buildDataSources(out *Snapshot, schedState *SchedState, rela
 			appendEnv(env)
 		}
 		// 期望池固定输出规范条目：即使池是通过其它 provider 文件的 backend
-		// 归属命中（聚合 ok），也不能只有 provider_status.kaggle 而没有
-		// provider_status.colab。缺失池维持 no_data。
+		// 归属命中（聚合 ok），也不能没有 provider_status.colab。缺失池维持 no_data。
 		for _, pool := range requiredPools {
 			if canonicalEmitted[pool] {
 				continue
