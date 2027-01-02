@@ -143,3 +143,14 @@ func TestProviderFallbackCorruptAndNoDataExact(t *testing.T) {
 		t.Fatalf("missing exact no_data %+v err=%v", got, err)
 	}
 }
+
+func TestProviderFallbackLatestClosedStore(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bridge.db")
+	st, err := Open(ctx, Options{Path: path, Role: "test", NoRegister: true})
+	if err != nil { t.Fatal(err) }
+	_ = st.Close()
+	if _, found, err := st.LatestProviderFallback(ctx); err == nil || found {
+		t.Fatalf("closed store want error found=%v err=%v", found, err)
+	}
+}
