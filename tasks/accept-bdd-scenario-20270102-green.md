@@ -50,3 +50,5 @@ scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路�
 | S6 | behavior | 验收者读ACCEPT块 | 核S6场景 | 页面可指认物snapshot/Playwright文本断言截图单独不算 |
 | S7 | lifecycle | 涉源蓝行 | 核S7场景 | lifecycle四问谁注册/谁移除/移除后呈现/恢复路径齐 |
 | S8 | presentation | 预期无数据 | 核S8场景 | 中性空态禁Error红字真故障才红 |
+
+<!-- retrigger: 2027-01-02T20:06+08:00 provider recovered (preflight fix run 53294122071 success), green rerun attempt2 -->
