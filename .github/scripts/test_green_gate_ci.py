@@ -140,6 +140,50 @@ class PropertyStatus(unittest.TestCase):
     def test_wiring_single_point(self):
         src = Path(__file__).with_name("green_gate_ci.py").read_text()
         self.assertIn("property_status(prop", src)
+class DiffCoverage(unittest.TestCase):
+    # R13 diff_pct instrument: changed executable Go lines covered / total,
+    # from git diff + go cover profile. Empty diff / missing profile = UNKNOWN.
+    DIFF = ("diff --git a/internal/foo/foo.go b/internal/foo/foo.go\n"
+            "--- a/internal/foo/foo.go\n"
+            "+++ b/internal/foo/foo.go\n"
+            "@@ -1,0 +2,4 @@\n"
+            "+a := 1\n+b := 2\n+c := 3\n+// comment line5 not executable\n"
+            "diff --git a/internal/foo/foo_test.go b/internal/foo/foo_test.go\n"
+            "--- a/internal/foo/foo_test.go\n"
+            "+++ b/internal/foo/foo_test.go\n"
+            "@@ -0,0 +1,1 @@\n"
+            "+func TestX(t *testing.T) {}\n")
+    PROFILE = ("mode: atomic\n"
+               "github.com/stickland1101/bridge/internal/foo/foo.go:2.1,2.20 1 3\n"
+               "github.com/stickland1101/bridge/internal/foo/foo.go:3.1,3.20 1 0\n"
+               "github.com/stickland1101/bridge/internal/foo/foo.go:4.1,4.20 1 1\n")
+    def test_known_percentage(self):
+        r = gg.diff_coverage(self.DIFF, self.PROFILE)
+        self.assertEqual(r["status"], "measured")
+        self.assertEqual(r["covered"], 2)
+        self.assertEqual(r["total"], 3)
+        self.assertAlmostEqual(r["diff_pct"], 66.67, places=2)
+    def test_empty_diff_unknown_not_zero(self):
+        r = gg.diff_coverage("", self.PROFILE)
+        self.assertEqual(r["status"], "UNKNOWN")
+        self.assertIsNone(r["diff_pct"])
+    def test_missing_profile_unknown_not_zero(self):
+        for prof in (None, "", "mode: atomic\n"):
+            r = gg.diff_coverage(self.DIFF, prof)
+            self.assertEqual(r["status"], "UNKNOWN", prof)
+            self.assertIsNone(r["diff_pct"], prof)
+    def test_test_only_diff_unknown(self):
+        diff = ("diff --git a/internal/foo/foo_test.go b/internal/foo/foo_test.go\n"
+                "+++ b/internal/foo/foo_test.go\n@@ -0,0 +1,1 @@\n+func TestX(t *testing.T) {}\n")
+        r = gg.diff_coverage(diff, self.PROFILE)
+        self.assertEqual(r["status"], "UNKNOWN")
+        self.assertIsNone(r["diff_pct"])
+    def test_wiring_into_ci_envelope(self):
+        src = Path(__file__).with_name("green_gate_ci.py").read_text()
+        self.assertIn("diff_cover_gate(base", src)
+        self.assertIn('"diff_pct"', src)
+        self.assertIn("-coverprofile=/tmp/diff-cover.out", src)
+        self.assertIn("-coverpkg=./...", src)
 if __name__ == "__main__":
     unittest.main()
 
