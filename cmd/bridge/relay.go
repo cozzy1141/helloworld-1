@@ -263,6 +263,11 @@ func policyBackendsFor(dir string, relayPort int, tokenFile string) []relay.Back
 	}
 	out := make([]relay.BackendSpec, 0, len(pols))
 	for _, p := range pols {
+		// kaggle-removal batch3: 已移除源历史策略不进 relay 后端表。
+		if relay.IsRemovedBackendName(p.Name) || relay.IsRemovedBackendName(p.Kind) ||
+			relay.IsRemovedBackendName(p.Provider) {
+			continue
+		}
 		if p.Listen.Backend <= 0 {
 			continue
 		}

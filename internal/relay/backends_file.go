@@ -240,9 +240,11 @@ func (s *BackendsFileSource) copyLocked() []BackendSpec {
 // 文件里其余字段（token/token_file/priority/agents…）relay 不关心，
 // 全部容忍未知字段——apply 写出的文件字段会随版本增长。
 type backendsFileEntry struct {
-	Name  string `json:"name"`
-	URL   string `json:"url"`
-	Local bool   `json:"local"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Local    bool   `json:"local"`
+	Kind     string `json:"kind,omitempty"`
+	Provider string `json:"provider,omitempty"`
 }
 
 type backendsFileDoc struct {
@@ -270,6 +272,12 @@ func parseBackendsFile(raw []byte) ([]BackendSpec, error) {
 		if e.Local || rawURL == "" {
 			continue
 		}
+		// kaggle-removal batch3: 已移除源残留条目直接摘掉（不监听、
+		// 不注册、整份文件不判坏），运营清配置后自然消失。
+		if IsRemovedBackendName(name) || IsRemovedBackendName(e.Kind) ||
+			IsRemovedBackendName(e.Provider) {
+			continue
+		}
 		if name == "" {
 			return nil, fmt.Errorf("backends[%d] 远端条目缺 name（url=%q）", i, rawURL)
 		}
@@ -294,4 +302,14 @@ func parseBackendsFile(raw []byte) ([]BackendSpec, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// removedBackendPrefix 是已彻底移除的旧供给源名前缀（迁移兼容读唯一
+// 字面量处，与 dash removedProviderKey 同口径）：历史 backends.json /
+// 策略残留读到时容忍忽略，永不复活 relay 后端。
+const removedBackendPrefix = "kaggle"
+
+// IsRemovedBackendName 供 cmd 策略面同口径过滤。
+func IsRemovedBackendName(name string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(name)), removedBackendPrefix)
 }
