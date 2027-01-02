@@ -55,8 +55,20 @@ type Account struct {
 	LastRunURL  *string    `json:"last_run_url"`
 	LastVerdict *string    `json:"last_verdict"`
 	LastFailAt  *time.Time `json:"last_fail_at,omitempty"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	// Executor memory surface from the last recovered envelope; pointers
+	// stay nil (UNKNOWN on the dash) until a real sample lands.
+	LastRunnerMemTotalMB   *int64 `json:"last_runner_mem_total_mb,omitempty"`
+	LastRunnerMemAvailMB   *int64 `json:"last_runner_mem_avail_mb,omitempty"`
+	LastRunnerCPUCores     *int   `json:"last_runner_cpu_cores,omitempty"`
+	LastSessionRSSPeakMB   *int64 `json:"last_session_rss_peak_mb,omitempty"`
+	RunnerSamples          int    `json:"runner_samples,omitempty"`
+	LastParallelLimit      *int   `json:"last_parallel_limit,omitempty"`
+	LastParallelLimitState string `json:"last_parallel_limit_state,omitempty"` // ok|UNKNOWN
+	LastRelayAction        string `json:"last_relay_action,omitempty"`
+	LastRelayReason        string `json:"last_relay_reason,omitempty"`
+	LastRelayAttempt       int    `json:"last_relay_attempt,omitempty"`
+	CreatedAt              time.Time `json:"created_at"`
+	UpdatedAt              time.Time `json:"updated_at"`
 }
 
 func (a Account) RepoFull() string { return a.Owner + "/" + a.Repo }
@@ -325,6 +337,11 @@ type Result struct {
 	Verdict    string `json:"verdict"` // done/blocked/unverified/failed
 	Attempts   int    `json:"attempts"`
 	Detail     string `json:"detail,omitempty"`
+	// Relay is the successor judgement when this attempt did not finish
+	// cleanly (envelope missing/timeout); nil on a clean done.
+	Relay         *RelayDecision       `json:"relay,omitempty"`
+	Runner        *RunnerSample        `json:"runner,omitempty"`
+	ParallelLimit *ParallelLimitResult `json:"parallel_limit,omitempty"`
 }
 
 type Dispatcher struct {
@@ -334,6 +351,48 @@ type Dispatcher struct {
 	HTTPClient   *http.Client
 	PollInterval time.Duration
 	MaxPolls     int
+	// Relay context for successor dispatches: checkpoint of the
+	// predecessor and its attempt count, used to judge the next relay.
+	Checkpoint          *Checkpoint
+	Attempt             int
+	RoundsWithoutHandle int
+}
+
+// DispatchSuccessor dispatches the relay successor for a checkpointed
+// task: the task book is rebuilt with checkpoint context (done items are
+// not redone) and the attempt count carries over for the relay cap.
+func (d *Dispatcher) DispatchSuccessor(ctx context.Context, taskID, taskBook string, cp Checkpoint) (Result, error) {
+	if cp.TaskID != taskID {
+		return Result{}, fmt.Errorf("%w: checkpoint task_id %q != %q", ErrValidation, cp.TaskID, taskID)
+	}
+	rebuilt, err := cp.RebuildContext(taskBook)
+	if err != nil {
+		return Result{}, err
+	}
+	cpCopy := cp
+	d.Checkpoint = &cpCopy
+	d.Attempt = cp.Attempt
+	return d.Dispatch(ctx, taskID, rebuilt)
+}
+
+// relayDecision judges what happens after an unfinished attempt and
+// records it on the account projection for the dash relay chain.
+func (d *Dispatcher) relayDecision(acct Account, signal RelaySignal) *RelayDecision {
+	alternate := false
+	if list, err := d.Store.List(); err == nil {
+		for _, a := range list {
+			if a.ID != acct.ID && a.Enabled && a.Health != "down" {
+				alternate = true
+			}
+		}
+	}
+	dec := DecideRelay(RelayInput{TaskID: "", Attempt: d.Attempt, Signal: signal,
+		Checkpoint: d.Checkpoint, RoundsWithoutHandle: d.RoundsWithoutHandle,
+		AlternateAccount: alternate})
+	d.Store.mutate(acct.ID, func(a *Account) {
+		a.LastRelayAction, a.LastRelayReason, a.LastRelayAttempt = dec.Action, dec.Reason, d.Attempt
+	})
+	return &dec
 }
 
 func (d *Dispatcher) base() string {
@@ -443,21 +502,42 @@ func (d *Dispatcher) attempt(ctx context.Context, acct Account, dispatchID, task
 	if err != nil {
 		res.Detail = err.Error()
 		res.Verdict = "unverified"
+		res.Relay = d.relayDecision(acct, SignalTimeout)
 		return res, nil // timeout/unknown is unverified, never fake done/failed switch
 	}
 	res.RunID, res.RunURL = run.ID, run.HTMLURL
-	verdict, err := d.collectEnvelope(ctx, token, acct, run.ID, taskID)
+	env, err := d.collectEnvelope(ctx, token, acct, run.ID, taskID)
 	if err != nil {
 		res.Verdict = "unverified"
 		res.Detail = err.Error()
+		res.Relay = d.relayDecision(acct, SignalEnvelopeMissing)
 	} else {
-		res.Verdict = verdict
+		res.Verdict = env.Verdict
+		if env.Runner.MemTotalMB > 0 || env.Runner.SessionRSSPeakMB > 0 {
+			runner := env.Runner
+			res.Runner = &runner
+		}
 	}
 	d.Store.mutate(acct.ID, func(a *Account) {
 		id, v, u := run.ID, res.Verdict, run.HTMLURL
 		a.LastRunID, a.LastRunURL, a.LastVerdict = &id, &u, &v
 		if res.Verdict == "done" {
 			a.Health = "ok"
+		}
+		if res.Runner != nil {
+			total, avail := res.Runner.MemTotalMB, res.Runner.MemAvailMB
+			cores, peak := res.Runner.CPUCores, res.Runner.SessionRSSPeakMB
+			a.LastRunnerMemTotalMB, a.LastRunnerMemAvailMB = &total, &avail
+			a.LastRunnerCPUCores, a.LastSessionRSSPeakMB = &cores, &peak
+			a.RunnerSamples++
+			limit := ParallelLimit(avail, peak, a.RunnerSamples, DefaultSafetyFactor)
+			a.LastParallelLimitState = limit.State
+			if limit.State == "ok" {
+				a.LastParallelLimit = &limit.Limit
+			} else {
+				a.LastParallelLimit = nil
+			}
+			res.ParallelLimit = &limit
 		}
 	})
 	return res, nil
@@ -575,7 +655,12 @@ func (d *Dispatcher) pollRun(ctx context.Context, token string, acct Account, he
 	return workflowRun{}, fmt.Errorf("actionsdispatch: run not completed within poll budget")
 }
 
-func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Account, runID int64, taskID string) (string, error) {
+type envelopeInfo struct {
+	Verdict string
+	Runner  RunnerSample
+}
+
+func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Account, runID int64, taskID string) (envelopeInfo, error) {
 	var out struct {
 		Artifacts []struct {
 			ID                 int64  `json:"id"`
@@ -585,42 +670,42 @@ func (d *Dispatcher) collectEnvelope(ctx context.Context, token string, acct Acc
 	}
 	path := fmt.Sprintf("/repos/%s/%s/actions/runs/%d/artifacts", acct.Owner, acct.Repo, runID)
 	if err := d.gh(ctx, token, http.MethodGet, path, nil, &out); err != nil {
-		return "", err
+		return envelopeInfo{}, err
 	}
 	for _, art := range out.Artifacts {
 		if !strings.Contains(art.Name, "envelope") && !strings.Contains(art.Name, "session") {
 			continue
 		}
-		verdict, err := d.downloadEnvelope(ctx, token, art.ArchiveDownloadURL, taskID)
+		info, err := d.downloadEnvelope(ctx, token, art.ArchiveDownloadURL, taskID)
 		if err == nil {
-			return verdict, nil
+			return info, nil
 		}
-		return "", err
+		return envelopeInfo{}, err
 	}
-	return "", fmt.Errorf("actionsdispatch: envelope artifact missing")
+	return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope artifact missing")
 }
 
-func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID string) (string, error) {
+func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID string) (envelopeInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
-		return "", err
+		return envelopeInfo{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := d.client().Do(req)
 	if err != nil {
-		return "", err
+		return envelopeInfo{}, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
-		return "", err
+		return envelopeInfo{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", &ghError{Status: resp.StatusCode, Op: "artifact download"}
+		return envelopeInfo{}, &ghError{Status: resp.StatusCode, Op: "artifact download"}
 	}
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
-		return "", fmt.Errorf("actionsdispatch: artifact not a zip")
+		return envelopeInfo{}, fmt.Errorf("actionsdispatch: artifact not a zip")
 	}
 	for _, f := range zr.File {
 		if !strings.HasSuffix(f.Name, "envelope.json") {
@@ -628,31 +713,32 @@ func (d *Dispatcher) downloadEnvelope(ctx context.Context, token, dlURL, taskID 
 		}
 		rc, err := f.Open()
 		if err != nil {
-			return "", err
+			return envelopeInfo{}, err
 		}
 		data, err := io.ReadAll(io.LimitReader(rc, 4<<20))
 		_ = rc.Close()
 		if err != nil {
-			return "", err
+			return envelopeInfo{}, err
 		}
 		var env struct {
 			TaskID  string `json:"task_id"`
 			Verdict string `json:"verdict"`
+			RunnerSample
 		}
 		if err := json.Unmarshal(data, &env); err != nil {
-			return "", fmt.Errorf("actionsdispatch: envelope malformed")
+			return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope malformed")
 		}
 		if env.TaskID != "" && env.TaskID != taskID {
-			return "", fmt.Errorf("actionsdispatch: envelope task_id mismatch")
+			return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope task_id mismatch")
 		}
 		switch env.Verdict {
 		case "done", "blocked", "unverified":
-			return env.Verdict, nil
+			return envelopeInfo{Verdict: env.Verdict, Runner: env.RunnerSample}, nil
 		default:
-			return "", fmt.Errorf("actionsdispatch: envelope verdict %q unknown", env.Verdict)
+			return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope verdict %q unknown", env.Verdict)
 		}
 	}
-	return "", fmt.Errorf("actionsdispatch: envelope.json missing in artifact")
+	return envelopeInfo{}, fmt.Errorf("actionsdispatch: envelope.json missing in artifact")
 }
 
 // NewDispatchID mints a dispatch id anchored to the task id.
