@@ -86,5 +86,32 @@ class BddGate(unittest.TestCase):
             self.assertIn(field, src)
 
 
+    def test_examples_expand_trace_units(self):
+        scen = [dict(s) for s in SCEN]
+        scen[0]["examples"] = [{"a": 1}, {"a": 2}, {"a": 3}]
+        with tempfile.TemporaryDirectory() as d:
+            write_scen(d, scen=scen,
+                       trace={"S1": ["t1"], "S6": ["t6"],
+                              "S7": ["t7"], "S8": ["t8"]})
+            g = gg.bdd_gate(row_id="row-1", root=d)
+            self.assertEqual(g["status"], "fail", g)
+            self.assertEqual(g["scenario_count"], 4)
+            self.assertEqual(g["trace_total"], 6)
+            self.assertEqual(g["trace_bound"], 4)
+            matrix = json.loads((Path(d) / "trace-matrix.json").read_text())
+            self.assertEqual(len(matrix["matrix"]), 6)
+            write_scen(d, scen=scen,
+                       trace={"S1": ["t1a", "t1b", "t1c"], "S6": ["t6"],
+                              "S7": ["t7"], "S8": ["t8"]})
+            g2 = gg.bdd_gate(row_id="row-1", root=d)
+            self.assertEqual(g2["status"], "pass", g2)
+            self.assertEqual(g2["trace_coverage"], 100.0)
+
+    def test_workflow_uploads_trace_matrix_artifact(self):
+        wf = (Path(__file__).parent.parent / "workflows"
+              / "green-gate.yml").read_text()
+        self.assertIn("trace-matrix", wf)
+        self.assertIn("trace-matrix.json", wf)
+
 if __name__ == "__main__":
     unittest.main()
