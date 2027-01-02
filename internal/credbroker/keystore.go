@@ -56,7 +56,12 @@ const (
 	// admin-socket resolve endpoint (decision A, 2027-01-01), gated by
 	// policy repos/refs and audited on every use.
 	KeyKindGitHubActions = "github-actions"
-	OpDispatch           = "dispatch"
+	// KeyKindLoginSession entries hold a website session cookie header
+	// captured by the dash LoginFlow. Resolvable only by the named consumer
+	// daemon (policy Consumers) over the 0600 admin socket, audited per use.
+	KeyKindLoginSession = "login-session"
+	OpDispatch          = "dispatch"
+	OpInject            = "inject"
 )
 
 // KeystoreFile is the on-disk record file name inside the broker state dir.
@@ -92,8 +97,11 @@ type KeyPolicy struct {
 	Ops    []string `json:"ops,omitempty"`    // git: fetch/push; api: HTTP methods
 	Repos  []string `json:"repos,omitempty"`  // git: owner/repo globs
 	Refs   []string `json:"refs,omitempty"`   // git: allowed ref globs
-	Hosts  []string `json:"hosts,omitempty"`  // api: host[:port][/path] whitelist
+	Hosts  []string `json:"hosts,omitempty"`  // api: host[:port][/path] whitelist; login-session: cookie domains
 	Models []string `json:"models,omitempty"` // ai: model globs
+	// Consumers names the only actors allowed to resolve a login-session
+	// entry (e.g. account-node-daemon). Empty = nobody, fail closed.
+	Consumers []string `json:"consumers,omitempty"`
 
 	// AllowForce/AllowDelete stay false for every lane entry: the relay
 	// verifies fast-forward (Grant.Force changes nothing there). Deletion of a
@@ -458,11 +466,11 @@ func validateKeyInput(in KeyInput) (KeyInput, error) {
 		return in, fmt.Errorf("cred-keystore: name %q must match %s", in.Name, keyNamePattern)
 	}
 	switch in.Kind {
-	case KindGit, KindAI, KindAPI, KeyKindSite, KeyKindGitHubActions:
+	case KindGit, KindAI, KindAPI, KeyKindSite, KeyKindGitHubActions, KeyKindLoginSession:
 	case "":
-		return in, fmt.Errorf("cred-keystore: name %q needs a kind (git|ai|api|site|github-actions)", in.Name)
+		return in, fmt.Errorf("cred-keystore: name %q needs a kind (git|ai|api|site|github-actions|login-session)", in.Name)
 	default:
-		return in, fmt.Errorf("cred-keystore: name %q: unknown kind %q (git|ai|api|site|github-actions)", in.Name, in.Kind)
+		return in, fmt.Errorf("cred-keystore: name %q: unknown kind %q (git|ai|api|site|github-actions|login-session)", in.Name, in.Kind)
 	}
 	if err := checkKeySecret(in.Secret); err != nil {
 		return in, fmt.Errorf("cred-keystore: name %q: %w", in.Name, err)
@@ -511,6 +519,10 @@ func normalizePolicy(kind, name string, p KeyPolicy) (KeyPolicy, error) {
 	p.Refs = normList(p.Refs, false)
 	p.Hosts = normList(p.Hosts, false)
 	p.Models = normList(p.Models, false)
+	p.Consumers = normList(p.Consumers, false)
+	if kind != KeyKindLoginSession && len(p.Consumers) > 0 {
+		return p, fmt.Errorf("cred-keystore: %s: consumers policy is login-session only", name)
+	}
 	switch kind {
 	case KindGit:
 		if len(p.Ops) == 0 {
@@ -585,6 +597,21 @@ func normalizePolicy(kind, name string, p KeyPolicy) (KeyPolicy, error) {
 		}
 		if len(p.Hosts) > 0 || len(p.Models) > 0 {
 			return p, fmt.Errorf("cred-keystore: %s: github-actions entry must not carry hosts/models", name)
+		}
+	case KeyKindLoginSession:
+		if len(p.Ops) == 0 {
+			p.Ops = []string{OpInject}
+		}
+		for _, op := range p.Ops {
+			if op != OpInject {
+				return p, fmt.Errorf("cred-keystore: %s: login-session entry op %q must be inject", name, op)
+			}
+		}
+		if len(p.Hosts) == 0 || len(p.Consumers) == 0 {
+			return p, fmt.Errorf("cred-keystore: %s: login-session entry needs hosts+consumers policy", name)
+		}
+		if len(p.Repos) > 0 || len(p.Refs) > 0 || len(p.Models) > 0 {
+			return p, fmt.Errorf("cred-keystore: %s: login-session entry must not carry repo/ref/model scope", name)
 		}
 	case KeyKindSite:
 		// A site entry has no relay plane yet. Recording a host keeps the
@@ -909,6 +936,9 @@ func (k *KeyStore) CheckGrant(name, kind, repo string, g Grant) error {
 	}
 	if entryKind == KeyKindSite {
 		return fmt.Errorf("cred-keystore: entry %s is a site account with no injection plane", name)
+	}
+	if entryKind == KeyKindLoginSession || entryKind == KeyKindGitHubActions {
+		return fmt.Errorf("cred-keystore: entry %s is a %s credential with no lane capability plane", name, entryKind)
 	}
 	if g.Entry != name {
 		return fmt.Errorf("cred-keystore: grant entry %q does not match %s", g.Entry, name)
