@@ -1,0 +1,97 @@
+{
+ "row_id": "db-hub-p2-tasktable",
+ "author": "main-20270102",
+ "change_kind": "infra",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "P1 入库销账零差,DB 为 task-table 真相候选",
+   "when": "epoch 栅栏切换 DB 真相,文件快照降级为导出",
+   "then": "切换后 keeper 读写走 DB,evidence_events 写 tasktable_epoch_fence;快照与 DB 对账零差",
+   "red_cards": 0
+  },
+  {
+   "id": "S2",
+   "kind": "boundary",
+   "given": "epoch 临界/旧 epoch 写请求/DB 体积临界2G",
+   "when": "并发写与超限判",
+   "then": "旧 epoch 写被栅栏拒绝;DB>2G 或 df>70% 机器触发超限,先告警不静默膨胀",
+   "red_cards": 0
+  },
+  {
+   "id": "S3",
+   "kind": "error",
+   "given": "断 broker/DB 不可达/冲突写",
+   "when": "keeper 一轮 tick",
+   "then": "降级读快照并标 DB=UNKNOWN 不假0;冲突进冲突队列 CAS 三方不自动裁决;恢复后对账零差才回 DB 真相",
+   "red_cards": 0
+  },
+  {
+   "id": "S4",
+   "kind": "wiring",
+   "given": "生产 caller keeper tick 全链",
+   "when": "真入口一轮",
+   "then": "tick 读写 DB 真相,快照导出可回读,keeper 一行 DB 段 epoch 可指认",
+   "red_cards": 0
+  },
+  {
+   "id": "S5",
+   "kind": "regression",
+   "given": "旧 task-table.json 文件真相路径",
+   "when": "切换后回滚演练",
+   "then": "回滚 epoch 后文件真相恢复且零差,无双写分叉",
+   "red_cards": 0
+  },
+  {
+   "id": "S6",
+   "kind": "behavior",
+   "given": "keeper 一行含 DB 段",
+   "when": "用户看 keeper 汇报",
+   "then": "一行可指认 epoch/真相源(DB或快照降级)/对账五数",
+   "red_cards": 0
+  },
+  {
+   "id": "S7",
+   "kind": "lifecycle",
+   "given": "真相源注册态",
+   "when": "停用 DB 真相/移除 writer 后恢复",
+   "then": "四问齐:keeper 注册/主会话移除/移除后快照降级呈现/恢复 epoch 续写对账零差",
+   "red_cards": 0
+  },
+  {
+   "id": "S8",
+   "kind": "presentation",
+   "given": "DB=UNKNOWN 降级态与真故障",
+   "when": "打开 keeper 一行/dash",
+   "then": "降级中性标注 UNKNOWN 禁假0禁Error红字;仅冲突/超限红",
+   "red_cards": 0
+  }
+ ],
+ "trace": {
+  "S1": [
+   "test_S1_happy_epoch_switch_db_truth_snapshot_zero_diff"
+  ],
+  "S2": [
+   "test_S2_boundary_old_epoch_write_rejected_overlimit_machine_judged"
+  ],
+  "S3": [
+   "test_S3_error_broker_down_snapshot_unknown_conflict_queue_recover_zero_diff"
+  ],
+  "S4": [
+   "test_S4_wiring_keeper_tick_db_truth_snapshot_readback_epoch_line"
+  ],
+  "S5": [
+   "test_S5_regression_rollback_file_truth_zero_diff_no_dual_write"
+  ],
+  "S6": [
+   "test_S6_behavior_render_line_epoch_source_reconcile_counts"
+  ],
+  "S7": [
+   "test_S7_lifecycle_register_remove_snapshot_degraded_recover_epoch"
+  ],
+  "S8": [
+   "test_S8_presentation_unknown_neutral_conflict_overlimit_red"
+  ]
+ }
+}
