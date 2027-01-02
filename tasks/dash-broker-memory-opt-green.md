@@ -66,3 +66,5 @@ scenarios全文:
 | S6 | behavior | 部署后用户打开dash概览并触发一轮派发 | 真实操作dash概览/派发 | 截图可指认概览正常渲染无卡顿空白,派发延迟无回归;PASS须snapshot/Playwright文本断言,截图单独不算 |
 | S7 | lifecycle | caps注册/过期/吊销/prune后呈现/恢复 | 注册->到期或吊销->prune->观察->重新注册 | 四问齐:谁注册(broker签发)/谁移除(prune+过滤)/移除后失效不可用审计保留无假活/恢复重新签发 |
 | S8 | presentation | /metrics内存面与预期无数据态(尚无prune/空caps) | 打开dash概览并请求/metrics | 内存数真实不假0;预期无数据中性呈现禁Error红字,真故障才红 |
+
+<!-- retrigger 2027-01-02 17:02 CST: prior session run cancelled by concurrent push -->
