@@ -98,26 +98,26 @@ func Decide(tk ClaimTicket, currentDigest string, c Canary) Decision {
 	if currentDigest == tk.Digest {
 		return Decision{Action: ActionNoop, Keyword: "pipeline_noop",
 			TargetDigest: tk.Digest, Reason: "digest already deployed",
-			Events: []StageEvent{{"deploy", "noop", "pass", "pipeline_noop"}}}
+			Events: []StageEvent{event("deploy", "noop", "pass", "pipeline_noop")}}
 	}
 	if currentDigest == "" || c.Digest == "" {
 		return Decision{Action: ActionUnknown, Keyword: "pipeline_unknown",
 			Reason: "missing current or canary digest evidence",
-			Events: []StageEvent{{"deploy", "unknown", "unknown", "pipeline_unknown"}}}
+			Events: []StageEvent{event("deploy", "unknown", "unknown", "pipeline_unknown")}}
 	}
 	if c.Healthz && c.Dash && c.TrueRow && c.Digest == tk.Digest {
 		return Decision{Action: ActionDeploy, Keyword: "pipeline_deploy_ok",
 			TargetDigest: tk.Digest, Reason: "canary three checks pass",
 			Events: []StageEvent{
-				{"deploy", "pull_digest", "pass", ""},
-				{"canary", "three_checks", "pass", ""},
-				{"deploy", "done", "pass", "pipeline_deploy_ok"}}}
+				event("deploy", "pull_digest", "pass", ""),
+				event("canary", "three_checks", "pass", ""),
+				event("deploy", "done", "pass", "pipeline_deploy_ok")}}
 	}
 	return Decision{Action: ActionRollback, Keyword: "pipeline_rollback",
 		TargetDigest: tk.PreviousDigest, Reason: "canary failed or digest mismatch",
 		Events: []StageEvent{
-			{"canary", "three_checks", "fail", ""},
-			{"deploy", "rollback", "fail", "pipeline_rollback"}}}
+			event("canary", "three_checks", "fail", ""),
+			event("deploy", "rollback", "fail", "pipeline_rollback")}}
 }
 
 // StatusLine is the dash-facing line: empty is a neutral state,
@@ -128,4 +128,8 @@ func StatusLine(d *Decision) string {
 	}
 	return fmt.Sprintf("pipeline stage=deploy action=%s keyword=%s reason=%s",
 		d.Action, d.Keyword, d.Reason)
+}
+
+func event(stage, transition, verdict, keyword string) StageEvent {
+	return StageEvent{Stage: stage, Transition: transition, Verdict: verdict, Keyword: keyword}
 }
