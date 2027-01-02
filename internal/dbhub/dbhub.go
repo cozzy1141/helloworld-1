@@ -104,7 +104,6 @@ type Store struct {
 	db   *sql.DB
 	opts Options
 	sem  chan struct{}
-	m    Metrics // counters via atomics on fields below
 	appendTotal, latencyMs, bpTotal, fullTotal, restoreTotal atomic.Int64
 }
 
@@ -145,6 +144,15 @@ func (s *Store) migrate() error {
 	}
 	_, err := s.db.Exec(`INSERT OR IGNORE INTO evidence_events(id,payload,batch_id,created_at)
 		VALUES('db_hub_migrated','db_hub_migrated','',?)`, time.Now().Unix())
+	return err
+}
+
+// fullOrErr maps SQLITE_FULL to ErrFull (counted) and passes others through.
+func (s *Store) fullOrErr(err error) error {
+	if isFull(err) {
+		s.fullTotal.Add(1)
+		return ErrFull
+	}
 	return err
 }
 
@@ -205,11 +213,7 @@ func (s *Store) appendTx(ctx context.Context, b Batch) (Result, error) {
 		for _, r := range gr.rows {
 			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO `+gr.tbl+
 				`(id,payload,batch_id,created_at) VALUES(?,?,?,?)`, r.ID, r.Payload, b.ID, now); err != nil {
-				if isFull(err) {
-					s.fullTotal.Add(1)
-					return Result{}, ErrFull
-				}
-				return Result{}, err
+				return Result{}, s.fullOrErr(err)
 			}
 			applied++
 		}
@@ -220,11 +224,7 @@ func (s *Store) appendTx(ctx context.Context, b Batch) (Result, error) {
 	}
 	if s.opts.Failpoint != nil {
 		if err := s.opts.Failpoint("before_commit"); err != nil {
-			if isFull(err) {
-				s.fullTotal.Add(1)
-				return Result{}, ErrFull // rollback: no half write
-			}
-			return Result{}, err
+			return Result{}, s.fullOrErr(err) // rollback: no half write
 		}
 	}
 	cur, err := tx.ExecContext(ctx, `INSERT INTO dbhub_batches(id,cursor,applied) VALUES(?,0,?)`, b.ID, applied)
@@ -236,11 +236,7 @@ func (s *Store) appendTx(ctx context.Context, b Batch) (Result, error) {
 		return Result{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		if isFull(err) {
-			s.fullTotal.Add(1)
-			return Result{}, ErrFull
-		}
-		return Result{}, err
+		return Result{}, s.fullOrErr(err)
 	}
 	return Result{Applied: applied, Cursor: cursor}, nil
 }
