@@ -11,10 +11,14 @@ import (
 func TestPoolModesParseMutation(t *testing.T) {
 	for _, s := range []string{"off", "OFF", " none ", "None"} {
 		m := ParsePoolModes(s)
-		if m == nil || len(m) != 0 {
-			t.Fatalf("ParsePoolModes(%q)=%v want empty non-nil", s, m)
+		// 回滚口只剩 kaggle 恒停用一条：其余全 active，kaggle 不复活。
+		if m == nil || len(m) != 1 || m[OverviewPoolKaggle] != SourceModeDisabled {
+			t.Fatalf("ParsePoolModes(%q)=%v want only kaggle disabled", s, m)
 		}
-		for _, k := range []string{OverviewPoolKaggle, OverviewPoolColab, OverviewPoolDevice, OverviewPoolLocal} {
+		if m.Mode(OverviewPoolKaggle) != SourceModeDisabled {
+			t.Fatalf("ParsePoolModes(%q).Mode(kaggle)=%s want disabled", s, m.Mode(OverviewPoolKaggle))
+		}
+		for _, k := range []string{OverviewPoolColab, OverviewPoolDevice, OverviewPoolLocal} {
 			if m.Mode(k) != SourceModeActive {
 				t.Fatalf("ParsePoolModes(%q).Mode(%s)=%s want active", s, k, m.Mode(k))
 			}
@@ -28,7 +32,7 @@ func TestPoolModesParseMutation(t *testing.T) {
 		}
 	}
 	m := ParsePoolModes(" KAGGLE = Active , colab:disabled, device:COLD_STANDBY, local:disabled, junk, a:b:c, x:bogus, :active, y:, ,transcripts=cold_standby")
-	if m.Mode(OverviewPoolKaggle) != SourceModeActive || m.Mode(OverviewPoolColab) != SourceModeDisabled ||
+	if m.Mode(OverviewPoolKaggle) != SourceModeDisabled || m.Mode(OverviewPoolColab) != SourceModeDisabled ||
 		m.Mode(OverviewPoolDevice) != SourceModeColdStandby || m.Mode(OverviewPoolLocal) != SourceModeDisabled {
 		t.Fatalf("overrides wrong: %v", m)
 	}
@@ -53,13 +57,16 @@ func TestPoolModesParseMutation(t *testing.T) {
 func TestPoolModesModeLookupMutation(t *testing.T) {
 	var nilModes PoolModes
 	if nilModes.Mode("anything") != SourceModeActive || !nilModes.active("colab") {
-		t.Fatal("nil modes must be all active")
+		t.Fatal("nil modes must be active for non-removed keys")
+	}
+	if nilModes.Mode(OverviewPoolKaggle) != SourceModeDisabled || nilModes.Mode("provider_status.kaggle") != SourceModeDisabled {
+		t.Fatal("nil modes kaggle must stay disabled (removed, config cannot revive)")
 	}
 	m := PoolModes{"colab": SourceModeColdStandby, "kaggle": SourceModeDisabled, "transcripts": SourceModeDisabled}
 	cases := map[string]SourceMode{
 		"colab": SourceModeColdStandby, " COLAB ": SourceModeColdStandby,
 		"kaggle": SourceModeDisabled, "local": SourceModeActive, "unknown": SourceModeActive,
-		"session_transcripts": SourceModeDisabled,
+		"session_transcripts":   SourceModeDisabled,
 		"provider_status.colab": SourceModeColdStandby, "provider_status.kaggle": SourceModeDisabled,
 		"three_pool.colab": SourceModeColdStandby, "three_pool.device": SourceModeActive,
 		"provider_status.unknown": SourceModeActive, "provider_status.": SourceModeActive,
@@ -111,20 +118,19 @@ func TestNormalizeDataSourceModesMutation(t *testing.T) {
 	if out := one(e, PoolModes{"transcripts": SourceModeColdStandby}); out[0].Status != string(SourceModeColdStandby) || out[0].Expected {
 		t.Fatalf("cold transcripts: %+v", out)
 	}
-	// Kaggle envelopes removed only when disabled, both source spellings.
+	// Kaggle envelopes always removed (pool removed), both source
+	// spellings, whatever mode config/history carries, incl. nil modes.
 	for _, src := range []string{"provider_status.kaggle", "three_pool.kaggle"} {
 		ke := DataSourceEnvelope{Source: src, Expected: true, Status: DataSourceStatusNoData}
-		if out := one(ke, DefaultPoolModes()); len(out) != 0 {
-			t.Fatalf("%s disabled must be removed: %+v", src, out)
-		}
-		if out := one(ke, PoolModes{"kaggle": SourceModeActive}); len(out) != 1 || out[0].Status != DataSourceStatusNoData || !out[0].Expected {
-			t.Fatalf("%s active must stay: %+v", src, out)
-		}
-		if out := one(ke, PoolModes{"kaggle": SourceModeColdStandby}); len(out) != 1 || out[0].Status != string(SourceModeColdStandby) || out[0].Expected {
-			t.Fatalf("%s cold must stay as cold: %+v", src, out)
+		for _, modes := range []PoolModes{DefaultPoolModes(), {"kaggle": SourceModeActive},
+			{"kaggle": SourceModeColdStandby}, {"kaggle": SourceModeDisabled}, nil} {
+			if out := one(ke, modes); len(out) != 0 {
+				t.Fatalf("%s must be removed under modes %v: %+v", src, modes, out)
+			}
 		}
 	}
-	// provider_status aggregate follows colab only when both pools non-active.
+	// provider_status aggregate follows colab (sole expected pool) when
+	// colab is non-active; a historical kaggle entry changes nothing.
 	pe := DataSourceEnvelope{Source: "provider_status", Expected: true, Status: DataSourceStatusNoData}
 	if out := one(pe, DefaultPoolModes()); out[0].Status != string(SourceModeColdStandby) || out[0].Expected {
 		t.Fatalf("provider_status both non-active: %+v", out)
@@ -132,8 +138,8 @@ func TestNormalizeDataSourceModesMutation(t *testing.T) {
 	if out := one(pe, PoolModes{"colab": SourceModeActive, "kaggle": SourceModeDisabled}); out[0].Status != DataSourceStatusNoData || !out[0].Expected || out[0].Mode != string(SourceModeActive) {
 		t.Fatalf("provider_status colab active: %+v", out)
 	}
-	if out := one(pe, PoolModes{"colab": SourceModeColdStandby, "kaggle": SourceModeActive}); out[0].Status != DataSourceStatusNoData || !out[0].Expected {
-		t.Fatalf("provider_status kaggle active: %+v", out)
+	if out := one(pe, PoolModes{"colab": SourceModeColdStandby, "kaggle": SourceModeActive}); out[0].Status != string(SourceModeColdStandby) || out[0].Expected || out[0].Mode != string(SourceModeColdStandby) {
+		t.Fatalf("provider_status follows colab, kaggle config cannot revive: %+v", out)
 	}
 	if out := one(pe, PoolModes{"colab": SourceModeDisabled, "kaggle": SourceModeColdStandby}); out[0].Status != string(SourceModeDisabled) || out[0].Expected {
 		t.Fatalf("provider_status colab disabled: %+v", out)
@@ -171,10 +177,18 @@ func TestNormalizeDataSourceModesMutation(t *testing.T) {
 
 func TestApplyPoolModesMutation(t *testing.T) {
 	applyPoolModes(nil, DefaultPoolModes()) // must not panic
-	ovNil := &OverviewSummary{Pools: []OverviewPool{{Pool: OverviewPoolKaggle, Total: 3}}, Total: 3}
+	ovNil := &OverviewSummary{Pools: []OverviewPool{
+		{Pool: OverviewPoolKaggle, Total: 3}, {Pool: OverviewPoolLocal, Total: 2},
+	}, DataSources: []DataSourceEnvelope{
+		{Source: "three_pool.kaggle", Expected: true, Status: DataSourceStatusError},
+		{Source: "backends_probe", Expected: true, Status: DataSourceStatusOK},
+	}}
 	applyPoolModes(ovNil, nil)
-	if len(ovNil.Pools) != 1 || ovNil.Total != 3 {
-		t.Fatalf("nil modes must not change overview: %+v", ovNil)
+	if len(ovNil.Pools) != 1 || ovNil.Pools[0].Pool != OverviewPoolLocal {
+		t.Fatalf("nil modes must still drop kaggle pool only: %+v", ovNil)
+	}
+	if len(ovNil.DataSources) != 1 || ovNil.DataSources[0].Source != "backends_probe" {
+		t.Fatalf("nil modes must still drop kaggle envelope only: %+v", ovNil.DataSources)
 	}
 	mkPool := func(pool string, online int) OverviewPool {
 		return OverviewPool{Pool: pool, Label: "orig-" + pool, Online: online, Offline: 1, Total: online + 1,
@@ -215,14 +229,14 @@ func TestApplyPoolModesMutation(t *testing.T) {
 		t.Fatalf("worst status from active: %+v", ov)
 	}
 	// Cold standby with online>0 revives sessions to ok and clears error;
-	// colab disabled keeps original label; kaggle cold is kept.
+	// colab disabled keeps original label; kaggle cold is still removed.
 	ov2 := &OverviewSummary{Pools: []OverviewPool{mkPool(OverviewPoolColab, 1), mkPool(OverviewPoolKaggle, 0)}}
 	applyPoolModes(ov2, PoolModes{"colab": SourceModeColdStandby, "kaggle": SourceModeColdStandby})
 	if c := poolByKey(ov2, OverviewPoolColab); c.SessionsStatus != DataSourceStatusOK || c.SessionsError != "" || c.Label != "脚本运行" {
 		t.Fatalf("cold online>0 revive: %+v", c)
 	}
-	if k := poolByKey(ov2, OverviewPoolKaggle); k == nil || k.Label != "orig-kaggle" || k.SessionsStatus != string(SourceModeColdStandby) {
-		t.Fatalf("kaggle cold kept: %+v", k)
+	if k := poolByKey(ov2, OverviewPoolKaggle); k != nil || len(ov2.Pools) != 1 {
+		t.Fatalf("kaggle cold must be removed, not kept: %+v", ov2.Pools)
 	}
 	if ov2.Total != 0 || ov2.SessionsStatus != DataSourceStatusOK || ov2.SessionsError != "" {
 		t.Fatalf("no active pools totals/status: %+v", ov2)
