@@ -6,7 +6,7 @@ package dash
 // 允许的残留只有“线协议/配置文件标识符”——即已有 JSON 字段名与 sched.json
 // 策略段键名，它们是兼容性契约而非渲染判定：
 //   colab_pool（SchedState JSON 字段）、colab_only_serviceable（FloorGate
-//   JSON 字段）、kaggle_budget（ThreePoolState JSON 字段）、
+//   JSON 字段）、
 //   sc.colab / sd.colab / payload.colab / colab:{（sched 策略 JSON 键）、
 //   ==='colab'（设置页执行器行对旧代理入口的提示分支）。
 // 新增 discovery 代码（含本 lane 新增的卡片/池区/日志渲染路径）不享受豁免。
@@ -27,7 +27,7 @@ func TestPageHasNoHardcodedProviderNamesOutsideWireAllowlist(t *testing.T) {
 	}
 	page := string(raw)
 	allow := []string{
-		"colab_pool", "colab_only_serviceable", "kaggle_budget",
+		"colab_pool", "colab_only_serviceable",
 		"sc.colab", "sd.colab", "payload.colab", "colab:{", "==='colab'",
 	}
 	for _, a := range allow {
