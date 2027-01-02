@@ -1,0 +1,75 @@
+{
+  "row_id": "db-hub-p0-mirror",
+  "then_hash": "35c48d6958d3250bdadcef037dff9559f90dd3ca29e650fe39e174261e456bbc",
+  "author": "main-20270102",
+  "scenarios": [
+    {
+      "id": "S1",
+      "kind": "happy",
+      "given": "bridge.db 只读镜像已建,task-table/envelope 文件流为源",
+      "when": "keeper 整批 zstd 压后增量同步镜像并对账",
+      "then": "对账五数(候选/应用/未知/跳过/不匹配)零差,evidence_events 写 db_hub_mirror_reconcile;task-table zstd 实测 4.1x,传输整批压不逐文件压"
+    },
+    {
+      "id": "S2",
+      "kind": "boundary",
+      "given": "增量游标在批边界/空批/超大批",
+      "when": "整批 zstd 同步",
+      "then": "全期流量 <2MB/日(占 10GB 预算 0.02%);空批不产生流量尖峰,游标不回退"
+    },
+    {
+      "id": "S3",
+      "kind": "error",
+      "given": "镜像落后/对账差>0/broker metrics 不可读",
+      "when": "对账判读",
+      "then": "差值点名进冲突队列不自动裁决(CAS 基线三方比较);metrics 缺失记 UNKNOWN 不填 0"
+    },
+    {
+      "id": "S4",
+      "kind": "wiring",
+      "given": "生产 caller keeper tick+broker 数据面",
+      "when": "真入口跑一轮镜像对账",
+      "then": "broker 数据面字节计数进 metrics 作流量代理尺(vnstat 失效),keeper 一行可读当日字节数"
+    },
+    {
+      "id": "S5",
+      "kind": "regression",
+      "given": "旧文件流行为不变",
+      "when": "镜像启用后重放",
+      "then": "源文件流零改动,镜像只读不回写,无双写分叉"
+    },
+    {
+      "id": "S6",
+      "kind": "behavior",
+      "given": "keeper 一行含 DB 段",
+      "when": "用户看 keeper 汇报",
+      "then": "一行可指认对账五数与 broker 字节计数,零差/差值一眼可判"
+    },
+    {
+      "id": "S7",
+      "kind": "lifecycle",
+      "given": "镜像源注册态",
+      "when": "停用/移除镜像源后恢复",
+      "then": "四问齐:keeper 注册/主会话移除/移除后中性空态历史保留/重登记+游标续传恢复"
+    },
+    {
+      "id": "S8",
+      "kind": "presentation",
+      "given": "镜像暂无数据(预期)与对账差>0(故障)",
+      "when": "打开 keeper 一行/dash DB 段",
+      "then": "预期无数据中性文案禁 Error 红字;仅对账差/超限触发(df>70%/DB>2G)才红并带数值"
+    }
+  ],
+  "example_mapping": {
+    "rules": [
+      "只读镜像不回写",
+      "整批zstd不逐文件",
+      "冲突不自动裁决"
+    ],
+    "examples": [
+      "对账差进冲突队列",
+      "metrics缺失UNKNOWN不填0"
+    ],
+    "open_questions": []
+  }
+}
