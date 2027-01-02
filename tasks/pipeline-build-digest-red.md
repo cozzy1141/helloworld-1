@@ -57,3 +57,5 @@ scenarios全文 (runner 任务书门要求随包; 指针见上):
 retrigger: 2027-01-02 red run cancelled by concurrency, rerun same frozen task
 
 retrigger2: 10:33:49
+
+retrigger3: 10:34:14
