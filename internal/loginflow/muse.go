@@ -77,48 +77,52 @@ func (a *MuseAdapter) Validate(ctx context.Context, cap Capture) (Identity, erro
 	return id, nil
 }
 
-func findString(v any, keys ...string) string {
+// walkJSON visits every map node depth-first; finders share one traversal.
+func walkJSON(v any, fn func(map[string]any) bool) bool {
 	switch t := v.(type) {
 	case map[string]any:
-		for _, k := range keys {
-			if s, ok := t[k].(string); ok && strings.Contains(s, "@") == (k == "email") && s != "" {
-				return s
-			}
+		if fn(t) {
+			return true
 		}
 		for _, child := range t {
-			if s := findString(child, keys...); s != "" {
-				return s
+			if walkJSON(child, fn) {
+				return true
 			}
 		}
 	case []any:
 		for _, child := range t {
-			if s := findString(child, keys...); s != "" {
-				return s
+			if walkJSON(child, fn) {
+				return true
 			}
 		}
 	}
-	return ""
+	return false
+}
+
+func findString(v any, keys ...string) string {
+	found := ""
+	walkJSON(v, func(m map[string]any) bool {
+		for _, k := range keys {
+			if s, ok := m[k].(string); ok && s != "" && strings.Contains(s, "@") == (k == "email") {
+				found = s
+				return true
+			}
+		}
+		return false
+	})
+	return found
 }
 
 func findNumber(v any, key string) (float64, bool) {
-	switch t := v.(type) {
-	case map[string]any:
-		if n, ok := t[key].(float64); ok {
-			return n, true
+	var found float64
+	ok := walkJSON(v, func(m map[string]any) bool {
+		if n, isNum := m[key].(float64); isNum {
+			found = n
+			return true
 		}
-		for _, child := range t {
-			if n, ok := findNumber(child, key); ok {
-				return n, true
-			}
-		}
-	case []any:
-		for _, child := range t {
-			if n, ok := findNumber(child, key); ok {
-				return n, true
-			}
-		}
-	}
-	return 0, false
+		return false
+	})
+	return found, ok
 }
 
 // identityFromCookies derives email/account id from JWT-shaped cookie values

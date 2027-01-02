@@ -283,10 +283,7 @@ func (c *Collector) handleLoginFlowAdd(w http.ResponseWriter, r *http.Request) {
 			step = se.Step
 		}
 		c.audit(r, "loginflow.add", req.Provider, false, step)
-		status := http.StatusBadRequest
-		if step == "store" || step == "inject" || step == "canary" {
-			status = http.StatusBadGateway
-		}
+		status := loginFlowStepStatus(step)
 		out := map[string]any{"ok": false, "step": step, "error": err.Error()}
 		if res.ID != "" { // stored+injected but canary failed: keep the row visible
 			out["account"] = c.loginFlowUpsert(res)
@@ -369,4 +366,15 @@ func (c *Collector) handleLoginFlowDelete(w http.ResponseWriter, r *http.Request
 	}
 	c.audit(r, "loginflow.delete", id, true, "deleted")
 	writeJSON(w, map[string]any{"ok": true, "accounts": kept})
+}
+
+// loginFlowStepStatus maps flow steps to HTTP status: caller-fixable capture
+// problems are 400, downstream vault/daemon/canary failures are 502.
+func loginFlowStepStatus(step string) int {
+	switch step {
+	case "store", "inject", "canary":
+		return http.StatusBadGateway
+	default:
+		return http.StatusBadRequest
+	}
 }
