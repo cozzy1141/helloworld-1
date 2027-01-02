@@ -230,6 +230,8 @@ type Viewer struct {
 	CredsOn bool `json:"creds_on"`
 	// ActionsOn 表示启用了 GitHub Actions 派发账号区块（仅 admin 可见）。
 	ActionsOn bool `json:"actions_on"`
+	// LoginFlowOn 表示启用登录账号（LoginFlow）区块（仅 admin 可见）。
+	LoginFlowOn bool `json:"loginflow_on"`
 	// ExecutorOn 表示启用了执行端安装控制层（读写 colab-lab 契约目录）。
 	ExecutorOn bool `json:"executor_on"`
 	// DevicesOn 表示启用了设备注册码/删除/隐藏控制（管理员可写）。
@@ -518,6 +520,22 @@ type Config struct {
 	// ActionsTokenResolver 可注入 token 解析（测试用）；nil 时经 cred-broker
 	// 0600 admin socket resolve（kind=github-actions 白名单+policy+审计）。
 	ActionsTokenResolver func(ctx context.Context, ref, repo, branch string) (string, error)
+	// ActionsTokenPutter 可注入 token 入 vault（测试用）；nil 时经 cred-broker
+	// 0600 admin socket put（kind=github-actions，replace=rotate）。
+	ActionsTokenPutter func(ctx context.Context, name, owner, repo, token string) error
+	// LoginFlowAccountsPath 是登录账号注册表 JSON（只存邮箱/quota/auth_state/
+	// cred ref，cookie 只进 broker vault 密文）。空表示关闭登录账号区块。
+	LoginFlowAccountsPath string
+	// LoginFlowDaemonURL/Token 是 account-node daemon 回环地址与 Bearer
+	// （env ACCOUNT_NODE_TOKEN 注入，不落盘不回显）。
+	LoginFlowDaemonURL   string
+	LoginFlowDaemonToken string
+	// LoginFlowMuseOrigin 可覆盖 muse 校验 origin（测试注入）。
+	LoginFlowMuseOrigin string
+	// LoginFlowVaultPut/Delete 可注入 vault 写删（测试用）；nil 时经
+	// cred-broker 0600 admin socket（kind=login-session）。
+	LoginFlowVaultPut    func(ctx context.Context, name, username, secret string, hosts []string) (string, error)
+	LoginFlowVaultDelete func(ctx context.Context, name string) error
 	// DashPassword 是 dash 登录密码（env BRIDGE_DASH_PASSWORD 注入）。
 	// 空=保持现状不设门；设置后全部页面/API 需登录，仅 /healthz 豁免。
 	DashPassword string
@@ -579,6 +597,9 @@ type Config struct {
 type Collector struct {
 	rt  *router.Router
 	cfg Config
+
+	// startedAt backs /metrics uptime_s (zero in bare test Collectors).
+	startedAt time.Time
 
 	hist *historyStore
 
@@ -709,6 +730,7 @@ func New(rt *router.Router, cfg Config) *Collector {
 		cfg.ProcsLimit = 12
 	}
 	c := &Collector{
+		startedAt:     time.Now(),
 		rt:            rt,
 		cfg:           cfg,
 		hist:          newHistoryStore(cfg.StatePath),
@@ -1532,6 +1554,9 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			_, _ = w.Write([]byte(`{"ok":true}` + "\n"))
+		case strings.HasSuffix(p, "/metrics"):
+			// 内存快照：在 switch 内即过 auth+passwordGate，不免签。
+			c.handleMetrics(w, r)
 		case strings.HasSuffix(p, "/api/keeper/inbox-wake"):
 			c.handleKeeperInboxWake(w, r)
 		case strings.HasSuffix(p, "/api/keeper/snapshot") || strings.HasSuffix(p, "/api/snapshot"):
@@ -1608,6 +1633,8 @@ func (c *Collector) Handler(authSpec string) http.Handler {
 			c.handleExecutorImport(w, r)
 		case strings.HasSuffix(p, "/api/agents"):
 			c.handleAgents(w, r)
+		case strings.Contains(p, "/api/loginflow/"):
+			c.handleLoginFlow(w, r)
 		case strings.Contains(p, "/api/actions/"):
 			c.handleActions(w, r)
 		case strings.HasSuffix(p, "/api/evidence-events"):
@@ -1747,6 +1774,7 @@ func (c *Collector) viewerOf(r *http.Request) Viewer {
 	v.AgentsOn = c.agentsEnabled()
 	v.CredsOn = c.credsEnabled()
 	v.ActionsOn = c.actionsEnabled()
+	v.LoginFlowOn = c.loginFlowEnabled()
 	v.ExecutorOn = c.executorConfigDir() != ""
 	return v
 }

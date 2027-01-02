@@ -215,6 +215,11 @@ services:
       # BRIDGE_DB_ENABLE the collector never writes metrics_samples
       # source=backpressure rows. Operator override (e.g. =off) rolls back.
       BRIDGE_DB_ENABLE: "${BRIDGE_DB_ENABLE:-backpressure}"
+      # dash-broker-memory-opt: Go 软内存帽（部署 env 为生产权威，
+      # memtune.Apply 只兜底裸跑且合法 env/off 自动让位）。回滚：
+      # BRIDGE_DASH_GOMEMLIMIT=off BRIDGE_DASH_GOGC=100 重启。
+      GOMEMLIMIT: "${BRIDGE_DASH_GOMEMLIMIT:-96MiB}"
+      GOGC: "${BRIDGE_DASH_GOGC:-50}"
     tmpfs:
       - /tmp
     mem_limit: "${BRIDGE_DASH_MEM_LIMIT:-0}"
@@ -262,6 +267,9 @@ services:
       BRIDGE_DASH_DB_READ_ENABLE: "0"
       BRIDGE_DASH_DB_READ_MARKER: "/tmp/dash-db-read-applied.json"
       BRIDGE_DASH_DB_READ_SHADOW_LEDGER: "/tmp/dash-db-read-shadow.jsonl"
+      # 与 dash 同帽：8767 公网面板那份不能漏（dash-broker-memory-opt）。
+      GOMEMLIMIT: "${BRIDGE_DASH_GOMEMLIMIT:-96MiB}"
+      GOGC: "${BRIDGE_DASH_GOGC:-50}"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:rw
@@ -489,6 +497,10 @@ services:
       # 兜底。逃生：BRIDGE_CRED_SECRETS_SOURCE=keys_json（需重启 broker）。
       BRIDGE_CRED_SECRETS_SOURCE: "${BRIDGE_CRED_SECRETS_SOURCE:-db}"
       BRIDGE_CRED_SECRETS_DUALWRITE: "${BRIDGE_CRED_SECRETS_DUALWRITE:-on}"
+      # dash-broker-memory-opt: broker Go 软内存帽。回滚：
+      # BRIDGE_CRED_BROKER_GOMEMLIMIT=off BRIDGE_CRED_BROKER_GOGC=100。
+      GOMEMLIMIT: "${BRIDGE_CRED_BROKER_GOMEMLIMIT:-64MiB}"
+      GOGC: "${BRIDGE_CRED_BROKER_GOGC:-50}"
     volumes:
       - /home/collin/.local/state/bridge:/home/bridge/.local/state/bridge:rw
       - /home/collin/.config/bridge:/home/bridge/.config/bridge:ro

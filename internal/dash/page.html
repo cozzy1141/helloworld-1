@@ -687,6 +687,14 @@ code{font-family:var(--font-mono);font-size:.94em;padding:1px 4px;border-radius:
 .act-status{font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 .act-verdict{font-weight:600;color:var(--text)}
 @media (max-width:640px){.act-form{grid-template-columns:1fr}.act-ops .btn{flex:1 1 30%}}
+/* 登录账号 LoginFlow：单列、深灰、触控 >=44px、无二级标签 */
+#loginflow .btn{min-height:44px;padding:8px 14px}
+#loginflow .input{min-height:44px;padding:8px 10px;font-size:14px;width:100%}
+#loginflow textarea.input{min-height:96px}
+#loginflow label{display:grid;gap:6px;font-size:13px;color:var(--muted)}
+.lf-cards{display:grid;grid-template-columns:1fr;gap:12px}
+.lf-guide{font-size:13px;color:var(--muted);line-height:1.7}
+.lf-guide ol{margin:6px 0 6px 18px;padding:0}
 
 /* ---------- 提示 / 空态 ---------- */
 .notice{
@@ -1166,6 +1174,10 @@ body.modal-open .content{overflow:hidden}
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="8" r="2.5"/><path d="M6 8.5v7M18 10.5c0 4-6 3.5-9 5"/></svg>
         <span>GitHub Actions</span>
       </a>
+      <a class="nav-link" data-sec="loginflow" href="#loginflow" id="navLoginFlow" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>
+        <span>登录账号</span>
+      </a>
       <a class="nav-link" data-sec="creds" href="#creds" id="navCreds" hidden>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10" width="16" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v2"/></svg>
         <span>密钥库</span>
@@ -1601,19 +1613,55 @@ body.modal-open .content{overflow:hidden}
           </div>
         </div>
         <div class="panel" style="margin-top:12px">
-          <div class="panel-head"><div><h2>添加账号</h2><p>token 只填 cred ref（先在密钥库录入明文），这里不收、不存、不回显明文。提交后探活 branch / workflow / ref，失败不落库。</p></div></div>
+          <div class="panel-head"><div><h2>添加账号</h2><p>只填 token，代码自动识别账号、定位 agent 仓与分支并入库；token 只进密钥库密文，不回显。重复添加同账号即更新 token。</p></div></div>
           <div class="panel-body">
             <div class="act-form">
-              <label>账号名<input class="input" id="actName" placeholder="cozzy1141" autocomplete="off"></label>
-              <label>owner<input class="input" id="actOwner" placeholder="cozzy1141" autocomplete="off"></label>
-              <label>仓名<input class="input" id="actRepo" placeholder="helloworld-1" autocomplete="off"></label>
-              <label>agent 分支<input class="input" id="actBranch" placeholder="feature-agent-test" autocomplete="off"></label>
-              <label>cred ref<input class="input" id="actTokenRef" placeholder="cred://git/cozzy1141" autocomplete="off" spellcheck="false"></label>
-              <label>并发上限（0 = 不限）<input class="input" id="actConcurrency" type="number" min="0" step="1" value="0"></label>
+              <label>GitHub token<input class="input" id="actToken" type="password" placeholder="粘贴 token" autocomplete="off" spellcheck="false"></label>
             </div>
+            <details id="actAdvanced" style="margin-top:10px">
+              <summary>高级选项</summary>
+              <div class="act-form" style="margin-top:10px">
+                <label>仓名覆盖<input class="input" id="actRepoOverride" placeholder="自动识别" autocomplete="off"></label>
+                <label>agent 分支覆盖<input class="input" id="actBranchOverride" placeholder="自动识别" autocomplete="off"></label>
+                <label>并发上限（0 = 不限）<input class="input" id="actConcurrency" type="number" min="0" step="1" value="0"></label>
+              </div>
+            </details>
             <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
               <button class="btn primary" id="actAddBtn" type="button">添加账号</button>
             </div>
+          </div>
+        </div>
+      </section>
+      <section class="view" id="loginflow" hidden>
+        <div class="section-bar"><h2>登录账号</h2><span id="loginflowsub"></span></div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>粘贴 cookie 登录并添加</h2><p>在自己的浏览器打开 muse.ai 完成 Google 登录（Google 登录内嵌 WebView/iframe 被 Google 拦截，dash 不托管登录表单），把导出的 cookie 粘贴到下面：自动识别 JSON 数组 / cookies.txt / Cookie 请求头，校验后入 vault 密文、注入 daemon 并跑 canary。cookie 永不回显、不进日志，提交后立即清空。</p></div>
+            <button class="btn" id="loginflowReload" type="button">刷新</button>
+          </div>
+          <div class="panel-body">
+            <label>cookie（JSON / cookies.txt / Cookie 头均可）
+              <textarea class="input" id="lfPaste" rows="4" autocomplete="off" spellcheck="false" placeholder="粘贴 .muse.ai 与 .meta.com 的 cookie"></textarea>
+            </label>
+            <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
+              <button class="btn primary" id="lfAddBtn" type="button">登录并添加</button>
+              <a class="btn" id="lfBookmarklet" href="#">bookmarklet（复制 cookie）</a>
+            </div>
+            <div class="notice" id="lfNotice" hidden></div>
+            <div class="lf-guide">
+              <p>手动导出指引：</p>
+              <ol>
+                <li>浏览器安装扩展 Get cookies.txt LOCALLY（本地导出，不上传）。</li>
+                <li>打开 muse.ai 登录后，点扩展图标导出当前站 cookie；再打开 meta.com 同样导出。</li>
+                <li>把两份内容一起粘贴到上面，点「登录并添加」。</li>
+              </ol>
+              <p>bookmarklet 只能读非 HttpOnly cookie 并复制到剪贴板（不发网络请求）；session cookie 多为 HttpOnly，读不到时用上面的导出指引。</p>
+            </div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:12px">
+          <div class="panel-head"><div><h2>已登录账号</h2><p>只显示邮箱、quota 与 auth_state；cookie 在 broker vault 密文里，daemon 只持 cred ref。</p></div></div>
+          <div class="panel-body">
+            <div class="lf-cards" id="lfCards"><div class="empty-inline">尚无登录账号 — 粘贴 cookie 后点「登录并添加」。</div></div>
           </div>
         </div>
       </section>
@@ -1768,7 +1816,7 @@ body.modal-open .content{overflow:hidden}
   var devModal=$('#devModal');
   var burger=$('#burger'), scrim=$('#scrim'), sidebar=$('#sidebar');
   var sections=Array.prototype.slice.call(document.querySelectorAll('section.view'));
-  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',share:'分享会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装',actions:'GitHub Actions',creds:'密钥库'};
+  var names={overview:'概览',backends:'后端',relay:'Relay 域',queue:'串行闸门',sessions:'会话',share:'分享会话',failures:'失败事件',tasks:'任务',logs:'日志',admin:'管理',settings:'设置',agents:'Agents',executor:'执行端安装',actions:'GitHub Actions',loginflow:'登录账号',creds:'密钥库'};
   var ME={user:'',role:'',is_admin:false,admin_on:false,logs_on:false,sessions_on:false,placement_on:false,relay_on:false,settings_on:false,executor_on:false};
   var PINS={};
   var sectionsReady=false;
@@ -2751,10 +2799,11 @@ body.modal-open .content{overflow:hidden}
     var showAgents=!!ME.agents_on;
     var showCreds=!!(ME.creds_on&&ME.is_admin);
     var showActions=!!(ME.is_admin&&ME.actions_on!==false);
+    var showLoginFlow=!!(ME.is_admin&&ME.loginflow_on);
     var showExecutor=!!(ME.executor_on&&ME.is_admin);
     var db=$('#deviceBar'); if(db) db.hidden=!(ME.is_admin&&ME.devices_on);
     var pb=$('#placeBar'); if(pb) pb.hidden=!(showSess&&ME.placement_on);
-    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor'), ncr=$('#navCreds'), nac=$('#navActions');
+    var nl=$('#navLogs'), na=$('#navAdmin'), ns=$('#navSessions'), nf=$('#navFailures'), nr=$('#navRelay'), nst=$('#navSettings'), nag=$('#navAgents'), nex=$('#navExecutor'), ncr=$('#navCreds'), nac=$('#navActions'), nlf=$('#navLoginFlow');
     if(nl) nl.hidden=!showLogs;
     if(na) na.hidden=!showAdmin;
     if(ns) ns.hidden=!showSess;
@@ -2765,7 +2814,8 @@ body.modal-open .content{overflow:hidden}
     if(nex) nex.hidden=!showExecutor;
     if(ncr) ncr.hidden=!showCreds;
     if(nac) nac.hidden=!showActions;
-    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor'), secCreds=$('#creds'), secActions=$('#actions');
+    if(nlf) nlf.hidden=!showLoginFlow;
+    var secLogs=$('#logs'), secAdmin=$('#admin'), secSess=$('#sessions'), secFail=$('#failures'), secRelay=$('#relay'), secSettings=$('#settings'), secAgents=$('#agents'), secExec=$('#executor'), secCreds=$('#creds'), secActions=$('#actions'), secLoginFlow=$('#loginflow');
     if(secLogs) secLogs.hidden=!showLogs;
     if(secAdmin) secAdmin.hidden=!showAdmin;
     if(secSess) secSess.hidden=!showSess;
@@ -2776,6 +2826,7 @@ body.modal-open .content{overflow:hidden}
     if(secExec) secExec.hidden=!showExecutor;
     if(secCreds) secCreds.hidden=!showCreds;
     if(secActions) secActions.hidden=!showActions;
+    if(secLoginFlow) secLoginFlow.hidden=!showLoginFlow;
     // viewer 隐藏所有 kill 按钮。
     document.querySelectorAll('.kill').forEach(function(b){b.hidden=!ME.is_admin});
     // 账号管理表单仅 admin 可见。
@@ -3070,6 +3121,7 @@ body.modal-open .content{overflow:hidden}
     if(id==='executor') loadExecutor();
     if(id==='creds') loadCreds();
     if(id==='actions') loadActions();
+    if(id==='loginflow') loadLoginFlow();
   }
   function spy(){
     spyTick=false;
@@ -4699,6 +4751,7 @@ body.modal-open .content{overflow:hidden}
       +'<div class="act-row"><span>并发</span><span>'+esc(concTxt)+' · 在飞 '+esc(inflight)+'</span></div>'
       +'<div class="act-row"><span>最近 run</span><span>'+runCell+'</span></div>'
       +'<div class="act-row"><span>verdict</span><span class="act-verdict">'+esc(verdict||'UNKNOWN')+'</span></div>'
+      +actRelayRows(a)
       +'</div>'
       +'<div class="act-status" data-act-status></div>'
       +'<div class="act-ops">'
@@ -4706,6 +4759,20 @@ body.modal-open .content{overflow:hidden}
       +'<button class="btn primary" type="button" data-act-dispatch="'+esc(id)+'"'+(enabled?'':' disabled')+'>派发测试</button>'
       +'<button class="btn danger" type="button" data-act-del="'+esc(id)+'" data-act-name="'+esc(name)+'"'+(inflight>0?' disabled title="有在飞 run，回收完才能删除"':'')+'>删除</button>'
       +'</div></div>';
+  }
+  function actRelayRows(a){
+    var memTotal=actField(a,['last_runner_mem_total_mb']), memAvail=actField(a,['last_runner_mem_avail_mb']);
+    var cores=actField(a,['last_runner_cpu_cores']), peak=actField(a,['last_session_rss_peak_mb']);
+    var limit=actField(a,['last_parallel_limit']), limitState=actField(a,['last_parallel_limit_state']);
+    var relay=actField(a,['last_relay_action']), relayReason=actField(a,['last_relay_reason']);
+    var memTxt=(memAvail===null)?'UNKNOWN':(memAvail+' MB 可用 / '+(memTotal===null?'UNKNOWN':memTotal+' MB')+(cores===null?'':' · '+cores+' 核'));
+    var peakTxt=(peak===null)?'UNKNOWN':(peak+' MB');
+    var limitTxt=(limit===null||limitState!=='ok')?'UNKNOWN（样本不足）':String(limit);
+    var relayTxt=relay?(relay+(relayReason?' · '+relayReason:'')):'无接力';
+    return '<div class="act-row"><span>执行机内存</span><span>'+esc(memTxt)+'</span></div>'
+      +'<div class="act-row"><span>session RSS 峰值</span><span>'+esc(peakTxt)+'</span></div>'
+      +'<div class="act-row"><span>parallel 上限</span><span>'+esc(limitTxt)+'</span></div>'
+      +'<div class="act-row"><span>接力</span><span>'+esc(relayTxt)+'</span></div>';
   }
   function renderActions(v){
     var box=$('#actionsCards'), sub=$('#actionssub');
@@ -4739,23 +4806,23 @@ body.modal-open .content{overflow:hidden}
     return bits.length?'探活：'+bits.join(' · '):'';
   }
   async function actAdd(){
-    var body={
-      name:($('#actName')&&$('#actName').value.trim())||'',
-      owner:($('#actOwner')&&$('#actOwner').value.trim())||'',
-      repo:($('#actRepo')&&$('#actRepo').value.trim())||'',
-      agent_branch:($('#actBranch')&&$('#actBranch').value.trim())||'',
-      token_ref:($('#actTokenRef')&&$('#actTokenRef').value.trim())||'',
-      concurrency:parseInt(($('#actConcurrency')&&$('#actConcurrency').value)||'0',10)
-    };
-    if(!body.name||!body.owner||!body.repo||!body.agent_branch){ actionsNotice('账号名 / owner / 仓名 / agent 分支必填','danger'); return; }
-    if(body.token_ref.indexOf('cred://')!==0||/\s/.test(body.token_ref)){ actionsNotice('cred ref 须形如 cred://git/cozzy1141 — 只填 cred ref，不要粘贴明文 token','danger'); return; }
-    if(isNaN(body.concurrency)||body.concurrency<0){ actionsNotice('并发上限须为 ≥0 整数（0 = 不限）','danger'); return; }
+    var token=($('#actToken')&&$('#actToken').value.trim())||'';
+    if(!token){ actionsNotice('只填 token：粘贴 GitHub token 后点添加账号','danger'); return; }
+    var conc=parseInt(($('#actConcurrency')&&$('#actConcurrency').value)||'0',10);
+    if(isNaN(conc)||conc<0){ actionsNotice('并发上限须为 ≥0 整数（0 = 不限）','danger'); return; }
+    var body={op:'add-token',token:token,concurrency:conc};
+    var repo=($('#actRepoOverride')&&$('#actRepoOverride').value.trim())||'';
+    var branch=($('#actBranchOverride')&&$('#actBranchOverride').value.trim())||'';
+    if(repo) body.repo=repo;
+    if(branch) body.agent_branch=branch;
     try{
       var r=await actFetch('POST','api/actions/accounts',body);
+      $('#actToken').value='';
       if(!r.ok||r.v.ok===false){ actionsNotice(((r.v&&r.v.error)||('添加失败 HTTP '+r.status))+' '+actProbeText(r.v),'danger'); return; }
-      actionsNotice('已添加 '+body.name+' '+actProbeText(r.v),'success');
+      var a=r.v.account||{};
+      actionsNotice((r.v.rotated?'已更新 token ':'已添加 ')+((a.owner||'')+'/'+(a.repo||'')+' '+(a.agent_branch||''))+' '+actProbeText(r.v),'success');
       if(r.v.accounts) renderActions(r.v); else loadActions();
-    }catch(e){ actionsNotice('添加失败：'+(e&&e.message?e.message:e),'danger'); }
+    }catch(e){ $('#actToken').value=''; actionsNotice('添加失败：'+(e&&e.message?e.message:e),'danger'); }
   }
   function actStatusEl(id){
     var card=document.querySelector('[data-act-card="'+CSS.escape(String(id))+'"]');
@@ -4808,6 +4875,77 @@ body.modal-open .content{overflow:hidden}
       else loadActions();
     }catch(e){ actShowDispatch(id,{status:'failed',error:e&&e.message?e.message:String(e)}); }
   }
+
+  // —— 登录账号 LoginFlow：单粘贴框，cookie 提交后清空、永不回显 ——
+  function lfNotice(text,kind){
+    var el=$('#lfNotice'); if(!el) return;
+    el.className='notice'+(kind?(' '+kind):'');
+    el.textContent=text||''; el.hidden=!text;
+  }
+  function lfMaskEmail(email){
+    var s=String(email||''); var at=s.indexOf('@');
+    if(at<=0) return s;
+    return s.charAt(0)+'***'+s.slice(at);
+  }
+  function renderLoginFlow(list){
+    var box=$('#lfCards'), sub=$('#loginflowsub');
+    if(!box) return;
+    list=Array.isArray(list)?list:[];
+    if(sub) sub.textContent=list.length?list.length+' 个账号':'';
+    if(!list.length){
+      box.innerHTML='<div class="empty-inline">尚无登录账号 — 粘贴 cookie 后点「登录并添加」。</div>';
+      return;
+    }
+    box.innerHTML=list.map(function(a){
+      var quota=(a.quota_percent!==undefined&&a.quota_percent!==null)?(a.quota_percent+'%'):(a.quota_text||'UNKNOWN');
+      var canary=a.canary==='pass'?'canary 通过':'canary '+esc(a.canary||'UNKNOWN');
+      return '<div class="act-card"><div class="act-head"><span class="act-name">'+esc(a.email?lfMaskEmail(a.email):a.id)+'</span>'
+        +'<span class="tl-muted">'+esc(a.auth_state||'unknown')+' · quota '+esc(quota)+' · '+canary+'</span></div>'
+        +'<div class="act-rows"><div class="act-row"><span>cred ref</span><span>'+esc(a.cred_ref||'')+'</span></div></div>'
+        +'<div class="act-ops"><button class="btn danger" type="button" data-lf-del="'+esc(a.id)+'">删除</button></div></div>';
+    }).join('');
+    box.querySelectorAll('[data-lf-del]').forEach(function(b){
+      b.addEventListener('click',async function(){
+        if(!confirm('删除登录账号 '+b.dataset.lfDel+'？vault 与 daemon 行一并移除。')) return;
+        var r=await actFetch('DELETE','api/loginflow/accounts/'+encodeURIComponent(b.dataset.lfDel));
+        if(!r.ok){ lfNotice((r.v&&r.v.error)||('删除失败 HTTP '+r.status),'danger'); return; }
+        lfNotice('已删除','success'); renderLoginFlow(r.v.accounts||[]);
+      });
+    });
+  }
+  async function loadLoginFlow(){
+    try{
+      var r=await actFetch('GET','api/loginflow/accounts');
+      if(!r.ok){ renderLoginFlow([]); lfNotice((r.v&&r.v.error)||('加载失败 HTTP '+r.status),'danger'); return; }
+      lfNotice('','');
+      if(r.v.bookmarklet&&$('#lfBookmarklet')) $('#lfBookmarklet').href=r.v.bookmarklet;
+      renderLoginFlow(r.v.accounts||[]);
+    }catch(e){ renderLoginFlow([]); lfNotice('加载失败：'+(e&&e.message?e.message:e),'danger'); }
+  }
+  async function lfAdd(){
+    var paste=($('#lfPaste')&&$('#lfPaste').value)||'';
+    if(!paste.trim()){ lfNotice('先粘贴 cookie','danger'); return; }
+    var btn=$('#lfAddBtn'); if(btn) btn.disabled=true;
+    try{
+      var r=await actFetch('POST','api/loginflow/accounts',{provider:'muse',channel:'paste',paste:paste});
+      if($('#lfPaste')) $('#lfPaste').value='';
+      if(!r.ok||r.v.ok===false){
+        var step=(r.v&&r.v.step)?('['+r.v.step+'] '):'';
+        if(r.v&&r.v.accounts) renderLoginFlow(r.v.accounts);
+        else if(r.v&&r.v.account) renderLoginFlow([r.v.account]);
+        lfNotice(step+((r.v&&r.v.error)||('添加失败 HTTP '+r.status)),'danger');
+        return;
+      }
+      var a=r.v.account||{};
+      lfNotice('已添加 '+(a.email?lfMaskEmail(a.email):a.id)+' · quota '+((a.quota_percent!==undefined&&a.quota_percent!==null)?a.quota_percent+'%':'UNKNOWN')+' · canary '+(a.canary==='pass'?'通过':a.canary),'success');
+      renderLoginFlow(r.v.accounts||[a]);
+    }catch(e){
+      if($('#lfPaste')) $('#lfPaste').value='';
+      lfNotice('添加失败：'+(e&&e.message?e.message:e),'danger');
+    }finally{ if(btn) btn.disabled=false; }
+  }
+  if($('#loginflowReload')) $('#loginflowReload').addEventListener('click',loadLoginFlow);
+  if($('#lfAddBtn')) $('#lfAddBtn').addEventListener('click',lfAdd);
   if($('#actionsReload')) $('#actionsReload').addEventListener('click',loadActions);
   if($('#actAddBtn')) $('#actAddBtn').addEventListener('click',actAdd);
   document.addEventListener('click',function(e){

@@ -117,8 +117,14 @@ func cmdFlagAudit(args []string) {
 	if len(args) > 0 && args[0] == "redkind-probe" {
 		fmt.Println(redkindProbeReport())
 	}
+	if len(args) > 0 && args[0] == "actions-relay-probe" {
+		fmt.Println(actionsRelayProbeReport(time.Now().UTC()))
+	}
 	if len(args) > 0 && args[0] == "flaky-probe" {
 		fmt.Println(flakyProbeReport())
+	}
+	if len(args) > 0 && args[0] == "pipeline-deploy-probe" {
+		fmt.Println(pipelineDeployProbeReport())
 	}
 	if len(args) > 0 && args[0] == "harness-probe" {
 		used, events, err := harnessProbe("ping")

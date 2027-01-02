@@ -3,9 +3,14 @@
 //
 // Design contract (container-memory-impl-20261216, second deployment; not part
 // of the first freeze):
-//   - Environment variables GOMEMLIMIT / GOGC always win. If either is set
-//     (even to an invalid value) we do not touch that runtime knob, so an
-//     operator can override or disable a default without rebuilding.
+//   - Environment variables GOMEMLIMIT / GOGC win when they carry a valid
+//     value or the explicit "off" disable, so an operator can override or
+//     disable a default without rebuilding (deployment env is the
+//     production authority; Apply is the bare-binary fallback). An empty,
+//     zero or malformed env value is not an operator decision: Apply falls
+//     back to the service default and flags InvalidEnv* so the caller can
+//     log it instead of silently running uncapped (dash-broker-memory-opt
+//     S2/S3).
 //   - Defaults are applied once at process start via runtime/debug before the
 //     service allocates its long-lived state.
 //   - Each service calls Apply with its own Defaults, so a service can be
@@ -47,35 +52,57 @@ type Result struct {
 	SkippedMemoryLimit bool
 	SkippedGC          bool
 	InvalidMemoryLimit bool
+	// InvalidEnvMemoryLimit / InvalidEnvGC mark a present-but-unusable
+	// GOMEMLIMIT / GOGC env value that fell back to the default.
+	InvalidEnvMemoryLimit bool
+	InvalidEnvGC          bool
 }
 
 // Apply sets the Go runtime memory defaults unless the corresponding
-// environment variable is present and non-empty.
+// environment variable carries a valid value or "off".
 func Apply(d Defaults) Result {
 	return apply(os.LookupEnv, d)
 }
 
 func apply(lookup func(string) (string, bool), d Defaults) Result {
 	r := Result{MemoryLimit: -1}
-	// 只要环境变量存在（哪怕为空或非法）就完全让位：运维可用显式设置
-	// 覆盖/关闭默认值，不需要改代码或重启参数。
-	if _, ok := lookup("GOMEMLIMIT"); ok {
+	// 部署 env 是生产权威：合法值或显式 off 让位；空/0/畸形不是运维
+	// 决策，回退服务默认并标 invalid_env，调用方留持久日志（S2/S3）。
+	if v, ok := lookup("GOMEMLIMIT"); ok && envWins(v, func(v string) bool { _, ok := ParseSize(v); return ok }) {
 		r.SkippedMemoryLimit = true
-	} else if strings.TrimSpace(d.MemoryLimit) != "" {
-		if n, ok := ParseSize(d.MemoryLimit); ok {
-			setMemoryLimit(n)
-			r.MemoryLimit = n
-		} else {
-			r.InvalidMemoryLimit = true
+	} else {
+		if ok {
+			r.InvalidEnvMemoryLimit = true
+		}
+		if strings.TrimSpace(d.MemoryLimit) != "" {
+			if n, ok := ParseSize(d.MemoryLimit); ok {
+				setMemoryLimit(n)
+				r.MemoryLimit = n
+			} else {
+				r.InvalidMemoryLimit = true
+			}
 		}
 	}
-	if _, ok := lookup("GOGC"); ok {
+	if v, ok := lookup("GOGC"); ok && envWins(v, func(v string) bool { n, err := strconv.Atoi(v); return err == nil && n > 0 }) {
 		r.SkippedGC = true
-	} else if d.GCPercent > 0 {
-		setGCPercent(d.GCPercent)
-		r.GCPercent = d.GCPercent
+	} else {
+		if ok {
+			r.InvalidEnvGC = true
+		}
+		if d.GCPercent > 0 {
+			setGCPercent(d.GCPercent)
+			r.GCPercent = d.GCPercent
+		}
 	}
 	return r
+}
+
+// envWins reports whether an env value is an operator decision Apply must
+// respect: the explicit "off" disable, or a value the knob's parser
+// accepts (positive size for GOMEMLIMIT, positive percent for GOGC).
+func envWins(v string, valid func(string) bool) bool {
+	v = strings.TrimSpace(v)
+	return strings.EqualFold(v, "off") || valid(v)
 }
 
 // ParseSize parses a byte size accepted by Go's GOMEMLIMIT syntax ("96MiB",
