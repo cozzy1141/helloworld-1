@@ -1,0 +1,97 @@
+{
+ "row_id": "ci-merge-ingest-bridge",
+ "author": "main-20270102",
+ "change_kind": "infra",
+ "scenarios": [
+  {
+   "id": "S1",
+   "kind": "happy",
+   "given": "ci-merge-ingest-bridge契约冻结(D0)",
+   "when": "影子并行判/写",
+   "then": "与keeper现行口径逐项对账零差,evidence_events写ci_merge_ingest_event;ci.ok/head_sha对齐口径不变,run success不算绿",
+   "red_cards": 0
+  },
+  {
+   "id": "S2",
+   "kind": "boundary",
+   "given": "样本临界/同input_hash重复",
+   "when": "推进判",
+   "then": "临界不提前转正,同输入只判一次",
+   "red_cards": 0
+  },
+  {
+   "id": "S3",
+   "kind": "error",
+   "given": "bridge故障/差分>0/红线触发",
+   "when": "判读",
+   "then": "故障域隔离keeper本地照常,差分进冲突队列,红线拒判",
+   "red_cards": 0
+  },
+  {
+   "id": "S4",
+   "kind": "wiring",
+   "given": "生产caller keeper tick",
+   "when": "真入口一轮",
+   "then": "一行聚合可指认,session执行与发包留Muse不变",
+   "red_cards": 0
+  },
+  {
+   "id": "S5",
+   "kind": "regression",
+   "given": "旧三门/收割口径",
+   "when": "回归路径",
+   "then": "拦派与销账口径零回归",
+   "red_cards": 0
+  },
+  {
+   "id": "S6",
+   "kind": "behavior",
+   "given": "keeper一行",
+   "when": "用户看汇报",
+   "then": "一行可指认ci-merge-ingest-bridge样本/差分/分期",
+   "red_cards": 0
+  },
+  {
+   "id": "S7",
+   "kind": "lifecycle",
+   "given": "状态文件->DB->指针化",
+   "when": "移除旧真相/恢复",
+   "then": "四问齐:keeper注册/主会话移除/移除后中性降级/epoch恢复零差",
+   "red_cards": 0
+  },
+  {
+   "id": "S8",
+   "kind": "presentation",
+   "given": "样本0/bridge不可达与差分>0",
+   "when": "读一行",
+   "then": "预期降级中性禁Error,差分>0才红带数值",
+   "red_cards": 0
+  }
+ ],
+ "trace": {
+  "S1": [
+   "test_S1_happy_shadow_zero_diff_ci_merge_ingest_event"
+  ],
+  "S2": [
+   "test_S2_boundary_same_input_hash_judged_once_no_early_promote"
+  ],
+  "S3": [
+   "test_S3_error_bridge_fault_isolated_diff_conflict_redline_refused"
+  ],
+  "S4": [
+   "test_S4_wiring_keeper_tick_one_line_aggregate"
+  ],
+  "S5": [
+   "test_S5_regression_legacy_harvest_unchanged"
+  ],
+  "S6": [
+   "test_S6_behavior_render_line_sample_diff_phase"
+  ],
+  "S7": [
+   "test_S7_lifecycle_source_questions_epoch_recovery_zero_diff"
+  ],
+  "S8": [
+   "test_S8_presentation_empty_neutral_diff_red_with_number"
+  ]
+ }
+}
