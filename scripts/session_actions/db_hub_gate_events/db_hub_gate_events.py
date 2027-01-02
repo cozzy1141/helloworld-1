@@ -1,42 +1,43 @@
 """keeper_gate_events append-only adjudication store (db-hub-gate-events)."""
 import sqlite3
+from contextlib import closing
+
+_SCHEMA = (
+ "CREATE TABLE IF NOT EXISTS keeper_gate_events(event_id TEXT PRIMARY KEY, input_hash TEXT UNIQUE, verdict TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)",
+ "CREATE TRIGGER IF NOT EXISTS keeper_gate_events_no_update BEFORE UPDATE ON keeper_gate_events BEGIN SELECT RAISE(ABORT,'append-only'); END",
+ "CREATE TRIGGER IF NOT EXISTS keeper_gate_events_no_delete BEFORE DELETE ON keeper_gate_events BEGIN SELECT RAISE(ABORT,'append-only'); END",
+)
 
 class GateEventStore:
     def __init__(self, db_path):
         self.db_path = db_path
-        con = sqlite3.connect(db_path)
-        con.execute("CREATE TABLE IF NOT EXISTS keeper_gate_events(event_id TEXT PRIMARY KEY, input_hash TEXT UNIQUE, verdict TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        con.execute("CREATE TRIGGER IF NOT EXISTS keeper_gate_events_no_update BEFORE UPDATE ON keeper_gate_events BEGIN SELECT RAISE(ABORT,'append-only'); END")
-        con.execute("CREATE TRIGGER IF NOT EXISTS keeper_gate_events_no_delete BEFORE DELETE ON keeper_gate_events BEGIN SELECT RAISE(ABORT,'append-only'); END")
-        con.commit(); con.close()
+        with closing(sqlite3.connect(db_path)) as con:
+            for stmt in _SCHEMA: con.execute(stmt)
+            con.commit()
+    def _one(self, sql, args=()):
+        with closing(sqlite3.connect(self.db_path)) as con:
+            return con.execute(sql, args).fetchone()
     def count(self):
-        con = sqlite3.connect(self.db_path)
-        n = con.execute("SELECT COUNT(*) FROM keeper_gate_events").fetchone()[0]
-        con.close(); return n
+        return self._one("SELECT COUNT(*) FROM keeper_gate_events")[0]
     def read_verdict(self, input_hash):
-        con = sqlite3.connect(self.db_path)
-        row = con.execute("SELECT verdict FROM keeper_gate_events WHERE input_hash=?", (input_hash,)).fetchone()
-        con.close(); return row[0] if row else None
+        row = self._one("SELECT verdict FROM keeper_gate_events WHERE input_hash=?", (input_hash,))
+        return row[0] if row else None
     def adjudicate_once(self, event_id, input_hash, verdict):
         existing = self.read_verdict(input_hash)
-        if existing is not None:
-            return {"verdict": existing, "reused": True, "log": f"keeper_gate_event_applied reused event_id={event_id} verdict={existing}"}
-        con = sqlite3.connect(self.db_path)
-        con.execute("INSERT OR IGNORE INTO keeper_gate_events(event_id,input_hash,verdict) VALUES(?,?,?)", (event_id, input_hash, verdict))
-        con.commit(); con.close()
-        return {"verdict": verdict, "reused": False, "log": f"keeper_gate_event_applied event_id={event_id} verdict={verdict}"}
+        reused = existing is not None
+        if not reused:
+            with closing(sqlite3.connect(self.db_path)) as con:
+                con.execute("INSERT OR IGNORE INTO keeper_gate_events(event_id,input_hash,verdict) VALUES(?,?,?)", (event_id, input_hash, verdict))
+                con.commit()
+            existing = verdict
+        return {"verdict": existing, "reused": reused,
+                "log": f"keeper_gate_event_applied{' reused' if reused else ''} event_id={event_id} verdict={existing}"}
     def reconcile_cache(self, cache):
-        out = dict(cache)
-        for h in list(out):
-            v = self.read_verdict(h)
-            if v is not None: out[h] = v
-        return out
+        return {h: (self.read_verdict(h) or v) for h, v in cache.items()}
     def report(self):
-        con = sqlite3.connect(self.db_path)
-        rows = con.execute("SELECT event_id,verdict FROM keeper_gate_events ORDER BY created_at,event_id").fetchall()
-        con.close()
-        if not rows: return "gate_events: none"
-        return " ".join(f"keeper_gate_event_applied event_id={e} verdict={v}" for e, v in rows)
+        with closing(sqlite3.connect(self.db_path)) as con:
+            rows = con.execute("SELECT event_id,verdict FROM keeper_gate_events ORDER BY created_at,event_id").fetchall()
+        return " ".join(f"keeper_gate_event_applied event_id={e} verdict={v}" for e, v in rows) or "gate_events: none"
 
 def adjudicate_once(store, event_id, input_hash, verdict):
     return store.adjudicate_once(event_id, input_hash, verdict)
