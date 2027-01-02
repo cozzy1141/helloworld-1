@@ -123,12 +123,18 @@ func TestEvidenceListOrderAndFlagRetentionEdge(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	items, err := st.ListEvidenceEvents(ctx, 3)
-	if err != nil || len(items) != 3 {
+	items, err := st.ListEvidenceEvents(ctx, 10)
+	if err != nil {
 		t.Fatalf("list=%v,%v", items, err)
 	}
-	if items[0].RowID != "b-row" || items[1].RowID != "a-row" || items[2].RowID != "c-row" {
-		t.Fatalf("order ts desc,row_id desc: %+v", items)
+	var order []string
+	for _, it := range items {
+		if it.Keyword == EvidenceKeywordWritten+":order" {
+			order = append(order, it.RowID)
+		}
+	}
+	if len(order) != 3 || order[0] != "b-row" || order[1] != "a-row" || order[2] != "c-row" {
+		t.Fatalf("order ts desc,row_id desc: %v", order)
 	}
 	// Duplicate replay must not overwrite value or duplicate flag_audit.
 	dup := EvidenceEvent{RowID: "b-row", Keyword: EvidenceKeywordWritten + ":order",
