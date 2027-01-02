@@ -25,7 +25,11 @@ import (
 )
 
 func main() {
-	// 不预设 GOMEMLIMIT/GOGC 自设帽；需要边界时由部署显式设置 env。
+	// 内存帽口径（dash-broker-memory-opt）：broker 预设
+	// GOMEMLIMIT=64MiB/GOGC=50（memopt.go memtune.Apply，部署 compose
+	// env 为生产权威、合法 env/off 自动让位）。回滚：env
+	// GOMEMLIMIT=off GOGC=100 重启，不需重构建。
+	applyBrokerMemtune()
 	cfgPath := flag.String("config", "", "path to cred-broker JSON config (required)")
 	dataAddr := flag.String("data-addr", "", "override data plane address (must be loopback)")
 	adminSock := flag.String("admin-socket", "", "override admin unix socket path")
@@ -87,8 +91,9 @@ func main() {
 		audit.SetFileEnabled(false)
 		log.Printf("cred-broker: legacy audit.jsonl disabled; unified cred_events is authoritative")
 	}
-	if err := store.SyncCapabilities(); err != nil {
-		log.Printf("cred-broker: capability unified-db sync deferred to spool: %v", err)
+	// 先 sync 全量审计投影、再 prune 过宽限期 caps（memopt.go 顺序硬约束）。
+	if _, err := syncThenPruneCaps(store); err != nil {
+		log.Printf("cred-broker: caps prune deferred (audit sink unavailable): %v", err)
 	}
 	log.Printf("cred-broker: unified cred events sink %v", credSink.Health())
 

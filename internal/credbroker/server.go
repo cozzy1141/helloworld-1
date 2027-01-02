@@ -51,16 +51,20 @@ type Server struct {
 	DirectFetch *DirectFetch
 
 	entries map[string]Entry
+
+	// startedAt backs admin /metrics uptime_s (zero in bare test Servers).
+	startedAt time.Time
 }
 
 func NewServer(store *Store, audit *AuditLog, entries map[string]Entry) *Server {
 	s := &Server{
-		Store:   store,
-		Audit:   audit,
-		Git:     NewGitRelay(store, audit, entries),
-		AI:      NewAIRelay(store, audit, entries),
-		API:     NewAPIRelay(store, audit, entries),
-		entries: entries,
+		startedAt: time.Now(),
+		Store:     store,
+		Audit:     audit,
+		Git:       NewGitRelay(store, audit, entries),
+		AI:        NewAIRelay(store, audit, entries),
+		API:       NewAIRelay(store, audit, entries),
+		entries:   entries,
 	}
 	s.DeleteMerged = newDeleteMerged(audit, entries, s.Git)
 	s.Promote = newPromote(audit, entries, s.Git)
@@ -261,6 +265,8 @@ func stripDataPrefix(h http.Handler) http.Handler {
 func (s *Server) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	// Memory/caps snapshot: admin socket only, never the data plane.
+	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/v1/capability", s.handleIssue)
 	// The runner verifies fresh handoffs locally through the admin socket.
 	// This is the same token-authenticated inspection as on the data plane.

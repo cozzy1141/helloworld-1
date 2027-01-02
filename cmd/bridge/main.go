@@ -70,7 +70,10 @@ func versionFull() string {
 }
 
 func main() {
-	// 不预设 GOMEMLIMIT/GOGC 自设帽；需要边界时由部署显式设置 env。
+	// 内存帽口径（dash-broker-memory-opt）：只有 dash 子命令预设
+	// GOMEMLIMIT=96MiB/GOGC=50（cmdDash 内 memtune.Apply，部署 compose
+	// env 为生产权威、合法 env/off 自动让位）；其余子命令不预设，
+	// 需要边界时由部署显式设置 env。回滚：env GOMEMLIMIT=off GOGC=100。
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(2)
