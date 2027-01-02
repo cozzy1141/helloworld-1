@@ -68,7 +68,7 @@ func apply(lookup func(string) (string, bool), d Defaults) Result {
 	r := Result{MemoryLimit: -1}
 	// 部署 env 是生产权威：合法值或显式 off 让位；空/0/畸形不是运维
 	// 决策，回退服务默认并标 invalid_env，调用方留持久日志（S2/S3）。
-	if v, ok := lookup("GOMEMLIMIT"); ok && envWins(v, func(v string) bool { _, ok := ParseSize(v); return ok }) {
+	if v, ok := lookup("GOMEMLIMIT"); ok && envWins(v, validMemoryLimitEnv) {
 		r.SkippedMemoryLimit = true
 	} else {
 		if ok {
@@ -83,7 +83,7 @@ func apply(lookup func(string) (string, bool), d Defaults) Result {
 			}
 		}
 	}
-	if v, ok := lookup("GOGC"); ok && envWins(v, func(v string) bool { n, err := strconv.Atoi(v); return err == nil && n > 0 }) {
+	if v, ok := lookup("GOGC"); ok && envWins(v, validGCEnv) {
 		r.SkippedGC = true
 	} else {
 		if ok {
@@ -96,6 +96,10 @@ func apply(lookup func(string) (string, bool), d Defaults) Result {
 	}
 	return r
 }
+
+func validMemoryLimitEnv(v string) bool { _, ok := ParseSize(v); return ok }
+
+func validGCEnv(v string) bool { n, err := strconv.Atoi(v); return err == nil && n > 0 }
 
 // envWins reports whether an env value is an operator decision Apply must
 // respect: the explicit "off" disable, or a value the knob's parser
