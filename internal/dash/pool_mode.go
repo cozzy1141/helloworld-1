@@ -44,6 +44,20 @@ func isRemovedProviderKey(key string) bool {
 	return strings.EqualFold(strings.TrimSpace(key), removedProviderKey)
 }
 
+// sourceBaseKey 剥掉信封源的聚合前缀（provider_status./three_pool.），
+// 得到池/源本体 key；Mode 与信封规范化共用同一口径。
+func sourceBaseKey(key string) string {
+	key = strings.ToLower(strings.TrimSpace(key))
+	for _, prefix := range []string{"provider_status.", "three_pool."} {
+		key = strings.TrimPrefix(key, prefix)
+	}
+	return key
+}
+
+func isRemovedSource(source string) bool {
+	return isRemovedProviderKey(sourceBaseKey(source))
+}
+
 // filterRemovedProviderCards 摘掉已移除源的旧卡（legacy backends.json /
 // DB components 残留）：kind/provider/provider_kind/runtime_kind 命中
 // 或名字以旧源名为前缀的卡不出明细，运营清配置后自然消失。
@@ -94,9 +108,7 @@ func ParsePoolModes(s string) PoolModes {
 // provider_status.<pool>=<pool>。nil/未列出 = active。
 func (m PoolModes) Mode(key string) SourceMode {
 	key = strings.ToLower(strings.TrimSpace(key))
-	if isRemovedProviderKey(key) ||
-		isRemovedProviderKey(strings.TrimPrefix(strings.TrimPrefix(key,
-			"provider_status."), "three_pool.")) {
+	if isRemovedSource(key) {
 		return SourceModeDisabled // 已移除源恒停用，配置不能复活
 	}
 	if m == nil {
@@ -133,13 +145,13 @@ func (m PoolModes) active(key string) bool { return m.Mode(key) == SourceModeAct
 //   - lane_queue 未初始化（文件不存在）是预期空态，标停用不红；
 //   - active 源原样（真故障 error/no_data/stale 不吞）。
 func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []DataSourceEnvelope {
-	if modes == nil {
-		return envs
-	}
 	out := make([]DataSourceEnvelope, 0, len(envs))
 	for _, e := range envs {
-		if isRemovedProviderKey(strings.TrimPrefix(strings.TrimPrefix(e.Source,
-			"provider_status."), "three_pool.")) {
+		if isRemovedSource(e.Source) {
+			continue // 已移除源信封恒摘除，与 modes 是否注入无关
+		}
+		if modes == nil {
+			out = append(out, e)
 			continue
 		}
 		mode := modes.Mode(e.Source)
