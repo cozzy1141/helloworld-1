@@ -50,3 +50,5 @@ scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路�
 | S6 | behavior | owner看keeper一行 | 阅读一行 | 可指认components比对与snapshot_age非epoch |
 | S7 | lifecycle | 组件移除/停用(mcp skew单独claim) | 运营决策移除组件 | 四问齐:谁注册/谁移除/移除后呈现UNKNOWN点名/恢复路径重部对账 |
 | S8 | presentation | 预期无数据组件 | 打开呈现面 | 中性UNKNOWN文案禁Error红字,真故障才红 |
+
+<!-- rerun: prior session run cancelled by concurrency supersede -->
