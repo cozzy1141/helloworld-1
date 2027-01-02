@@ -630,6 +630,15 @@ var taskBookField = map[string]*regexp.Regexp{
 	"executor":        regexp.MustCompile(`(?m)^executor:\s*(\S+)\s*$`),
 }
 
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
 func taskBookValue(taskBook, key string) string {
 	m := taskBookField[key].FindStringSubmatch(taskBook)
 	if m == nil {
@@ -647,14 +656,8 @@ func bddGateVerdict(taskBook string, env envelopeBDD) (string, string) {
 	if taskBookValue(taskBook, "scenario_ref") == "" && env.ScenarioRef == "" {
 		return env.Verdict, "" // legacy: no scenario_ref, not gated
 	}
-	author := env.Author
-	if author == "" {
-		author = taskBookValue(taskBook, "scenario_author")
-	}
-	executor := env.Executor
-	if executor == "" {
-		executor = taskBookValue(taskBook, "executor")
-	}
+	author := firstNonEmpty(env.Author, taskBookValue(taskBook, "scenario_author"))
+	executor := firstNonEmpty(env.Executor, taskBookValue(taskBook, "executor"))
 	var reasons []string
 	if env.ScenarioCount <= 0 {
 		reasons = append(reasons, fmt.Sprintf("scenario_count=%d", env.ScenarioCount))
