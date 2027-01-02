@@ -939,6 +939,9 @@ func (c *Collector) Snapshot() Snapshot {
 		out.DBReadShadow = &rep
 		c.logDBReadShadow(&rep)
 	}
+	// 已移除源呈现面脱敏唯一出口（fix3）：历史行兼容读不改库，
+	// 信封全文不下发已移除源字样；queue/lane_queue 未观测在此同口径标停用。
+	sanitizeSnapshotRemovedSource(&out, c.cfg.PoolModes)
 	return out
 }
 
