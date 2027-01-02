@@ -69,9 +69,13 @@ func TestProviderStatusEnvelopeMissingColabPoolNotOK(t *testing.T) {
 	if !strings.Contains(agg.Detail, "missing=colab") {
 		t.Fatalf("聚合明细应指出缺 colab 池: %q", agg.Detail)
 	}
-	// 已观测到的 kaggle 仍保留真实新鲜度，不能因缺池丢掉年龄口径。
-	if agg.AgeS == nil {
-		t.Fatalf("部分观测时聚合仍应带已观测源的新鲜度: %+v", agg)
+	// 期望池只剩 colab 且缺失：聚合未观测、不借历史 kaggle.json 的
+	// 新鲜度伪造年龄。
+	if agg.Observed || agg.AgeS != nil {
+		t.Fatalf("缺 colab 时聚合应未观测且无年龄: %+v", agg)
+	}
+	if strings.Contains(agg.Detail, "missing=colab,kaggle") {
+		t.Fatalf("聚合明细不得再列 kaggle 为期望池: %q", agg.Detail)
 	}
 
 	colabEnv := envelopeBySource(t, snap.DataSources, "provider_status.colab")
@@ -91,10 +95,9 @@ func TestProviderStatusEnvelopeMissingColabPoolNotOK(t *testing.T) {
 		t.Fatalf("缺源明细应指明 colab.json: %q", colabEnv.Detail)
 	}
 
-	kaggleEnv := envelopeBySource(t, snap.DataSources, "provider_status.kaggle")
-	if kaggleEnv.Status != DataSourceStatusOK || !kaggleEnv.Observed || kaggleEnv.AgeS == nil {
-		t.Fatalf("在源 kaggle 条目应 ok 且带年龄: %+v", kaggleEnv)
-	}
+	// 历史 kaggle.json 在源也不出信封、不出池。
+	requireNoEnvelope(t, snap.DataSources, "provider_status.kaggle")
+	requireNoOverviewPool(t, snap.Overview, OverviewPoolKaggle)
 }
 
 func TestProviderStatusEnvelopeAllPoolsPresentOK(t *testing.T) {
@@ -111,7 +114,8 @@ func TestProviderStatusEnvelopeAllPoolsPresentOK(t *testing.T) {
 	if strings.Contains(agg.Detail, "missing=") {
 		t.Fatalf("齐池聚合不应标缺池: %q", agg.Detail)
 	}
-	for _, pool := range []string{OverviewPoolColab, OverviewPoolKaggle} {
+	// 期望池只剩 colab：colab 条目/池 ok，历史 kaggle 文件不出信封/池。
+	for _, pool := range []string{OverviewPoolColab} {
 		env := envelopeBySource(t, snap.DataSources, "provider_status."+pool)
 		if env.Status != DataSourceStatusOK || !env.Observed || env.AgeS == nil {
 			t.Fatalf("齐池时 %s 条目应 ok 且带年龄: %+v", pool, env)
@@ -121,4 +125,6 @@ func TestProviderStatusEnvelopeAllPoolsPresentOK(t *testing.T) {
 			t.Fatalf("齐池时概览 %s 不应标缺源: %+v", pool, p)
 		}
 	}
+	requireNoEnvelope(t, snap.DataSources, "provider_status.kaggle")
+	requireNoOverviewPool(t, snap.Overview, OverviewPoolKaggle)
 }
