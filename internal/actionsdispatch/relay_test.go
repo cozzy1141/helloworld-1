@@ -1,6 +1,15 @@
 package actionsdispatch
 
 import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -173,5 +182,70 @@ func TestParallelLimitFormula(t *testing.T) {
 	}
 	if r = ParallelLimit(500, 1000, 3, 0.7); r.Limit != 1 {
 		t.Fatalf("floor min %+v", r)
+	}
+}
+
+// S4 wiring: envelope 执行机样本经 Dispatcher 全链入账号投影, parallel
+// 上限样本不足保持 UNKNOWN; successor 派发任务书带 checkpoint 重建上下文。
+func TestDispatchSuccessorWiringAndRunnerSample(t *testing.T) {
+	var pushedBook string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case r.Method == http.MethodPut && strings.Contains(p, "/contents/tasks/"):
+			var body struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			raw, _ := base64.StdEncoding.DecodeString(body.Content)
+			pushedBook = string(raw)
+			w.WriteHeader(201)
+			fmt.Fprint(w, `{"commit":{"sha":"abc123head"}}`)
+		case strings.Contains(p, "/actions/runs") && !strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, `{"workflow_runs":[{"id":4242,"status":"completed","conclusion":"success","head_sha":"abc123head","html_url":"https://example/run/4242"}]}`)
+		case strings.HasSuffix(p, "/artifacts"):
+			fmt.Fprint(w, `{"artifacts":[{"id":7,"name":"session-relay-1","archive_download_url":"http://`+r.Host+`/dl/7"}]}`)
+		case p == "/dl/7":
+			var buf bytes.Buffer
+			zw := zip.NewWriter(&buf)
+			fw, _ := zw.Create("envelope.json")
+			fmt.Fprint(fw, `{"task_id":"relay-1","verdict":"done","runner_mem_total_mb":16000,"runner_mem_avail_mb":14000,"runner_cpu_cores":4,"session_rss_peak_mb":1000}`)
+			_ = zw.Close()
+			_, _ = w.Write(buf.Bytes())
+		default:
+			w.WriteHeader(404)
+		}
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	store := NewStore(filepath.Join(t.TempDir(), "a.json"))
+	if _, err := store.Add(testAccount("cozzy1141")); err != nil {
+		t.Fatal(err)
+	}
+	d := &Dispatcher{Store: store, GitHubBase: srv.URL, PollInterval: time.Millisecond, MaxPolls: 5,
+		ResolveToken: func(ctx context.Context, ref, repo, branch string) (string, error) { return "tok", nil }}
+	res, err := d.DispatchSuccessor(context.Background(), "relay-1", "# task\nDo it.", *relayCP())
+	if err != nil || res.Verdict != "done" {
+		t.Fatalf("res=%+v err=%v", res, err)
+	}
+	if !strings.Contains(pushedBook, "relay_checkpoint") || !strings.Contains(pushedBook, "不要重做") {
+		t.Fatalf("successor task book lacks checkpoint context:\n%s", pushedBook)
+	}
+	if res.Runner == nil || res.Runner.MemAvailMB != 14000 || res.Runner.SessionRSSPeakMB != 1000 {
+		t.Fatalf("runner sample not in result: %+v", res.Runner)
+	}
+	if res.ParallelLimit == nil || res.ParallelLimit.State != "UNKNOWN" {
+		t.Fatalf("single sample must stay UNKNOWN: %+v", res.ParallelLimit)
+	}
+	list, _ := store.List()
+	a := list[0]
+	if a.LastRunnerMemAvailMB == nil || *a.LastRunnerMemAvailMB != 14000 ||
+		a.LastSessionRSSPeakMB == nil || *a.LastSessionRSSPeakMB != 1000 ||
+		a.LastParallelLimitState != "UNKNOWN" || a.RunnerSamples != 1 {
+		t.Fatalf("account projection missing runner sample: %+v", a)
+	}
+	if _, err := d.DispatchSuccessor(context.Background(), "relay-1", "# task", Checkpoint{}); err == nil {
+		t.Fatal("blank checkpoint successor dispatched")
 	}
 }
