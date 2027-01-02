@@ -70,6 +70,7 @@ type Store struct {
 	path        string
 	now         func() time.Time
 	caps        map[string]*Capability // token sha256 -> record
+	prunedTotal int64                  // cumulative Prune deletions (store_prune.go)
 	dirty       bool
 	capSink     CapabilitySink
 	revokeHooks []func(*Capability)

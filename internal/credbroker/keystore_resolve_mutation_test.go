@@ -151,13 +151,13 @@ func TestMutGitHubActionsValidateKeyInput(t *testing.T) {
 	empty := mutActionsInput("github/x")
 	empty.Kind = ""
 	if _, err := validateKeyInput(empty); err == nil ||
-		!strings.Contains(err.Error(), "needs a kind (git|ai|api|site|github-actions)") {
+		!strings.Contains(err.Error(), "needs a kind (git|ai|api|site|github-actions|login-session)") {
 		t.Fatalf("empty kind err=%v", err)
 	}
 	unknown := mutActionsInput("github/x")
 	unknown.Kind = "actions"
 	if _, err := validateKeyInput(unknown); err == nil ||
-		!strings.Contains(err.Error(), `unknown kind "actions" (git|ai|api|site|github-actions)`) {
+		!strings.Contains(err.Error(), `unknown kind "actions" (git|ai|api|site|github-actions|login-session)`) {
 		t.Fatalf("unknown kind err=%v", err)
 	}
 	// Put stores the defaulted op and metadata carries no secret.
@@ -239,7 +239,7 @@ func TestMutResolveDenyTableExactCodesAndAudit(t *testing.T) {
 		{"kind uppercase", mutResolveBody("github/cozzy1141", "GitHub-Actions", "cozzy1141/helloworld-1", "refs/heads/feature-agent-test"), 403, "resolve-kind-not-allowed"},
 		{"entry missing", mutResolveBody("github/ghost", "github-actions", "cozzy1141/helloworld-1", "refs/heads/feature-agent-test"), 404, "entry-not-found"},
 		{"entry empty name", mutResolveBody("", "github-actions", "cozzy1141/helloworld-1", "refs/heads/feature-agent-test"), 404, "entry-not-found"},
-		{"entry is git kind", mutResolveBody("git/http", "github-actions", "acme/demo", "refs/heads/fix/x"), 403, "entry-kind-not-github-actions"},
+		{"entry is git kind", mutResolveBody("git/http", "github-actions", "acme/demo", "refs/heads/fix/x"), 403, "entry-kind-mismatch"},
 		{"repo outside", mutResolveBody("github/cozzy1141", "github-actions", "evil/repo", "refs/heads/feature-agent-test"), 403, "repo-or-ref-outside-policy"},
 		{"repo case differs", mutResolveBody("github/cozzy1141", "github-actions", "Cozzy1141/helloworld-1", "refs/heads/feature-agent-test"), 403, "repo-or-ref-outside-policy"},
 		{"repo trailing space", mutResolveBody("github/cozzy1141", "github-actions", "cozzy1141/helloworld-1 ", "refs/heads/feature-agent-test"), 403, "repo-or-ref-outside-policy"},
