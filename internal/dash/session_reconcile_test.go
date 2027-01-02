@@ -515,11 +515,12 @@ func TestRefreshReconcilesRegistryTranscriptsRelayAndCodeg(t *testing.T) {
 	if snap.CodegConnections == nil || !snap.CodegConnections.Known || snap.CodegConnections.Count == nil || *snap.CodegConnections.Count != 3 {
 		t.Fatalf("codeg 连接按 UUID 去重后应 3: %+v", snap.CodegConnections)
 	}
-	if snap.SessionReconcile == nil || snap.SessionReconcile.OK ||
-		!snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
-		t.Fatalf("transcript-enriched overview agrees with Codeg but independent event count does not: %+v", snap.SessionReconcile)
+	// fix2: numeric 双正差值（事件 2 vs codeg 3）是诊断不红。
+	if snap.SessionReconcile == nil || !snap.SessionReconcile.OK ||
+		snap.SessionReconcile.Mismatch || snap.SessionReconcile.Degraded {
+		t.Fatalf("numeric both-positive delta must be diagnostic only: %+v", snap.SessionReconcile)
 	}
-	if got := snap.SessionReconcile.Sources[0].ByPool; got[OverviewPoolColab] != 1 || got["kaggle"] != 1 {
+	if got := snap.SessionReconcile.Sources[0].ByPool; got[OverviewPoolColab] != 1 || got[OverviewPoolDevice] != 1 {
 		t.Fatalf("快照深拷贝后 by_pool 应保留事件源多池拆分: %+v", got)
 	}
 	if d := snap.SessionReconcile.Checks[0].Delta; d == nil || *d != -1 {

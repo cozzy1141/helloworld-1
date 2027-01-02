@@ -148,8 +148,8 @@ func TestLoadSessionMetricsFromLifecycleEvents(t *testing.T) {
 	if got["colab"].Minutes != 2 || got["colab"].LossMin != 1/3.0 {
 		t.Fatalf("colab durations = %+v", got["colab"])
 	}
-	if got["modelscope"].Completed != 0 || got["modelscope"].Minutes != 1 {
-		t.Fatalf("modelscope failure = %+v", got["modelscope"])
+	if got["modelscope-cn"].Completed != 0 || got["modelscope-cn"].Minutes != 1 {
+		t.Fatalf("modelscope failure = %+v", got["modelscope-cn"])
 	}
 }
 
