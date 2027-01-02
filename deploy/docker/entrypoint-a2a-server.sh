@@ -25,7 +25,7 @@ SERVER_BIN="${A2A_SERVER_BIN:-/usr/local/bin/a2a-server}"
 # 容器内路径：state volume 已把宿主 ~/.local/state/bridge 以同路径挂进来。
 STATE_DIR=/home/bridge/.local/state/bridge
 tokenfile="${A2A_BEARER_TOKEN_FILE:-$STATE_DIR/a2a/bearer-token}"
-acpcommand="${A2A_ACP_COMMAND:-/opt/bridge/acp-bun/claude-agent-acp}"
+acpcommand="${A2A_ACP_COMMAND:-/opt/bridge/pi-acp-pkg/dist/index.js}"
 acpenvfile="${A2A_ACP_ENV_FILE:-$STATE_DIR/a2a/acp.env}"
 keyfile="${A2A_SIGNING_KEY_FILE:-$STATE_DIR/a2a-file-store-signing.key}"
 
@@ -73,7 +73,7 @@ if [ "$#" -gt 0 ]; then
   :
 else
   addr="${A2A_ADDR:-127.0.0.1:18993}"
-  backend="${A2A_BACKEND:-claude}"
+  backend="${A2A_BACKEND:-pi}"
   kind="${A2A_RUNTIME_KIND:-control}"
   rid="${A2A_RUNTIME_ID:-control-1}"
   taskdir="${A2A_TASK_STORE_DIR:-$STATE_DIR/a2a/taskstore}"
@@ -116,19 +116,19 @@ else
   log "bearer token: inline -bearer-token (不建议：值会出现在 argv/ps；生产请用 -bearer-token-file)"
 fi
 
-# ---- ACP adapter（强制；镜像内已带 /opt/bridge/acp-bun/claude-agent-acp） ----
+# ---- loader：manifest 对账装 agent/mcp/skill 到卷（默认 pi 零下载） ----
+if [ -f /usr/local/bin/executor_loader.py ]; then
+  python3 /usr/local/bin/executor_loader.py || die "executor loader reconcile failed (see image_pi_only_loader_reject)"
+fi
+
+# ---- ACP adapter（强制；镜像内已带 pi-acp） ----
 if ! has_flag -acp-command "$@"; then
   set -- "$@" -acp-command "$acpcommand"
 fi
 effective_acp_command="$(flag_value -acp-command "$@" || true)"
 [ -n "$effective_acp_command" ] || die "-acp-command 给定了但没有值"
 if [ ! -x "$effective_acp_command" ]; then
-  die "ACP adapter 不可执行：$effective_acp_command
-  a2a-server 必须用真实 ACP adapter 才能服务 turn。control 镜像在构建时把
-  executor 阶段已校验过的 claude-agent-acp 发布包复制到 /opt/bridge/acp-bun，
-  它需要宿主的 glibc（compose 已挂 /lib64、/lib/x86_64-linux-gnu、/etc/ld.so.cache）。
-  处理：用仓库 Dockerfile 的 control target 重建镜像（不要手工改容器内文件），
-  或显式传 -acp-command 指向镜像内/只读挂载进来的 adapter。"
+  die "ACP adapter 不可执行：$effective_acp_command（默认 pi-acp 在 base 层；claude 等可选 agent 先在 executor.yaml 启用由 loader 装卷，或显式传 -acp-command）"
 fi
 log "acp adapter: $effective_acp_command"
 
@@ -147,7 +147,7 @@ if [ ! -e "$effective_acp_env" ]; then
   else
     log "WARNING: ACP adapter env 文件不存在且无法创建：$effective_acp_env"
   fi
-  log "WARNING: 真实 ACP turn 需要把凭据（如 ANTHROPIC_AUTH_TOKEN/ANTHROPIC_BASE_URL）写进该文件（0600）；在此之前 sendMessage 会失败，但 /healthz 与 AgentCard 正常"
+  log "WARNING: 真实 ACP turn 需要把 pi provider 凭据写进该文件（0600）；在此之前 sendMessage 会失败，但 /healthz 与 AgentCard 正常"
 fi
 [ -r "$effective_acp_env" ] || die "ACP adapter env 文件不可读：$effective_acp_env（应为 0600，容器内 uid 1000 可读）"
 if [ -s "$effective_acp_env" ]; then
@@ -158,7 +158,7 @@ fi
 
 # 可选：确保 HOME 与 -cwd 指向可写目录（read_only rootfs + state volume）。
 if [ -n "${HOME:-}" ]; then
-  mkdir -p "$HOME" 2>/dev/null || log "WARNING: HOME 不可创建：$HOME（adapter/claude 可能无法写配置）"
+  mkdir -p "$HOME" 2>/dev/null || log "WARNING: HOME 不可创建：$HOME（adapter 可能无法写配置）"
 fi
 effective_cwd="$(flag_value -cwd "$@" || true)"
 if [ -n "$effective_cwd" ]; then

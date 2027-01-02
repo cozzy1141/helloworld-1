@@ -109,7 +109,9 @@ class ControlSlimStageTest(unittest.TestCase):
 
     def test_full_control_retained_for_a2a(self):
         self.assertIn("FROM ${BRIDGE_BASE_IMAGE} AS control", self.control)
-        for needle in ("/opt/bridge/acp-bun/claude-agent-acp",
+        # pi-only (2027-01-02): a2a defaults pi-acp from base layer,
+        # claude is a disabled executor.yaml manifest item, not baked.
+        for needle in ("/opt/bridge/pi-acp-pkg/dist/index.js",
                        "/usr/local/bin/a2a-server",
                        "/usr/local/bin/acp-remote"):
             self.assertIn(needle, self.control, needle)
@@ -121,7 +123,7 @@ class DockerWorkflowTest(unittest.TestCase):
         cls.text = DOCKER_YML.read_text(encoding="utf-8")
 
     def test_matrix_includes_control_slim(self):
-        self.assertIn("target: [relay, executor, lane, control, control-slim]",
+        self.assertIn("target: [relay, executor, lane, control, control-slim, dash, broker, mcp]",
                       self.text)
         # image name derives from matrix target -> helloworld-bridge-control-slim
         self.assertIn("helloworld-bridge-${{ matrix.target }}", self.text)
