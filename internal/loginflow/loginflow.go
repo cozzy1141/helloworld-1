@@ -120,21 +120,30 @@ func ParseCapture(raw string, allowedDomains []string, now time.Time) (Capture, 
 	// session that can never canary. Header format has no domain metadata
 	// and stays provider-scoped, proved by the adapter auth check instead.
 	if cap.Format != "header" {
-		for _, want := range allowedDomains {
-			found := false
-			for _, ck := range cap.Cookies {
-				if domainAllowed(ck.Domain, []string{want}) {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return Capture{}, stepErr("domain", "missing-domain",
-					"缺 %s 域的 cookie，请确认导出包含全部登录域", want)
-			}
+		if missing := missingRequiredDomain(cap, allowedDomains); missing != "" {
+			return Capture{}, stepErr("domain", "missing-domain",
+				"缺 %s 域的 cookie，请确认导出包含全部登录域", missing)
 		}
 	}
 	return cap, nil
+}
+
+// missingRequiredDomain returns the first required domain with no cookie,
+// or "" when every required domain is present.
+func missingRequiredDomain(cap Capture, required []string) string {
+	for _, want := range required {
+		present := false
+		for _, ck := range cap.Cookies {
+			if domainAllowed(ck.Domain, []string{want}) {
+				present = true
+				break
+			}
+		}
+		if !present {
+			return want
+		}
+	}
+	return ""
 }
 
 func domainAllowed(domain string, allowed []string) bool {
