@@ -14,6 +14,8 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -134,6 +136,143 @@ def _freeze_list(workspace, paths):
 
 
 
+# provider fallback 链 (2027-01-02): gptload 主 -> cpa 备 -> 本地 subagent 标记。
+# subq 与 -1214 永不入链 (parse 时剔除)。凭据只经 Actions secret env 名引用:
+# SESSION_PI_API_KEY 主 / SESSION_PI_API_KEY_FALLBACK 备, cpa baseUrl 经
+# SESSION_CPA_BASE_URL 注入 (缺失记 missing_config 逐级切, 不崩不编造地址)。
+DEFAULT_PROVIDER_CHAIN = ("gptload/deepseek-v4.1-flash,"
+                          "cpa/deepseek-v4.1-flash,local-subagent")
+PROVIDER_SPECS = {
+    "gptload": {"base_url": "https://load.stickland.top/v1",
+                "base_env": "SESSION_GPTLOAD_BASE_URL",
+                "key_env": "SESSION_PI_API_KEY"},
+    "cpa": {"base_url": "", "base_env": "SESSION_CPA_BASE_URL",
+            "key_env": "SESSION_PI_API_KEY_FALLBACK"},
+}
+FORBIDDEN_CHAIN_TOKENS = ("subq", "-1214")
+
+
+def parse_provider_chain(chain):
+    """逗号链 -> [{provider,model}]; subq/-1214 剔除, 去重, 封顶 3。"""
+    out, seen = [], set()
+    for tok in (chain or "").split(","):
+        tok = tok.strip()
+        if not tok or any(bad in tok for bad in FORBIDDEN_CHAIN_TOKENS):
+            continue
+        provider, _, model = tok.partition("/")
+        provider = provider.strip()
+        if not provider or provider in seen:
+            continue
+        seen.add(provider)
+        out.append({"provider": provider,
+                    "model": model.strip() or "deepseek-v4.1-flash"})
+        if len(out) >= 3:
+            break
+    return out
+
+
+def _classify_http(status):
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "rate_limited"
+    if status >= 500:
+        return "upstream"
+    return "bad_request"
+
+
+def preflight_one(entry, env, opener=None, timeout=20):
+    """真实小 chat+tool 探活一个 provider, 返回 classification。
+    ok 须 200 且 choices 带 content 或 tool_calls; 空响应=empty_response。"""
+    provider = entry["provider"]
+    if provider == "local-subagent":
+        return "local_subagent_marker"
+    spec = PROVIDER_SPECS.get(provider)
+    if spec is None:
+        return "unknown_provider"
+    base = (env.get(spec["base_env"]) or spec["base_url"]).rstrip("/")
+    if not base:
+        return "missing_config"
+    key = env.get(spec["key_env"]) or ""
+    if not key:
+        return "missing_secret"
+    body = json.dumps({
+        "model": entry["model"], "max_tokens": 8,
+        "messages": [{"role": "user", "content": "ping"}],
+        "tools": [{"type": "function", "function": {
+            "name": "ping", "description": "ping",
+            "parameters": {"type": "object", "properties": {}}}}],
+    }).encode()
+    req = urllib.request.Request(
+        base + "/chat/completions", data=body, method="POST",
+        headers={"Content-Type": "application/json",
+                 "Authorization": "Bearer " + key,
+                 "User-Agent": "pi/1.0",
+                 "x-opencode-session": "00000000-0000-4000-8000-000000000001"})
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        return _classify_http(e.code)
+    except (TimeoutError, urllib.error.URLError) as e:
+        return "timeout" if isinstance(e, TimeoutError) or \
+            "timed out" in str(e).lower() else "upstream"
+    try:
+        data = json.loads(raw or b"{}")
+        msg = (data.get("choices") or [{}])[0].get("message") or {}
+    except Exception:
+        return "empty_response"
+    if msg.get("content") or msg.get("tool_calls"):
+        return "ok"
+    return "empty_response"
+
+
+def preflight_chain(chain, env, opener=None, timeout=20):
+    """按链逐级探活, 首个 ok 生效; 全挂 effective='' (含本地标记尾项)。
+    返回 envelope provider 字段: primary/effective/attempts/
+    fallback_reason/error_class。"""
+    entries = parse_provider_chain(chain) or parse_provider_chain(
+        DEFAULT_PROVIDER_CHAIN)
+    attempts, effective, eff_model = [], "", ""
+    for entry in entries:
+        cls = preflight_one(entry, env, opener=opener, timeout=timeout)
+        attempts.append({"provider": entry["provider"],
+                         "classification": cls})
+        if cls == "ok":
+            effective, eff_model = entry["provider"], entry["model"]
+            break
+    primary = entries[0]["provider"] if entries else ""
+    failed = [a for a in attempts if a["classification"] not in
+              ("ok", "local_subagent_marker")]
+    reason = ""
+    if effective and effective != primary:
+        reason = ";".join(a["provider"] + ":" + a["classification"]
+                          for a in failed)
+    elif not effective:
+        reason = "provider_all_down:" + ";".join(
+            a["provider"] + ":" + a["classification"] for a in attempts)
+    return {"primary": primary, "effective": effective,
+            "effective_model": eff_model, "attempts": attempts,
+            "fallback_reason": reason,
+            "error_class": failed[-1]["classification"] if failed else ""}
+
+
+def write_pi_provider_config(provider, model, env):
+    """生效 provider 写 pi models/settings (apiKey 只写 env 名引用)。"""
+    spec = PROVIDER_SPECS[provider]
+    base = (env.get(spec["base_env"]) or spec["base_url"]).rstrip("/")
+    agent_dir = os.path.join(os.path.expanduser("~"), ".pi", "agent")
+    os.makedirs(agent_dir, exist_ok=True)
+    models = {"providers": {provider: {
+        "baseUrl": base, "api": "openai-completions",
+        "apiKey": spec["key_env"], "models": [{"id": model}]}}}
+    with open(os.path.join(agent_dir, "models.json"), "w") as f:
+        json.dump(models, f)
+    with open(os.path.join(agent_dir, "settings.json"), "w") as f:
+        json.dump({"defaultProvider": provider, "defaultModel": model}, f)
+
+
 def valid_task_id(task_id):
     return bool(TASK_ID_RE.match(task_id or ""))
 
@@ -157,7 +296,7 @@ def resolve_task_ref(workspace, task_ref):
 
 def dispatch_payload(task_id, task_ref, mode, model, timeout_min,
                      phase="", owner="", base_sha="", then_hash="",
-                     change_kind="infra", ref="feature-agent-test"):
+                     change_kind="infra", ref="feature-agent-test", provider_chain=""):
     if not valid_task_id(task_id):
         raise ValueError("invalid task_id")
     if phase and phase not in PHASES:
@@ -168,6 +307,7 @@ def dispatch_payload(task_id, task_ref, mode, model, timeout_min,
         "owner": owner or "", "base_sha": base_sha or "",
         "then_hash": then_hash or "",
         "change_kind": change_kind or "infra",
+        "provider_chain": provider_chain or DEFAULT_PROVIDER_CHAIN,
         "timeout_minutes": str(cap_timeout(timeout_min))}}
 
 
@@ -231,7 +371,7 @@ def _blocked(out_dir, base, reason):
 
 def run(task_id, mode, task_ref, workspace, out_dir, env=None,
         model="", timeout_min=60, phase="", owner="", base_sha="",
-        then_hash="", change_kind="infra"):
+        then_hash="", change_kind="infra", provider_chain="", opener=None):
     env = os.environ if env is None else env
     base = build_envelope(task_id, mode, "blocked", owner=owner,
                           base_sha=base_sha, then_hash=then_hash,
@@ -250,8 +390,17 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
                                "finished_at": _now()})
     if mode != "pi":
         return _blocked(out_dir, base, "unknown mode: " + mode)
-    if not env.get("SESSION_PI_API_KEY"):
-        return _blocked(out_dir, base, "missing secret SESSION_PI_API_KEY")
+    provider = preflight_chain(provider_chain or DEFAULT_PROVIDER_CHAIN,
+                               env, opener=opener)
+    base = {**base, "provider": provider}
+    if not provider["effective"]:
+        reason = "provider_all_down"
+        if any(a["classification"] == "missing_secret"
+               for a in provider["attempts"]):
+            reason += ": missing secret SESSION_PI_API_KEY"
+        return _blocked(out_dir, base, reason)
+    write_pi_provider_config(provider["effective"],
+                             model or provider["effective_model"], env)
     prompt = ""
     if task_path and os.path.isfile(task_path):
         with open(task_path, errors="replace") as f:
@@ -263,9 +412,8 @@ def run(task_id, mode, task_ref, workspace, out_dir, env=None,
         return _blocked(out_dir, base, reason)
     prompt = phase_prompt(phase, prompt)
     os.makedirs(out_dir, exist_ok=True)
-    cmd = ["pi", "-p", prompt]
-    if model:
-        cmd[1:1] = ["--model", model]
+    cmd = ["pi", "-p", prompt, "--provider", provider["effective"],
+           "--model", model or provider["effective_model"]]
     try:
         proc = subprocess.run(cmd, cwd=workspace, capture_output=True,
                               text=True, timeout=cap_timeout(timeout_min) * 60,
@@ -323,7 +471,8 @@ def _smoke_worker(i):
 
 def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
                  model="", timeout_min=60, task_ref="", phase="",
-                 owner="", base_sha="", then_hash="", change_kind="infra"):
+                 owner="", base_sha="", then_hash="", change_kind="infra",
+                 provider_chain=""):
     """单 job 内多 pi 并行: 瓶颈 CPU/API 并发, 非内存. smoke 量测, pi 真跑."""
     env = os.environ if env is None else env
     parallel = max(1, min(int(parallel), 32))
@@ -333,17 +482,19 @@ def run_parallel(task_id, mode, parallel, workspace, out_dir, env=None,
             workers = list(ex.map(_smoke_worker, range(parallel)))
         verdict = "smoke_ok"
     elif mode == "pi":
-        if not env.get("SESSION_PI_API_KEY"):
+        provider = preflight_chain(provider_chain or DEFAULT_PROVIDER_CHAIN, env)
+        if not provider["effective"]:
             return _blocked(out_dir, build_envelope(
-                task_id, mode, "blocked",
+                task_id, mode, "blocked", provider=provider,
                 **_row(owner, base_sha, then_hash, change_kind)),
-                "missing secret SESSION_PI_API_KEY")
+                "provider_all_down")
         def one(i):
             sub = os.path.join(out_dir, f"w{i}")
             e = run(f"{task_id}-w{i}", "pi", task_ref, workspace, sub,
                     env=env, model=model, timeout_min=timeout_min,
                     phase=phase, owner=owner, base_sha=base_sha,
-                    then_hash=then_hash, change_kind=change_kind)
+                    then_hash=then_hash, change_kind=change_kind,
+                    provider_chain=provider_chain)
             return {"worker": i,
                     "rc": 0 if e["verdict"] in ("红", "绿", "蓝") else 1,
                     "verdict": e["verdict"]}
@@ -397,6 +548,7 @@ def main(argv=None):
     ap.add_argument("--base-sha", default="")
     ap.add_argument("--then-hash", default="")
     ap.add_argument("--change-kind", default="infra")
+    ap.add_argument("--provider-chain", default="")
     a = ap.parse_args(argv)
     if a.mode == "canary":
         env = canary_sweep(a.task_id, [1, 2, 4, 8, 16, 32],
@@ -408,12 +560,14 @@ def main(argv=None):
                            task_ref=a.task_ref, phase=a.phase,
                            owner=a.owner, base_sha=a.base_sha,
                            then_hash=a.then_hash,
-                           change_kind=a.change_kind)
+                           change_kind=a.change_kind,
+                           provider_chain=a.provider_chain)
     else:
         env = run(a.task_id, a.mode, a.task_ref, a.workspace, a.out_dir,
                   model=a.model, timeout_min=a.timeout_minutes,
                   phase=a.phase, owner=a.owner, base_sha=a.base_sha,
-                  then_hash=a.then_hash, change_kind=a.change_kind)
+                  then_hash=a.then_hash, change_kind=a.change_kind,
+                  provider_chain=a.provider_chain)
     print(json.dumps(env, ensure_ascii=False))
     return 0 if env["verdict"] in ("smoke_ok", "红", "绿", "蓝") else 1
 
