@@ -27,3 +27,5 @@ sha256 6f497b60b4be71bdbf3617c5848f23daeb1d1457163879639f7fa937cf28e119, 21/21 �
 如别名表驱动、公共 helper 提取), 测全绿; 无蓝明示 no_blue 理由。
 写完运行 python3 -m unittest discover -s scripts/session_actions/deploy_drift -v
 须全绿, 回复列重构点+测试结果+实现 sha256。不要改其他文件, 不要提交 __pycache__。
+
+<!-- retrigger 2 -->
