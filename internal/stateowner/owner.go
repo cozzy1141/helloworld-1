@@ -29,6 +29,7 @@ const (
 	relayPath        = "/v1/relay"
 	deployCanaryPath = "/v1/deploy-canary"
 	dashCollectPath  = "/v1/dash-collect"
+	evidencePath     = "/v1/evidence-event"
 	maxCanaryBody    = 64 << 10
 	maxCanaryReply   = 1 << 20
 	maxCanaryList    = 8 << 20
@@ -65,6 +66,22 @@ func Serve(ctx context.Context, socket string, opts bridgedb.Options) error {
 	defer store.Close()
 	if store.DegradedReason() != "" {
 		return bridgedb.ErrSchemaTooNew
+	}
+	// Enable/wiring entrance (evidence-events-table): self-report flag
+	// states + wiring at this revision, deduped by revision. Best-effort:
+	// evidence failure must not block the single writer from serving.
+	{
+		flags := map[string]string{}
+		for _, name := range []string{bridgedb.EnableEnv, bridgedb.WriteEnv, bridgedb.ReadEnv} {
+			v := os.Getenv(name)
+			if v == "" {
+				v = "unset"
+			}
+			flags[name] = v
+		}
+		if err := store.RecordStartupEvidence(startup, "stateowner", opts.Version, flags); err != nil {
+			log.Printf("state owner: startup evidence failed: %v", err)
+		}
 	}
 	// Same-path backup retention hook: if a deploy/migration wrote a
 	// bridge.db.bak-pre* backup before starting the owner, verify the newest
@@ -134,6 +151,8 @@ func (h *ownerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveDeployCanary(w, r)
 	case dashCollectPath:
 		h.serveDashCollect(w, r)
+	case evidencePath:
+		h.serveEvidenceEvent(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -200,24 +219,9 @@ func (h *ownerHandler) recordCanary(ctx context.Context, in bridgedb.DeployCanar
 func (h *ownerHandler) serveDeployCanary(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		values, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
-			http.Error(w, "invalid query", http.StatusBadRequest)
+		limit, ok := parseLimitQuery(w, r)
+		if !ok {
 			return
-		}
-		limit := 20
-		for key := range values {
-			if key != "limit" {
-				http.Error(w, "unknown query parameter", http.StatusBadRequest)
-				return
-			}
-		}
-		if raw := values.Get("limit"); raw != "" {
-			limit, err = strconv.Atoi(raw)
-			if err != nil || limit < 1 || limit > 200 {
-				http.Error(w, "limit must be 1..200", http.StatusBadRequest)
-				return
-			}
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		defer cancel()
@@ -323,6 +327,107 @@ func (h *ownerHandler) serveDashCollect(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+type evidenceResult struct {
+	Inserted bool                  `json:"inserted"`
+	Event    bridgedb.EvidenceEvent `json:"event"`
+}
+
+type evidenceListResult struct {
+	Results []bridgedb.EvidenceEvent `json:"results"`
+}
+
+func (h *ownerHandler) recordEvidence(ctx context.Context, in bridgedb.EvidenceEvent) (bool, error) {
+	select {
+	case h.writer <- struct{}{}:
+		defer func() { <-h.writer }()
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	return h.store.AppendEvidenceEvent(ctx, in)
+}
+
+// serveEvidenceEvent is the typed evidence write/read path for dash
+// (evidence-events-table): dash never opens a second SQLite writer when the
+// owner socket is configured; it posts one bounded EvidenceEvent here.
+func (h *ownerHandler) serveEvidenceEvent(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		limit, ok := parseLimitQuery(w, r)
+		if !ok {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		items, err := h.store.ListEvidenceEvents(ctx, limit)
+		if err != nil {
+			http.Error(w, "evidence read unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if items == nil {
+			items = []bridgedb.EvidenceEvent{}
+		}
+		writeJSON(w, evidenceListResult{Results: items})
+	case http.MethodPost:
+		if r.URL.RawQuery != "" {
+			http.Error(w, "unexpected query", http.StatusBadRequest)
+			return
+		}
+		if r.Header.Get("Content-Type") != "application/json" {
+			http.Error(w, "expected application/json", http.StatusUnsupportedMediaType)
+			return
+		}
+		var in bridgedb.EvidenceEvent
+		if err := decodeJSON(http.MaxBytesReader(w, r.Body, maxCanaryBody), &in); err != nil {
+			code := http.StatusBadRequest
+			var size *http.MaxBytesError
+			if errors.As(err, &size) {
+				code = http.StatusRequestEntityTooLarge
+			}
+			http.Error(w, "invalid evidence event request", code)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		inserted, err := h.recordEvidence(ctx, in)
+		switch {
+		case errors.Is(err, bridgedb.ErrInvalid):
+			http.Error(w, "invalid evidence event", http.StatusBadRequest)
+		case err != nil:
+			http.Error(w, "evidence write unavailable", http.StatusServiceUnavailable)
+		default:
+			writeJSON(w, evidenceResult{Inserted: inserted, Event: in})
+		}
+	default:
+		w.Header().Set("Allow", "GET, POST")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// parseLimitQuery parses the shared ?limit=1..200 list parameter (default
+// 20); any other query key is rejected. It writes the 400 itself.
+func parseLimitQuery(w http.ResponseWriter, r *http.Request) (int, bool) {
+	values, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, "invalid query", http.StatusBadRequest)
+		return 0, false
+	}
+	limit := 20
+	for key := range values {
+		if key != "limit" {
+			http.Error(w, "unknown query parameter", http.StatusBadRequest)
+			return 0, false
+		}
+	}
+	if raw := values.Get("limit"); raw != "" {
+		limit, err = strconv.Atoi(raw)
+		if err != nil || limit < 1 || limit > 200 {
+			http.Error(w, "limit must be 1..200", http.StatusBadRequest)
+			return 0, false
+		}
+	}
+	return limit, true
+}
+
 func decodeJSON(r io.Reader, dst any) error {
 	d := json.NewDecoder(r)
 	d.DisallowUnknownFields()
@@ -414,6 +519,33 @@ func (c *Client) CollectDash(ctx context.Context, in bridgedb.DashSnapshot) (bri
 	return out, err
 }
 
+// RecordEvidenceEvent writes one evidence row through the single-writer
+// owner. It reports whether the row was newly inserted (dedupe replay=false).
+func (c *Client) RecordEvidenceEvent(ctx context.Context, in bridgedb.EvidenceEvent) (bool, error) {
+	var out evidenceResult
+	err := c.call(ctx, http.MethodPost, evidencePath, &in, &out, maxCanaryReply)
+	return out.Inserted, err
+}
+
+// ListEvidenceEvents reads recent evidence rows from the owner.
+func (c *Client) ListEvidenceEvents(ctx context.Context, limit int) ([]bridgedb.EvidenceEvent, error) {
+	if limit < 0 || limit > 200 {
+		return nil, bridgedb.ErrInvalid
+	}
+	path := evidencePath
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
+	var envelope evidenceListResult
+	if err := c.call(ctx, http.MethodGet, path, nil, &envelope, maxCanaryList); err != nil {
+		return nil, err
+	}
+	if envelope.Results == nil {
+		envelope.Results = []bridgedb.EvidenceEvent{}
+	}
+	return envelope.Results, nil
+}
+
 // ListDeployCanary reads recent deploy canary results from the owner.
 func (c *Client) ListDeployCanary(ctx context.Context, limit int) ([]bridgedb.DeployCanaryResult, error) {
 	if limit < 0 || limit > 200 {
@@ -440,7 +572,7 @@ func (c *Client) call(ctx context.Context, method, path string, in, out any, max
 		if err != nil {
 			return err
 		}
-		if len(raw) > maxCanaryBody && path == deployCanaryPath {
+		if len(raw) > maxCanaryBody && (path == deployCanaryPath || path == evidencePath) {
 			return bridgedb.ErrInvalid
 		}
 		if len(raw) > bridgedb.MaxRelaySnapshotBytes && path == relayPath {
