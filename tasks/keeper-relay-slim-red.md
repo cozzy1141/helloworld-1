@@ -43,3 +43,4 @@ scenarios全文:
 | S6 | behavior | 查relay状态 | 打开呈现面 | 截图可指认diff_count/report_hash |
 | S7 | lifecycle | D3转正/回滚 | 关闭relay恢复本地判定 | 四问齐不丢轮 |
 | S8 | presentation | 无影子记录预期空态 | 打开呈现面 | 中性文案禁Error红字 |
+<!-- retrigger: session-cancel-fix-20270102 concurrency group per-sha -->
