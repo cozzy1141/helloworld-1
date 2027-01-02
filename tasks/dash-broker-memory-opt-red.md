@@ -34,3 +34,4 @@ red_cards: 0
 | S8 | presentation | /metrics内存面与预期无数据态(如尚无prune发生/空caps) | 打开dash概览并请求/metrics | metrics内存数为真实数不假0;预期无数据中性呈现禁Error红字,真故障才红 |
 
 rerun: 2027-01-02T19:52 provider_all_down retry
+rerun: 2027-01-02T20:01 owner-feae9da9 provider-recovered-check
