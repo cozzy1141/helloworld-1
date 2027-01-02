@@ -32,6 +32,6 @@ func Judge(m map[string]Entry, name, sha string) string {
 
 // Prunable reports whether an image payload may be pruned; the
 // keep-2 whitelist (pi + loader) is never deleted.
-func Prunable(name string) bool {
-	return name != "pi" && name != "loader"
-}
+var keep2 = map[string]bool{"pi": true, "loader": true}
+
+func Prunable(name string) bool { return !keep2[name] }
