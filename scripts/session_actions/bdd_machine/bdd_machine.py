@@ -10,13 +10,14 @@ _EXEMPT_STATES = {"blue", "red", "ready", "蓝", "红"}
 
 
 def compute_then_hash(scenarios):
-    normalized = []
-    for item in scenarios or []:
-        normalized.append({
+    normalized = [
+        {
             "id": item.get("id"),
             "kind": item.get("kind"),
             "then": (item.get("then") or "").strip(),
-        })
+        }
+        for item in (scenarios or [])
+    ]
     raw = json.dumps(
         normalized,
         ensure_ascii=False,
@@ -32,69 +33,80 @@ def _today_iso(today=None):
     return str(today)
 
 
+def _int_or_none(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _count(bdd):
+    return _int_or_none(bdd.get("scenario_count")) or 0
+
+
+def _trace_ok(bdd):
+    bound = _int_or_none(bdd.get("trace_bound"))
+    total = _int_or_none(bdd.get("trace_total"))
+    return bound is not None and total is not None and bound >= total
+
+
+def _author_ok(row):
+    author = row.get("scenario_author")
+    return bool(author) and author != row.get("owner")
+
+
+def _hash_ok(row):
+    expected = row.get("then_hash")
+    scenarios = row.get("scenarios")
+    if not expected or not isinstance(scenarios, list):
+        return False
+    return compute_then_hash(scenarios) == expected
+
+
+def _gate_codes(row):
+    bdd = row.get("bdd") or {}
+    codes = []
+    if _count(bdd) <= 0:
+        codes.append("R13")
+    if not _trace_ok(bdd):
+        codes.append("R13")
+    if not _author_ok(row):
+        codes.append("R13")
+    if not _hash_ok(row):
+        codes.append("R11")
+    return sorted(set(codes))
+
+
+def _is_legacy_exempt(row, today):
+    until = row.get("bdd_exempt_until")
+    return bool(until) and today <= str(until)
+
+
 def bdd_gate(row, today=None):
     today = _today_iso(today)
-    scenario_ref = row.get("scenario_ref")
-
-    if not scenario_ref:
-        until = row.get("bdd_exempt_until")
-        if until and today <= str(until):
+    if not row.get("scenario_ref"):
+        if _is_legacy_exempt(row, today):
             return {"ok": True, "codes": [], "exempt": True}
         return {"ok": False, "codes": ["R13"]}
 
-    codes = []
-    bdd = row.get("bdd") or {}
-    if "scenario_count" in bdd:
-        try:
-            count = int(bdd.get("scenario_count"))
-        except (TypeError, ValueError):
-            count = 0
-    else:
-        count = 0
-    if count <= 0:
-        codes.append("R13")
+    codes = _gate_codes(row)
+    return {"ok": not codes, "codes": codes}
 
-    bound = bdd.get("trace_bound")
-    total = bdd.get("trace_total")
-    if bound is None or total is None:
-        codes.append("R13")
-    else:
-        try:
-            if int(bound) < int(total):
-                codes.append("R13")
-        except (TypeError, ValueError):
-            codes.append("R13")
 
-    author = row.get("scenario_author")
-    owner = row.get("owner")
-    if not author or author == owner:
-        codes.append("R13")
-
-    expected_hash = row.get("then_hash")
-    scenarios = row.get("scenarios")
-    if not expected_hash or not isinstance(scenarios, list):
-        codes.append("R11")
-    elif compute_then_hash(scenarios) != expected_hash:
-        codes.append("R11")
-
-    if codes:
-        return {"ok": False, "codes": sorted(set(codes))}
-    return {"ok": True, "codes": []}
+def _row_states(row):
+    return {
+        str(row.get(k, "")).strip().lower()
+        for k in ("status", "color", "phase")
+        if row.get(k) is not None
+    }
 
 
 def migrate_exempt(rows, today=None):
     migrated = []
     for row in rows or []:
-        states = {
-            str(row.get(k, "")).strip().lower()
-            for k in ("status", "color", "phase")
-            if row.get(k) is not None
-        }
-        if not (states & _EXEMPT_STATES):
+        if not (_row_states(row) & _EXEMPT_STATES):
             continue
-        if row.get("scenario_ref"):
-            continue
-        if row.get("bdd_no_exempt") is True:
+        if row.get("scenario_ref") or row.get("bdd_no_exempt") is True:
             continue
         row["bdd_exempt_until"] = EXEMPT_UNTIL
         migrated.append(row.get("id"))
