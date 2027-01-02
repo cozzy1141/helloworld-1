@@ -7,6 +7,8 @@ records pipeline_merged events on the persistent event surface, and exposes
 the neutral queue presentation plus lifecycle source metadata.
 """
 
+TERMINAL_STATES = ("merged", "kicked_red")
+
 
 class Candidate(object):
     """A pull-request candidate entering the merge queue."""
@@ -39,7 +41,7 @@ class MergeQueue(object):
     # -- queue membership -------------------------------------------------
     def enqueue(self, candidate):
         self._history.append(candidate)
-        if candidate.state not in ("merged", "kicked_red"):
+        if candidate.state not in TERMINAL_STATES:
             candidate.state = "queued"
         return candidate
 
@@ -53,40 +55,33 @@ class MergeQueue(object):
             return [{"pr": c.pr, "action": "waiting"} for c in pending]
 
         actions = []
-        merged_this_cycle = False
+        merged = False
         for candidate in pending:
             if candidate.combination_red:
                 candidate.state = "kicked_red"
-                actions.append({
-                    "pr": candidate.pr,
-                    "action": "kick",
-                    "reason": "combination red",
-                    "state": candidate.state,
-                })
-            elif not merged_this_cycle:
+                actions.append(self._action(candidate, "kick",
+                                            reason="combination red"))
+            elif merged:
+                actions.append(self._action(candidate, "rebase_reverify"))
+            else:
                 candidate.state = "merged"
                 self._emit_merged(candidate)
-                actions.append({
-                    "pr": candidate.pr,
-                    "action": "merge",
-                    "state": candidate.state,
-                })
-                merged_this_cycle = True
-            else:
-                candidate.state = "queued"
-                actions.append({
-                    "pr": candidate.pr,
-                    "action": "rebase_reverify",
-                    "state": candidate.state,
-                })
+                actions.append(self._action(candidate, "merge"))
+                merged = True
         return actions
+
+    @staticmethod
+    def _action(candidate, action, **extra):
+        record = {"pr": candidate.pr, "action": action,
+                  "state": candidate.state}
+        record.update(extra)
+        return record
 
     def manual_merge(self, candidate):
         if candidate not in self._history:
             self._history.append(candidate)
         candidate.state = "merged"
-        event = self._emit_merged(candidate)
-        return event
+        return self._emit_merged(candidate)
 
     def _emit_merged(self, candidate):
         event = {
@@ -114,39 +109,34 @@ class MergeQueue(object):
         return "\n".join(lines)
 
     # -- lifecycle --------------------------------------------------------
-    def register_source(self, source, registered_by, resume_path):
-        self._source = {
+    @staticmethod
+    def _source_record(source):
+        return {
             "source": source,
-            "registered_by": registered_by,
+            "registered_by": None,
             "disabled_by": None,
-            "resume_path": resume_path,
+            "resume_path": None,
         }
+
+    def register_source(self, source, registered_by, resume_path):
+        self._source = self._source_record(source)
+        self._source.update(registered_by=registered_by,
+                            resume_path=resume_path)
         return dict(self._source)
 
     def disable(self, disabled_by, reason=None):
         self._disabled = True
-        if self._source is not None:
-            self._source["disabled_by"] = disabled_by
-            self._source["disable_reason"] = reason
-            return dict(self._source)
-        return {
-            "source": None,
-            "registered_by": None,
-            "disabled_by": disabled_by,
-            "resume_path": None,
-            "disable_reason": reason,
-        }
+        record = self._source if self._source is not None \
+            else self._source_record(None)
+        record.update(disabled_by=disabled_by, disable_reason=reason)
+        return dict(record)
 
     def enable(self):
         self._disabled = False
         return {"enabled": True, "source": self._source}
 
     def unregister_source(self, source):
-        record = dict(self._source) if self._source is not None else {
-            "source": source,
-            "registered_by": None,
-            "disabled_by": None,
-            "resume_path": None,
-        }
+        record = self._source if self._source is not None \
+            else self._source_record(source)
         self._source = None
-        return record
+        return dict(record)
