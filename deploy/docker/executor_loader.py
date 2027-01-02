@@ -44,14 +44,15 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("manifest must be a mapping with items[]")
     return data
 
-def config_hash(manifest: dict) -> str:
-    items = [i for i in manifest["items"] if i.get("enabled")]
-    canon = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+def _canonical_hash(obj) -> str:
+    canon = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canon.encode()).hexdigest()
 
+def config_hash(manifest: dict) -> str:
+    return _canonical_hash([i for i in manifest["items"] if i.get("enabled")])
+
 def item_hash(item: dict) -> str:
-    canon = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canon.encode()).hexdigest()
+    return _canonical_hash(item)
 
 def safe_extract(tar_path: Path, dest: Path) -> None:
     with tarfile.open(tar_path) as tf:

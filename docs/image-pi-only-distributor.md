@@ -79,3 +79,15 @@ prune Keep-2：deploy 同轮只删无引用且超 Keep-2 的旧 tag，白名单
 一个 manifest agent 并调用成功 + 卸载回默认 pi + evidence_events
 image_pi_only_loader_applied。PR merge/镜像体积/pi session verdict=done
 只是蓝，L2+L3 真行才 done。
+
+## grep 全量补充（402 文件：deploy/.github/internal-agents/a2a/actionsdispatch）
+
+- a2a 代码已有 BackendPi（internal/a2aserver/card.go），切 pi 非新造后端；
+  BackendClaude 枚举保留（manifest 启用 claude 时仍可用）。
+- 宿主侧 claude 面不属镜像 payload、保留：bridge claude shim、claude-bridge/
+  claude-sched、codeg adapter noresume、transcript-sync/disk-retention 的
+  ~/.claude 数据面、sched.json claude 权重、executor.env.example preflight
+  /opt/bridge/bin/claude（宿主挂载）、npm-claim/acp_bun_preflight.sh（宿主
+  提取校验，manifest 装卷后指向卷路径即可）。
+- 文档残留（不阻塞，顺手清）：README.control-compose.md a2a 段、
+  .cnb.yml acp-bun 注释（CNB 已退役）、control.env.example 已随本行改。
