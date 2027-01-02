@@ -1,4 +1,5 @@
 phase: blue
+then_hash: b990134bb66e7134b95195bf539b458638e3973c47334010fe9b5cfbd1a53307
 # pipeline-gate-events-wire — 蓝阶段任务书
 
 - 行 id: `pipeline-gate-events-wire`，phase: blue（更优实现：重构去冗余/合并简化，测一字不改全绿）
