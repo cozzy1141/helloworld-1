@@ -13,7 +13,7 @@ import (
 //
 // 为什么在服务端算而不是让前端从 backends 随手相加：
 //   - 在线/离线、隐藏排除、同 URL 别名去重必须和卡片列表同源；
-//   - 概览必须覆盖全部池（local + Colab 租约 + Kaggle + 设备），
+//   - 概览必须覆盖全部池（local + Colab 租约 + 设备），
 //     不能只看到 backends.json 里的设备卡；
 //   - 任一池有探活失败的卡片时显式标 Incomplete，不能把未知容量静默当 0。
 //
@@ -27,7 +27,7 @@ import (
 // max_sessions 来自调度策略 max_local_cli 或租约/providers 上报。
 // /v1/health.resumable_sessions 含冻结/排队但仍保留的会话，不占当前槽位，
 // 不用作概览的“会话占用”分母/分子。
-const overviewSessionScope = "live session 口径：sessions.jsonl 按 SID/连接态归并 + 磁盘转录增长（mtime 新鲜且尾部非 turn_end/仅 usage_update，按 UUID 去重）并集，排除 DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID；按池 Colab/Kaggle/本地拆分；exec active/max_jobs 单列，不与会话混算"
+const overviewSessionScope = "live session 口径：sessions.jsonl 按 SID/连接态归并 + 磁盘转录增长（mtime 新鲜且尾部非 turn_end/仅 usage_update，按 UUID 去重）并集，排除 DISCONNECT/RETRY/MIGRATE 淘汰的旧 SID；按池 Colab/本地拆分；exec active/max_jobs 单列，不与会话混算"
 
 const (
 	OverviewPoolColab  = "colab"
@@ -38,14 +38,12 @@ const (
 
 var overviewPoolOrder = []string{
 	OverviewPoolColab,
-	OverviewPoolKaggle,
 	OverviewPoolLocal,
 	OverviewPoolDevice,
 }
 
 var overviewPoolLabels = map[string]string{
 	OverviewPoolColab:  "Colab 租约",
-	OverviewPoolKaggle: "Kaggle",
 	OverviewPoolLocal:  "本地",
 	OverviewPoolDevice: "设备",
 }
@@ -53,8 +51,8 @@ var overviewPoolLabels = map[string]string{
 // OverviewPool 是单个供给池的概览拆分。所有数值只统计该池内在线、
 // 可见、经 URL 去重后的卡片；Offline 只用于解释缺口的来源。
 type OverviewPool struct {
-	Pool               string `json:"pool"`
-	Label              string `json:"label"`
+	Pool  string `json:"pool"`
+	Label string `json:"label"`
 	// Mode 是运行模式 active|cold_standby|disabled（单一配置，见 pool_mode.go）。
 	Mode               string `json:"mode,omitempty"`
 	Online             int    `json:"online"`
@@ -162,8 +160,8 @@ type overviewSources struct {
 	Registry                 *SessionRegistry
 	Providers                []ProviderStatus
 	CheckColabProviderSource bool
-	// CheckKaggleProviderSource 与 colab 对称：kaggle.json 缺失/过期时
-	// 概览必须显式标 missing/stale，而不是静默记 0。
+	// CheckKaggleProviderSource 已废弃（kaggle-removal batch2）：保留字段
+	// 兼容旧 caller，恒忽略，不产生池/信封。
 	CheckKaggleProviderSource bool
 	DataSources               []DataSourceEnvelope
 	Reconcile                 *SessionReconciliation
@@ -187,8 +185,6 @@ func (s overviewSources) providerSourceChecked(pool string) bool {
 	switch pool {
 	case OverviewPoolColab:
 		return s.CheckColabProviderSource
-	case OverviewPoolKaggle:
-		return s.CheckKaggleProviderSource
 	}
 	return false
 }
@@ -198,8 +194,6 @@ func providerPoolDisplayName(pool string) string {
 	switch pool {
 	case OverviewPoolColab:
 		return "Colab"
-	case OverviewPoolKaggle:
-		return "Kaggle"
 	}
 	return pool
 }
@@ -306,6 +300,10 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 	for _, rep := range reps {
 		b := rep.card
 		pool := overviewPoolOf(b)
+		if pool == OverviewPoolKaggle {
+			// kaggle-removal: 历史卡兼容读不崩，不进聚合/不出池。
+			continue
+		}
 		p := &ov.Pools[poolIdx[pool]]
 		p.Deduplicated += rep.deduped
 		ov.Deduplicated += rep.deduped
@@ -346,12 +344,12 @@ func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSum
 		}
 	}
 
-	// 每池会话数据源的新鲜度与降级状态（colab 与 kaggle 对称，缺一不可）：
+	// 每池会话数据源的新鲜度与降级状态：
 	//   - provider-status/<pool>.json 缺失且无任何会话信号时是 no_data，
 	//     必须显式标 DataSourceMissing，不能静默显示可信的 0；
 	//   - provider-status 已观测但 updated_at 超过新鲜窗口时是 stale，
 	//     数值是最后已知值，显式标 DataSourceStale 并置 Incomplete；
-	//   - 有 provider-status 时 age 取该文件 updated_at（colab/kaggle 同口径）；
+	//   - 有 provider-status 时 age 取该文件 updated_at；
 	//   - 整池探活失败（online=0 且 failed>0）时是 error 而不是可信的 0。
 	now := src.Now
 	if now <= 0 {
@@ -559,8 +557,6 @@ func supplyPoolForOverview(pool string) string {
 	switch pool {
 	case OverviewPoolColab:
 		return supplyread.PoolColab
-	case OverviewPoolKaggle:
-		return supplyread.PoolKaggle
 	case OverviewPoolLocal:
 		return supplyread.PoolResident
 	default:
