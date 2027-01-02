@@ -77,5 +77,33 @@
    "when": "打开 keeper 一行",
    "then": "预期无数据中性禁Error;仅超限/对账差红并带数值"
   }
- ]
+ ],
+ "trace": {
+  "S1": [
+   "test_harvest_incremental_cursor_keyword_and_zero_drift",
+   "test_bundle_unbundle_zstd_roundtrip_nonempty"
+  ],
+  "S2": [
+   "test_harvest_daily_boundary_500_501_and_empty_delta"
+  ],
+  "S3": [
+   "test_harvest_quarantine_isolation_and_idempotent_replay"
+  ],
+  "S4": [
+   "test_harvest_result_shape_supports_keeper_db_segment",
+   "test_reconcile_six_dimensions_all_equal_and_missing_keys_zero"
+  ],
+  "S5": [
+   "test_legacy_replay_same_batch_matches_cursor_without_reapply"
+  ],
+  "S6": [
+   "test_harvest_result_shape_supports_keeper_db_segment"
+  ],
+  "S7": [
+   "test_cursor_lifecycle_restore_resumes_without_gap_or_duplicate"
+  ],
+  "S8": [
+   "test_expected_empty_is_neutral_and_alert_only_on_overlimit"
+  ]
+ }
 }
