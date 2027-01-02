@@ -27,6 +27,12 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: inputs.mode == 'pi'
         with: {node-version: "22"}
+      - name: cache pi install (executor.yaml config-hash)
+        if: inputs.mode == 'pi'
+        uses: actions/cache@1bd1e32a3b5fa7d2be24d5f4a218729fe8a55c95 # v4
+        with:
+          path: ~/.npm
+          key: pi-${{ hashFiles('deploy/docker/executor.yaml') }}
       - name: install pi (pi mode only)
         if: inputs.mode == 'pi'
         run: npm install -g @mariozechner/pi-coding-agent

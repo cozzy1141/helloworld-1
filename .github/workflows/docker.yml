@@ -23,7 +23,7 @@
 #
 # Auth uses the automatic GITHUB_TOKEN (permissions: packages: write below);
 # no PAT or repository secret is needed. The build only pulls public
-# resources (golang image, claude-agent-acp GitHub release, pi-acp from npm),
+# resources (golang image, pi-acp from npm; claude/opencode are manifest installs),
 # and .dockerignore keeps secrets and env files out of the image.
 #
 # Artifact reuse (2026-12-27): compile single job builds 10 binaries once
@@ -166,7 +166,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [relay, executor, lane, control, control-slim]
+        target: [relay, executor, lane, control, control-slim, dash, broker, mcp]
     steps:
       - name: Check out
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -235,7 +235,6 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
-            BRIDGE_BASE_IMAGE=ghcr.io/stickland1101/bridge-acp-base@sha256:c167cd376bfed73a50afe75c8819675a0ef517e0e91905f126104dced45b0823
           cache-from: |
             type=registry,ref=ghcr.io/${{ github.repository_owner }}/helloworld-bridge-${{ matrix.target }}:buildcache
             type=gha,scope=bridge-${{ matrix.target }}
@@ -262,7 +261,6 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
-            BRIDGE_BASE_IMAGE=ghcr.io/stickland1101/bridge-acp-base@sha256:c167cd376bfed73a50afe75c8819675a0ef517e0e91905f126104dced45b0823
           cache-from: type=gha,scope=bridge-${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=bridge-${{ matrix.target }},ignore-error=true
           provenance: false
