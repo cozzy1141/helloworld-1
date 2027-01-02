@@ -44,7 +44,7 @@ func checkOverviewSums(t *testing.T, ov *OverviewSummary) {
 	if ov.Online != online || ov.Offline != offline || ov.Total != total ||
 		ov.Active != active || ov.MaxJobs != maxJobs ||
 		ov.Sessions != sessions || ov.MaxSessions != maxSess {
-		t.Fatalf("总计必须等于四池拆分之和: ov=%+v sums={online:%d offline:%d total:%d active:%d maxJobs:%d sessions:%d maxSess:%d}",
+		t.Fatalf("总计必须等于三池拆分之和: ov=%+v sums={online:%d offline:%d total:%d active:%d maxJobs:%d sessions:%d maxSess:%d}",
 			ov, online, offline, total, active, maxJobs, sessions, maxSess)
 	}
 	if ov.Total != ov.Online+ov.Offline {
@@ -60,17 +60,17 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 		{Name: "edge-1", Kind: "server", URL: "http://127.0.0.1:19020", OK: true, Active: 2, MaxJobs: 6, Sessions: 2, MaxSessions: 6},
 	}
 	ov := aggregateOverview(cards)
-	if len(ov.Pools) != 4 {
-		t.Fatalf("应固定输出四池拆分，得到 %+v", ov.Pools)
+	if len(ov.Pools) != 3 {
+		t.Fatalf("应固定输出三池拆分（kaggle 已移除），得到 %+v", ov.Pools)
 	}
-	wantOrder := []string{OverviewPoolColab, OverviewPoolKaggle, OverviewPoolLocal, OverviewPoolDevice}
+	wantOrder := []string{OverviewPoolColab, OverviewPoolLocal, OverviewPoolDevice}
 	for i, want := range wantOrder {
 		if ov.Pools[i].Pool != want {
 			t.Fatalf("池顺序[%d]=%q 期望 %q", i, ov.Pools[i].Pool, want)
 		}
 	}
 	checkOverviewSums(t, ov)
-	if ov.Online != 4 || ov.Offline != 0 || ov.Total != 4 {
+	if ov.Online != 3 || ov.Offline != 0 || ov.Total != 3 {
 		t.Fatalf("在线/总计不对: %+v", ov)
 	}
 	if ov.Active != 3 || ov.Sessions != 6 {
@@ -87,10 +87,6 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 	if local.Online != 1 || local.Sessions != 1 || local.MaxSessions != 8 {
 		t.Fatalf("local 池拆分不对: %+v", local)
 	}
-	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
-	if kaggle.Online != 1 || kaggle.MaxSessions != 2 {
-		t.Fatalf("kaggle 池拆分不对: %+v", kaggle)
-	}
 	dev := overviewPoolByName(t, ov, OverviewPoolDevice)
 	if dev.Online != 1 || dev.Sessions != 2 || dev.MaxSessions != 6 {
 		t.Fatalf("设备池拆分不对: %+v", dev)
@@ -102,8 +98,8 @@ func TestOverviewAggregatesAllPoolsAndSeparatesSessionsFromActive(t *testing.T) 
 
 func TestOverviewDedupesAliasURLs(t *testing.T) {
 	cards := []Backend{
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19020/", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
-		{Name: "kaggle-alias", Provider: "kaggle", URL: "HTTP://127.0.0.1:19020", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
+		{Name: "colab-a", RuntimeKind: "colab", URL: "http://127.0.0.1:19020/", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
+		{Name: "colab-alias", Provider: "colab", URL: "HTTP://127.0.0.1:19020", OK: true, Sessions: 1, MaxSessions: 4, Active: 1, MaxJobs: 2},
 	}
 	ov := aggregateOverview(cards)
 	checkOverviewSums(t, ov)
@@ -113,9 +109,9 @@ func TestOverviewDedupesAliasURLs(t *testing.T) {
 	if ov.Sessions != 1 || ov.MaxSessions != 4 || ov.Active != 1 || ov.MaxJobs != 2 {
 		t.Fatalf("别名卡片的容量/会话不应重复累加: %+v", ov)
 	}
-	p := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	p := overviewPoolByName(t, ov, OverviewPoolColab)
 	if p.Deduplicated != 1 || p.Total != 1 {
-		t.Fatalf("kaggle 池去重计数不对: %+v", p)
+		t.Fatalf("colab 池去重计数不对: %+v", p)
 	}
 }
 
@@ -170,11 +166,11 @@ func TestOverviewMarksIncompleteOnProbeFailure(t *testing.T) {
 
 func TestOverviewAllFailedPoolIncompleteNotSilentZero(t *testing.T) {
 	cards := []Backend{
-		{Name: "kaggle-a", RuntimeKind: "kaggle", URL: "http://127.0.0.1:19018", OK: false, Sessions: 2, MaxSessions: 2},
+		{Name: "colab-a", RuntimeKind: "colab", URL: "http://127.0.0.1:19018", OK: false, Sessions: 2, MaxSessions: 2},
 	}
 	ov := aggregateOverview(cards)
 	checkOverviewSums(t, ov)
-	p := overviewPoolByName(t, ov, OverviewPoolKaggle)
+	p := overviewPoolByName(t, ov, OverviewPoolColab)
 	if p.Online != 0 || p.Sessions != 0 || p.MaxSessions != 0 || !p.Incomplete || p.Failed != 1 {
 		t.Fatalf("整池探活失败必须标不完整而不是可信的 0: %+v", p)
 	}
