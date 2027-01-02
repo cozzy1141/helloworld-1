@@ -30,13 +30,13 @@ func DefaultPoolModes() PoolModes {
 	}
 }
 
-// ParsePoolModes 解析 "kaggle:disabled,colab:cold_standby"（亦认 k=v）。
-// 空串 = DefaultPoolModes；"off"/"none" = 全 active（回滚口）；
-// 非法条目忽略不崩，合法条目覆盖默认。
+// ParsePoolModes 解析 "colab:cold_standby"（亦认 k=v）。
+// 空串 = DefaultPoolModes；"off"/"none" = 其余全 active（回滚口，
+// kaggle 已移除恒 disabled，配置残留不复活）；非法条目忽略不崩。
 func ParsePoolModes(s string) PoolModes {
 	s = strings.TrimSpace(s)
 	if strings.EqualFold(s, "off") || strings.EqualFold(s, "none") {
-		return PoolModes{}
+		return PoolModes{OverviewPoolKaggle: SourceModeDisabled}
 	}
 	out := DefaultPoolModes()
 	if s == "" {
@@ -49,6 +49,9 @@ func ParsePoolModes(s string) PoolModes {
 		}
 		key := strings.ToLower(strings.TrimSpace(kv[0]))
 		mode := SourceMode(strings.ToLower(strings.TrimSpace(kv[1])))
+		if key == OverviewPoolKaggle {
+			continue // 已移除：配置残留不复活
+		}
 		switch mode {
 		case SourceModeActive, SourceModeColdStandby, SourceModeDisabled:
 			out[key] = mode
@@ -60,10 +63,13 @@ func ParsePoolModes(s string) PoolModes {
 // Mode 返回 key 的模式；别名 transcripts=session_transcripts、
 // provider_status.<pool>=<pool>。nil/未列出 = active。
 func (m PoolModes) Mode(key string) SourceMode {
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == OverviewPoolKaggle || strings.HasSuffix(key, "."+OverviewPoolKaggle) {
+		return SourceModeDisabled // 已移除恒停用，与配置无关
+	}
 	if m == nil {
 		return SourceModeActive
 	}
-	key = strings.ToLower(strings.TrimSpace(key))
 	if mode, ok := m[key]; ok {
 		return mode
 	}
@@ -95,7 +101,13 @@ func (m PoolModes) active(key string) bool { return m.Mode(key) == SourceModeAct
 //   - active 源原样（真故障 error/no_data/stale 不吞）。
 func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []DataSourceEnvelope {
 	if modes == nil {
-		return envs
+		out := make([]DataSourceEnvelope, 0, len(envs))
+		for _, e := range envs {
+			if e.Source != "provider_status.kaggle" && e.Source != "three_pool.kaggle" {
+				out = append(out, e)
+			}
+		}
+		return out
 	}
 	out := make([]DataSourceEnvelope, 0, len(envs))
 	for _, e := range envs {
@@ -105,12 +117,10 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 			// 转录路径缺失：预期无数据标停用（挂载接线见 compose/spec）。
 			mode = SourceModeDisabled
 		}
-		if (e.Source == "provider_status.kaggle" || e.Source == "three_pool.kaggle") &&
-			mode == SourceModeDisabled {
-			continue
+		if e.Source == "provider_status.kaggle" || e.Source == "three_pool.kaggle" {
+			continue // 已移除信封整条删，与配置无关
 		}
-		if e.Source == "provider_status" && !modes.active(OverviewPoolColab) &&
-			!modes.active(OverviewPoolKaggle) {
+		if e.Source == "provider_status" && !modes.active(OverviewPoolColab) {
 			// 期望池全非 active：聚合源随 colab 冷备呈现，不报 No Data。
 			mode = modes.Mode(OverviewPoolColab)
 		}
@@ -134,14 +144,25 @@ func normalizeDataSourceModes(envs []DataSourceEnvelope, modes PoolModes) []Data
 // 聚合只计 active 池；kaggle disabled 出池移除；colab 冷备保留分母、
 // 标签脚本运行、online>0 自动回 ok；device disabled 保留 chip 灰标。
 func applyPoolModes(ov *OverviewSummary, modes PoolModes) {
-	if ov == nil || modes == nil {
+	if ov == nil {
+		return
+	}
+	if modes == nil {
+		kept := ov.Pools[:0]
+		for _, p := range ov.Pools {
+			if p.Pool != OverviewPoolKaggle {
+				kept = append(kept, p)
+			}
+		}
+		ov.Pools = kept
+		ov.DataSources = normalizeDataSourceModes(ov.DataSources, nil)
 		return
 	}
 	kept := ov.Pools[:0]
 	for _, p := range ov.Pools {
 		mode := modes.Mode(p.Pool)
 		p.Mode = string(mode)
-		if p.Pool == OverviewPoolKaggle && mode == SourceModeDisabled {
+		if p.Pool == OverviewPoolKaggle {
 			continue
 		}
 		if mode != SourceModeActive {
