@@ -206,3 +206,74 @@ func TestDeployBadgeReceiptTailExact(t *testing.T) {
 		t.Fatalf("partial canary=%q", got)
 	}
 }
+
+func TestDeployBadgeBoundaryCases(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "receipts"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// status-only receipt: present, no digest part in text.
+	if err := os.WriteFile(filepath.Join(dir, "receipts", "receipts.jsonl"),
+		[]byte(`{"status":"deployed"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badge := readDeployBadge(filepath.Join(dir, "state.json"))
+	if !badge.Present || badge.Digest != "" ||
+		badge.Text != "deploy-badge · status deployed" {
+		t.Fatalf("status-only badge=%+v", badge)
+	}
+	// state digest wins over receipt digest; empty receipt event/ts
+	// do not override state event/updated_at.
+	state := `{"components":{"dash":{"digest":"sha256:123456789012"}},` +
+		`"updated_at":"2027-01-02T10:00:00Z","last_event":"pipeline_deploy_ok"}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(state), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "receipts", "receipts.jsonl"),
+		[]byte(`{"status":"deployed","digest":"sha256:otherother12"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badge = readDeployBadge(filepath.Join(dir, "state.json"))
+	if badge.Digest != "sha256:123456789012" ||
+		badge.DigestShort != "sha256:123456789012" ||
+		badge.Event != "pipeline_deploy_ok" ||
+		badge.UpdatedAt != "2027-01-02T10:00:00Z" {
+		t.Fatalf("state-wins badge=%+v", badge)
+	}
+	// 20-char digest truncates to 19.
+	state = `{"components":{"dash":{"digest":"sha256:1234567890123"}}}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(state), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "receipts", "receipts.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	badge = readDeployBadge(filepath.Join(dir, "state.json"))
+	if badge.DigestShort != "sha256:123456789012" {
+		t.Fatalf("truncate badge=%+v", badge)
+	}
+	// explicit config beats env; whitespace config falls back to env.
+	t.Setenv("BRIDGE_DEPLOY_STATE_FILE", filepath.Join(dir, "missing", "state.json"))
+	if badge := deployBadgeForConfig(filepath.Join(dir, "state.json")); !badge.Present {
+		t.Fatalf("explicit config must win: %+v", badge)
+	}
+	if badge := deployBadgeForConfig("  "); badge.Present {
+		t.Fatalf("whitespace config must use env: %+v", badge)
+	}
+	if st, _ := deployBadgePaths("  /x/state.json  "); st != "/x/state.json" {
+		t.Fatalf("trimmed path=%q", st)
+	}
+	// large receipts file: tail seek still finds last receipt.
+	big := filepath.Join(dir, "big.jsonl")
+	var sb strings.Builder
+	for sb.Len() < 80<<10 {
+		sb.WriteString(`{"status":"deployed","digest":"sha256:padpadpadpad"}` + "\n")
+	}
+	sb.WriteString(`{"status":"rolled_back"}` + "\n")
+	if err := os.WriteFile(big, []byte(sb.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc, ok := lastReceiptLine(big); !ok || rc.Status != "rolled_back" {
+		t.Fatalf("big receipts tail=%+v ok=%v", rc, ok)
+	}
+}

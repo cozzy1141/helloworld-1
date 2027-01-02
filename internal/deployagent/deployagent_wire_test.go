@@ -494,3 +494,34 @@ func TestWireDockerRunArgsExact(t *testing.T) {
 		t.Fatalf("redact exact=%q", got)
 	}
 }
+
+func TestWireBoundaryCases(t *testing.T) {
+	copied, err := parseInspectCopy(`{"Config":{"Entrypoint":["/only"]},
+		"HostConfig":{"PortBindings":{"443/tcp":[{"HostPort":"8443"},{"HostIp":"10.0.0.1","HostPort":"9443"}],
+		"80/tcp":[{"HostPort":"8080"}]}}}`, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "-p|8080:80/tcp|-p|8443:443/tcp|-p|10.0.0.1:9443:443/tcp|--entrypoint|/only"
+	if got := strings.Join(copied.Args, "|"); got != want {
+		t.Fatalf("ports/entrypoint args=%q want %q", got, want)
+	}
+	if len(copied.Command) != 0 {
+		t.Fatalf("entrypoint-only command=%q", copied.Command)
+	}
+	tk := ticket("dash")
+	got := dockerRunArgs(tk, "relay",
+		ComponentSpec{Container: "bridge-relay", Command: []string{}},
+		"img@"+digestNew, &copiedRun{Command: []string{"copied-cmd"}})
+	if strings.Contains(strings.Join(got, " "), "copied-cmd") ||
+		!strings.Contains(strings.Join(got, " "), "--restart unless-stopped") {
+		t.Fatalf("empty spec command / restart fallback args=%q", got)
+	}
+	r := &wireRunner{exists: map[string]bool{},
+		repoDigests: `["ghcr.io/cozzy1141/helloworld-bridge-control@sha256:bad"]`}
+	a := &Agent{Runner: r}
+	tk.Image = "ghcr.io/cozzy1141/helloworld-bridge-control:v1"
+	if _, err := a.resolveTagDigest(context.Background(), tk); err == nil {
+		t.Fatal("only-invalid RepoDigest must error")
+	}
+}
