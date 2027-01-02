@@ -12,8 +12,8 @@ import (
 
 // TestOverviewColabLanesRunningSessionsPositiveAndPoolSplit 回归：Colab lane
 // 在跑（租约 active、provider-status/colab.json 上报在线且 active>0）、dash
-// 本地探不到 relay 端口时，概览不能再把 Colab 记成 0/离线/0 会话；Colab 与
-// Kaggle 会话必须按池分别累计，且总计恒等于四池拆分之和。
+// 本地探不到 relay 端口时，概览不能再把 Colab 记成 0/离线/0 会话；历史
+// kaggle.json 兼容读不崩，但不出池、不进聚合，总计恒等于三池拆分之和。
 func TestOverviewColabLanesRunningSessionsPositiveAndPoolSplit(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("CODEG_ACP_TRANSCRIPTS", filepath.Join(dir, "no-transcripts"))
@@ -59,22 +59,19 @@ func TestOverviewColabLanesRunningSessionsPositiveAndPoolSplit(t *testing.T) {
 	if colab.Sessions != 3 || colab.MaxSessions != 8 || colab.Sessions <= 0 {
 		t.Fatalf("Colab lanes 在跑时概览会话必须 >0 且按 provider 上报拆分: %+v", colab)
 	}
-	kaggle := overviewPoolByName(t, ov, OverviewPoolKaggle)
-	if kaggle.Online != 1 || kaggle.Sessions != 2 || kaggle.MaxSessions != 3 {
-		t.Fatalf("Kaggle 会话拆分不对: %+v", kaggle)
+	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
+	if ov.Online != 2 || ov.Total != 2 || ov.Sessions != 3 || ov.Sessions <= 0 {
+		t.Fatalf("概览总计应对账为在线 2、会话 3（只 colab，历史 kaggle 不计）: %+v", ov)
 	}
-	if ov.Online != 3 || ov.Total != 3 || ov.Sessions != 5 || ov.Sessions <= 0 {
-		t.Fatalf("概览总计应对账为在线 3、会话 5（colab 3 + kaggle 2）: %+v", ov)
-	}
-	if colab.Sessions+kaggle.Sessions != ov.Sessions {
-		t.Fatalf("分池会话之和应等于总览会话: colab=%d kaggle=%d ov=%d", colab.Sessions, kaggle.Sessions, ov.Sessions)
+	if colab.Sessions != ov.Sessions {
+		t.Fatalf("分池会话之和应等于总览会话: colab=%d ov=%d", colab.Sessions, ov.Sessions)
 	}
 }
 
 // TestOverviewColabLanesLiveSessionsReconcilePerPool 回归：真实 Refresh 管线
 // 同时消费 provider-status 与会话生命周期事件时，概览每池 Sessions 应等于
-// session registry 的按池实活数（live_by_pool），总览 Sessions 等于实活总和，
-// 四池拆分与总计严格对账。
+// session registry 的按池实活数（live_by_pool）；历史 kaggle session 仍在
+// registry 归属里，但 overview 无 kaggle 池、不进总览，三池严格对账。
 func TestOverviewColabLanesLiveSessionsReconcilePerPool(t *testing.T) {
 	dir := t.TempDir()
 	policy, leases := writeSchedBase(t, dir)
@@ -142,7 +139,10 @@ func TestOverviewColabLanesLiveSessionsReconcilePerPool(t *testing.T) {
 	}
 	ov := snap.Overview
 	checkOverviewSums(t, ov)
-	for pool, n := range want {
+	requireNoOverviewPool(t, ov, OverviewPoolKaggle)
+	for pool, n := range map[string]int64{
+		OverviewPoolColab: 1, OverviewPoolLocal: 1, OverviewPoolDevice: 0,
+	} {
 		p := overviewPoolByName(t, ov, pool)
 		if p.Sessions != n {
 			t.Fatalf("概览池 %s sessions=%d 应与 registry 实活对账为 %d: %+v", pool, p.Sessions, n, p)
@@ -151,7 +151,7 @@ func TestOverviewColabLanesLiveSessionsReconcilePerPool(t *testing.T) {
 			t.Fatalf("概览池 %s live_sessions 应为 %d: %+v", pool, n, p)
 		}
 	}
-	if ov.Sessions != reg.Live || ov.Sessions != 4 || ov.Sessions <= 0 {
-		t.Fatalf("总览 sessions=%d 应等于 registry 实活=%d（colab1+kaggle2+local1）: %+v", ov.Sessions, reg.Live, ov)
+	if ov.Sessions != 2 || ov.Sessions <= 0 {
+		t.Fatalf("总览 sessions=%d 应为 2（colab1+local1，历史 kaggle2 不进 overview；registry 实活=%d）: %+v", ov.Sessions, reg.Live, ov)
 	}
 }
