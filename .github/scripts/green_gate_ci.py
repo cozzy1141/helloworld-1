@@ -373,13 +373,16 @@ def parse_cover_profile(profile_text):
                 (int(m.group(2)), int(m.group(3)), int(m.group(4))))
     return blocks
 
+def _diff_unknown():
+    return {"status": "UNKNOWN", "diff_pct": None, "covered": 0,
+            "total": 0, "per_file": {}}
+
 def diff_coverage(diff_text, profile_text):
     added = {f: ls for f, ls in diff_added_lines(diff_text).items()
              if f.endswith(".go") and not f.endswith("_test.go")}
     blocks = parse_cover_profile(profile_text)
     if not added or not blocks:
-        return {"status": "UNKNOWN", "diff_pct": None, "covered": 0,
-                "total": 0, "per_file": {}}
+        return _diff_unknown()
     covered = total = 0
     per_file = {}
     for f, lines in sorted(added.items()):
@@ -395,8 +398,7 @@ def diff_coverage(diff_text, profile_text):
             per_file[f] = {"covered": fc, "total": ft}
             covered += fc; total += ft
     if not total:
-        return {"status": "UNKNOWN", "diff_pct": None, "covered": 0,
-                "total": 0, "per_file": {}}
+        return _diff_unknown()
     return {"status": "measured",
             "diff_pct": round(covered / total * 100, 2),
             "covered": covered, "total": total, "per_file": per_file}
