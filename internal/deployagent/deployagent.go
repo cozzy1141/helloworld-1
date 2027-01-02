@@ -327,6 +327,20 @@ func (a *Agent) specFor(t ClaimTicket, comp string) ComponentSpec {
 	return spec
 }
 
+// partition splits ticket components into deployable ones and explicit
+// unsupported ones (mcp/unknown, merged with ticket-declared list).
+func (a *Agent) partition(t ClaimTicket) (supported, unsupported []string) {
+	unsupported = append([]string{}, t.UnsupportedComponents...)
+	for _, comp := range t.Components {
+		if _, ok := a.registry()[comp]; ok {
+			supported = append(supported, comp)
+		} else if !contains(unsupported, comp) {
+			unsupported = append(unsupported, comp)
+		}
+	}
+	return supported, unsupported
+}
+
 func (a *Agent) loadState() State {
 	st := State{Components: map[string]ComponentState{}}
 	data, err := os.ReadFile(a.StatePath)
@@ -412,15 +426,9 @@ func (a *Agent) process(ctx context.Context, t ClaimTicket) Receipt {
 		rc.Status, rc.Reason = "rejected", err.Error()
 		return a.finish(rc)
 	}
-	var supported []string
-	for _, comp := range t.Components {
-		if _, ok := a.registry()[comp]; ok {
-			supported = append(supported, comp)
-		} else if !contains(rc.UnsupportedComponents, comp) {
-			rc.UnsupportedComponents = append(rc.UnsupportedComponents, comp)
-		}
-	}
+	supported, unsupported := a.partition(t)
 	rc.Components = supported
+	rc.UnsupportedComponents = unsupported
 	if len(supported) == 0 {
 		rc.Status = "unsupported"
 		rc.Reason = "no supported component (mcp/unknown have no deploy path)"
@@ -512,18 +520,25 @@ func (a *Agent) deployOne(ctx context.Context, t ClaimTicket, comp string,
 		}
 		dc.had = true
 	}
-	args := []string{"run", "-d", "--name", name, "--restart", "unless-stopped"}
-	if (comp == "dash" || strings.Contains(name, "dash")) && t.DashEnvFile != "" {
-		// dash 密码门: 重建必带 --env-file (2027-01-02 教训)
-		args = append(args, "--env-file", t.DashEnvFile)
-	}
-	args = append(args, spec.RunArgs...)
-	args = append(args, ref)
-	args = append(args, spec.Command...)
+	args := dockerRunArgs(t, comp, spec, ref)
 	if _, err := a.Runner.Run(ctx, "docker", args...); err != nil {
 		return dc, fmt.Errorf("run %s: %w", name, err)
 	}
 	return dc, nil
+}
+
+// dockerRunArgs builds the digest-pinned run argv; dash always carries
+// --env-file so the password gate survives container rebuilds.
+func dockerRunArgs(t ClaimTicket, comp string, spec ComponentSpec, ref string) []string {
+	args := []string{"run", "-d", "--name", spec.Container,
+		"--restart", "unless-stopped"}
+	if (comp == "dash" || strings.Contains(spec.Container, "dash")) &&
+		t.DashEnvFile != "" {
+		args = append(args, "--env-file", t.DashEnvFile)
+	}
+	args = append(args, spec.RunArgs...)
+	args = append(args, ref)
+	return append(args, spec.Command...)
 }
 
 func (a *Agent) containerExists(ctx context.Context, name string) bool {
@@ -712,26 +727,21 @@ func ConfigFromEnv(getenv func(string) string) Config {
 		DashURL:     "http://127.0.0.1:8767/",
 		Interval:    30 * time.Second,
 	}
-	if v := getenv("DEPLOY_AGENT_SOURCE"); v != "" {
-		cfg.SourceKind = v
-	}
-	if v := getenv("DEPLOY_AGENT_CLAIM_DIR"); v != "" {
-		cfg.ClaimDir = v
-	}
-	if v := getenv("DEPLOY_AGENT_RECEIPT_DIR"); v != "" {
-		cfg.ReceiptDir = v
-	}
-	if v := getenv("DEPLOY_AGENT_STATE"); v != "" {
-		cfg.StatePath = v
-	}
-	if v := getenv("DEPLOY_AGENT_DISABLE_FILE"); v != "" {
-		cfg.DisableFile = v
-	}
-	if v := getenv("DEPLOY_AGENT_HEALTHZ_URL"); v != "" {
-		cfg.HealthzURL = v
-	}
-	if v := getenv("DEPLOY_AGENT_DASH_URL"); v != "" {
-		cfg.DashURL = v
+	for _, override := range []struct {
+		env string
+		dst *string
+	}{
+		{"DEPLOY_AGENT_SOURCE", &cfg.SourceKind},
+		{"DEPLOY_AGENT_CLAIM_DIR", &cfg.ClaimDir},
+		{"DEPLOY_AGENT_RECEIPT_DIR", &cfg.ReceiptDir},
+		{"DEPLOY_AGENT_STATE", &cfg.StatePath},
+		{"DEPLOY_AGENT_DISABLE_FILE", &cfg.DisableFile},
+		{"DEPLOY_AGENT_HEALTHZ_URL", &cfg.HealthzURL},
+		{"DEPLOY_AGENT_DASH_URL", &cfg.DashURL},
+	} {
+		if v := getenv(override.env); v != "" {
+			*override.dst = v
+		}
 	}
 	cfg.DashNeedle = getenv("DEPLOY_AGENT_DASH_NEEDLE")
 	cfg.BrokerURL = getenv("DEPLOY_AGENT_BROKER_URL")
