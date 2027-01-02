@@ -21,5 +21,5 @@ jobs:
           context: .
           push: true
           tags: |
-            ghcr.io/stickland1101/account-node-daemon:latest
-            ghcr.io/stickland1101/account-node-daemon:${{ github.sha }}
+            ghcr.io/cozzy1141/account-node-daemon:latest
+            ghcr.io/cozzy1141/account-node-daemon:${{ github.sha }}
