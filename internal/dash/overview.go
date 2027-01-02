@@ -199,6 +199,8 @@ func providerPoolDisplayName(pool string) string {
 }
 
 func aggregateOverviewWith(backends []Backend, src overviewSources) *OverviewSummary {
+	// kaggle-removal: 历史已移除源卡不进聚合（与卡片产生面同口径）。
+	backends = filterRemovedProviderCards(append([]Backend(nil), backends...))
 	ov := &OverviewSummary{
 		Pools:            make([]OverviewPool, 0, len(overviewPoolOrder)),
 		SessionScope:     overviewSessionScope,
