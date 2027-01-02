@@ -51,3 +51,5 @@ scenarios全文 (runner P0-4 任务书门要求随包; 指针为仓内契约路�
 | S6 | behavior | g | w | keeper只见SEND+REPORT两类动作块 |
 | S7 | lifecycle | g | w | 空表REPORT无残留行 |
 | S8 | presentation | g | w | 空态中性禁Error |
+
+<!-- retrigger-green-1 1798884869 -->
