@@ -113,12 +113,8 @@ func TestLeaseParamsProducerFeedsCollectThreePool(t *testing.T) {
 	if byBackend["colab-old"].SH30m != nil || byBackend["colab-old"].Busy != nil {
 		t.Fatalf("stopped lease must not get producer params: %+v", byBackend["colab-old"])
 	}
-	// kaggle 未实测：samples=0 → dash 隐藏值（样本不足语义在数据层为 nil）。
-	k := byBackend["kaggle-a"]
-	if k.SH30m != nil || k.RULSeconds != nil {
-		t.Fatalf("kaggle-a samples<5 must hide values, got %+v", k)
-	}
-	if k.Busy == nil || *k.Busy {
-		t.Fatalf("kaggle-a busy = %v, want false (known, no sessions)", k.Busy)
+	// kaggle 已移除：历史 kaggle 租约文件不再进 three_pool 明细。
+	if _, ok := byBackend["kaggle-a"]; ok {
+		t.Fatal("kaggle-a must not appear after kaggle removal")
 	}
 }
