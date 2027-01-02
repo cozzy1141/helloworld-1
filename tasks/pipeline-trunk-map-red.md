@@ -56,3 +56,4 @@ scenarios全文:
 | S8 | presentation | 无映射数据预期空态 | 打开呈现面 | 中性文案禁Error红字,真缺映射才红 |
 
 重触发注: 队列已排空 (2027-01-02 17:50 CST 核 queued=0 pending=0), 重跑红段。
+重触发注2: owner feae9da9 2027-01-02 18:18 CST 接管, workflow_dispatch 独立并发组跑红段, push 带 [skip ci] 防互 cancel。
